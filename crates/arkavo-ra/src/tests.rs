@@ -1779,6 +1779,11 @@ mod protocol_tests {
             err["type"],
             "urn:ietf:params:acme:error:badSignatureAlgorithm"
         );
+        // RFC 8555 §6.2: the problem lists the accepted algorithms.
+        assert_eq!(
+            err["algorithms"],
+            json!(["ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "ES256"])
+        );
 
         // Private JWK member ("d") rejected with badPublicKey.
         let nonce = get_nonce(&router).await;
@@ -3368,6 +3373,10 @@ mod protocol_tests {
         assert_eq!(
             err["type"],
             "urn:ietf:params:acme:error:badSignatureAlgorithm"
+        );
+        assert_eq!(
+            err["algorithms"],
+            json!(["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"])
         );
 
         // 2. Pre-existing ES256 account authenticated kid requests rejected with 400 badSignatureAlgorithm.
