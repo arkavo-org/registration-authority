@@ -1,7 +1,7 @@
 //! Order finalization: CSR checks, atomic finalize claim, and CA issue/status calls.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arkavo_ca_api::{
     Identifier, IssuanceState, IssueRequest, IssueResponse, Profile, StatusRequest, StatusResponse,
@@ -13,6 +13,7 @@ use http::StatusCode;
 
 use crate::ca::{self, CaError};
 use crate::csr::{self, CsrError};
+use crate::metrics::{CaCallOutcome, CaOp};
 use crate::serve::App;
 use crate::store::{ClaimFinalize, OrderRow, ValidatedName};
 use crate::util::{b64url, b64url_decode};
@@ -194,9 +195,21 @@ async fn issue_and_finish(
             return Err(AcmeProblem::new(SERVER_INTERNAL, "CA request"));
         }
     };
+    let started = Instant::now();
     match app.ca.issue(request).await {
-        Ok(response) => on_issue(app, &order.id, &sha, response).await,
-        Err(err) => Ok(on_issue_error(app, &order.id, &sha, &err)),
+        Ok(response) => {
+            app.metrics
+                .record_ca_call(CaOp::Issue, CaCallOutcome::Ok, started.elapsed());
+            on_issue(app, &order.id, &sha, response).await
+        }
+        Err(err) => {
+            app.metrics.record_ca_call(
+                CaOp::Issue,
+                CaCallOutcome::from_http_status(err.http_status),
+                started.elapsed(),
+            );
+            Ok(on_issue_error(app, &order.id, &sha, &err))
+        }
     }
 }
 
@@ -292,9 +305,21 @@ async fn poll_once(
         .map_err(|_| AcmeProblem::new(SERVER_INTERNAL, "CA request"))?;
     let sha =
         ca::body_sha256(&body).map_err(|_| AcmeProblem::new(SERVER_INTERNAL, "CA request"))?;
+    let started = Instant::now();
     match app.ca.status(request).await {
-        Ok(status) => apply_status(app, order_id, issuance_id, &sha, status),
-        Err(err) => Ok(Some(apply_status_error(app, order_id, &sha, &err)?)),
+        Ok(status) => {
+            app.metrics
+                .record_ca_call(CaOp::IssueStatus, CaCallOutcome::Ok, started.elapsed());
+            apply_status(app, order_id, issuance_id, &sha, status)
+        }
+        Err(err) => {
+            app.metrics.record_ca_call(
+                CaOp::IssueStatus,
+                CaCallOutcome::from_http_status(err.http_status),
+                started.elapsed(),
+            );
+            Ok(Some(apply_status_error(app, order_id, &sha, &err)?))
+        }
     }
 }
 

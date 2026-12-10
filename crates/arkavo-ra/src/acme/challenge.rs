@@ -4,6 +4,8 @@
 //! Challenge tokens, key authorizations, and validation digests are never
 //! written to `tracing`.
 
+use std::time::Instant;
+
 use aws_lc_rs::digest::{SHA256, digest};
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
@@ -136,11 +138,12 @@ async fn respond_challenge(
     let token = &view.token;
     let thumb = &account.thumbprint;
     let key_auth = format!("{token}.{thumb}");
+    let started = Instant::now();
     let mark = challenge_mark(&app, &view, key_auth.as_bytes()).await;
-    let status = match &mark {
-        ChallengeMark::Valid { .. } => "valid",
-        ChallengeMark::Invalid { .. } => "invalid",
-    };
+    let is_valid = matches!(&mark, ChallengeMark::Valid { .. });
+    app.metrics
+        .record_challenge(&view.challenge_type, is_valid, started.elapsed());
+    let status = if is_valid { "valid" } else { "invalid" };
     tracing::info!(
         target: "arkavo_ra",
         authz_id = %view.authz_id,
@@ -198,12 +201,16 @@ async fn challenge_mark(app: &App, view: &ChallengeView, key_auth: &[u8]) -> Cha
             "challenge.corroboration"
         );
         if !mpic::is_test_domain(&view.name) && outcome.required < mpic::MIN_PUBLIC_MPIC_QUORUM {
+            app.metrics.record_mpic(false);
             return invalid(UNAUTHORIZED, "insufficient corroboration quorum");
         }
         if !outcome.corroborated {
+            app.metrics.record_mpic(false);
             return invalid(UNAUTHORIZED, "multi-perspective corroboration failed");
         }
+        app.metrics.record_mpic(true);
     } else if !mpic::is_test_domain(&view.name) {
+        app.metrics.record_mpic(false);
         return invalid(
             UNAUTHORIZED,
             "multi-perspective corroboration required for non-.test domain",

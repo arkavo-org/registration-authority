@@ -2135,7 +2135,14 @@ mod protocol_tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let cose = MlDsaKey::generate(MlDsaLevel::L87).expect("cose");
-        let ca = HttpCa::new(format!("https://127.0.0.1:{port}"), cose, client_tls).expect("ca");
+        let ca = HttpCa::new(
+            format!("https://127.0.0.1:{port}"),
+            cose,
+            client_tls,
+            crate::DEFAULT_CLIENT_KID.into(),
+            crate::derive_ca_audience("32473.1001").expect("aud"),
+        )
+        .expect("ca");
         let err = ca
             .status(StatusRequest {
                 issuance_id: "iss-1".into(),
@@ -3744,5 +3751,142 @@ mod protocol_tests {
                 .all(|v| !v.to_str().unwrap_or("").contains("acme-optional-alternate")),
             "expired cert without landmark must not advertise optional alternate"
         );
+    }
+
+    #[tokio::test]
+    async fn ra_challenge_corroboration_e2e_against_live_vantage_servers_all_methods() {
+        use aws_lc_rs::digest::{SHA256, digest};
+
+        struct MapTlsAlpn01 {
+            expected: std::sync::Mutex<std::collections::HashMap<String, [u8; 32]>>,
+        }
+        impl crate::tls_alpn01::TlsAlpn01Client for MapTlsAlpn01 {
+            fn verify<'a>(
+                &'a self,
+                domain: &'a str,
+                expected_digest: [u8; 32],
+            ) -> crate::tls_alpn01::BoxFuture<'a, Result<(), crate::tls_alpn01::TlsAlpn01Error>>
+            {
+                let matched = self
+                    .expected
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&domain.to_ascii_lowercase()).copied())
+                    .is_some_and(|d| d == expected_digest);
+                Box::pin(async move {
+                    if matched {
+                        Ok(())
+                    } else {
+                        Err(crate::tls_alpn01::TlsAlpn01Error::DigestMismatch)
+                    }
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(&dir.path().join("ra.db")).expect("store");
+        let fake_ca = Arc::new(FakeCa::new());
+        let mock_http01 = Arc::new(MockHttp01::new());
+        let mock_dns01 = Arc::new(crate::dns01::MapDns01Resolver::new());
+        let mock_tls = Arc::new(MapTlsAlpn01 {
+            expected: std::sync::Mutex::new(std::collections::HashMap::new()),
+        });
+
+        let (srv_tls, cli_tls) = test_tls();
+        let mut vantage_urls = Vec::new();
+        let mut shutdowns = Vec::new();
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind vantage");
+            let port = listener.local_addr().expect("addr").port();
+            let v_app = crate::vantage::VantageApp::new(
+                mock_http01.clone() as Arc<dyn Http01Client>,
+                mock_dns01.clone() as Arc<dyn crate::dns01::Dns01Resolver>,
+                mock_tls.clone() as Arc<dyn crate::tls_alpn01::TlsAlpn01Client>,
+            );
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            let tls = srv_tls.clone();
+            handles.push(tokio::spawn(crate::vantage::serve_with_shutdown(
+                listener,
+                tls,
+                v_app,
+                rx,
+                Duration::from_secs(5),
+            )));
+            shutdowns.push(tx);
+            vantage_urls.push(format!("https://127.0.0.1:{port}"));
+        }
+
+        let corroborator = Arc::new(
+            crate::mpic::PqMtlsCorroborator::new(&vantage_urls, 2, cli_tls).expect("mpic"),
+        );
+        let router = crate::acme::router(
+            App::new(
+                BASE.into(),
+                store,
+                fake_ca.clone() as Arc<dyn CaClient>,
+                mock_http01.clone() as Arc<dyn Http01Client>,
+            )
+            .with_dns01(mock_dns01.clone() as Arc<dyn crate::dns01::Dns01Resolver>)
+            .with_tls_alpn01(mock_tls.clone() as Arc<dyn crate::tls_alpn01::TlsAlpn01Client>)
+            .with_corroborator(corroborator),
+        );
+
+        let key = TestKey::es256();
+        let kid = create_account(&router, &key).await;
+
+        for (method, domain) in [
+            ("http-01", "http-e2e.example.com"),
+            ("dns-01", "dns-e2e.example.com"),
+            ("tls-alpn-01", "tls-e2e.example.com"),
+        ] {
+            let (_ord_url, ord_json) = create_order(&router, &key, &kid, domain).await;
+            let authz_url = ord_json["authorizations"][0].as_str().expect("authz");
+            let nonce = get_nonce(&router).await;
+            let body = key.sign_jws_kid(&kid, authz_url, Some(&nonce), None);
+            let (_, _, bytes) = post_jose(&router, path_of(authz_url), body).await;
+            let authz: Value = serde_json::from_slice(&bytes).expect("authz");
+            let (chall_url, token) = find_challenge(&authz, method);
+            let key_auth = format!("{token}.{}", key.thumbprint());
+
+            match method {
+                "http-01" => {
+                    mock_http01.set_body(token, key_auth.as_bytes().to_vec());
+                }
+                "dns-01" => {
+                    let txt = URL_SAFE_NO_PAD.encode(digest(&SHA256, key_auth.as_bytes()).as_ref());
+                    mock_dns01.set_txt(&format!("_acme-challenge.{domain}"), vec![txt]);
+                }
+                "tls-alpn-01" => {
+                    let expected: [u8; 32] = digest(&SHA256, key_auth.as_bytes())
+                        .as_ref()
+                        .try_into()
+                        .expect("sha256");
+                    mock_tls
+                        .expected
+                        .lock()
+                        .expect("lock")
+                        .insert(domain.to_owned(), expected);
+                }
+                _ => unreachable!(),
+            }
+
+            let nonce = get_nonce(&router).await;
+            let body = key.sign_jws_kid(&kid, chall_url, Some(&nonce), Some(&json!({})));
+            let (status, _, bytes) = post_jose(&router, path_of(chall_url), body).await;
+            assert_eq!(status, StatusCode::OK, "method={method}");
+            let res: Value = serde_json::from_slice(&bytes).expect("chall resp");
+            assert_eq!(
+                res["status"], "valid",
+                "RA -> PqMtlsCorroborator -> live VantageApp failed for {method}: {res}"
+            );
+        }
+
+        for tx in shutdowns {
+            let _ = tx.send(true);
+        }
+        for h in handles {
+            let _ = h.await;
+        }
     }
 }

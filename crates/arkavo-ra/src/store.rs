@@ -128,6 +128,9 @@ pub enum StoreError {
     /// A stored JSON value could not be read back.
     #[error("stored record is unreadable")]
     Data,
+    /// SQLite WAL checkpoint could not complete because another reader held a lock.
+    #[error("WAL checkpoint busy")]
+    WalBusy,
 }
 
 /// Opened registration-authority database.
@@ -508,6 +511,38 @@ impl Store {
 
     fn restrict(&self) -> Result<(), StoreError> {
         restrict_private(&self.path)?;
+        Ok(())
+    }
+
+    /// Lightweight readiness check verifying SQLite is reachable and responsive.
+    ///
+    /// # Errors
+    /// Returns an error if the database lock is poisoned or SQLite fails.
+    pub fn check_ready(&self) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        let one: i64 = conn.query_row("SELECT 1", [], |row| row.get(0))?;
+        if one != 1 {
+            return Err(StoreError::Data);
+        }
+        Ok(())
+    }
+
+    /// Flushes and truncates the SQLite WAL cleanly during graceful shutdown.
+    ///
+    /// # Errors
+    /// Returns an error if the database lock is poisoned, checkpointing fails,
+    /// or file permissions cannot be verified.
+    pub fn checkpoint_wal(&self) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        let (busy, _log_frames, _checkpointed): (i64, i64, i64) =
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+        drop(conn);
+        self.restrict()?;
+        if busy != 0 {
+            return Err(StoreError::WalBusy);
+        }
         Ok(())
     }
 

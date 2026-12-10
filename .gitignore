@@ -1,3 +1,4 @@
 target/
 *.seed
 *.key
+.cargo/config.toml

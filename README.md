@@ -54,56 +54,96 @@ ACME registration authority (`RFC 8555`, `RFC 9773` ARI, `TAI-08` / `PLANTS-09` 
 - **CA client hardening:** Validates `--ca-base`, `--external-base`, and `--mpic-vantage` are clean `https://` URLs with no embedded credentials, query, or fragment; fails closed if the system clock is unavailable; caps CA HTTP responses at 1 MiB.
 - **Storage hygiene:** Rejects symlinks on the SQLite database, WAL/SHM sidecars, and parent directory; creates new parent directories with mode `0700`; enforces mode `0600` on database files and propagates permission errors; caps active rows in `nonces`.
 
-## CLI Flags
+## CLI Flags & TOML Configuration (`arkavo-ra`)
+
+Every option can be supplied in a strict TOML file via `--config <PATH>` (unknown fields are rejected) and selectively overridden on the command line.
 
 ```text
-arkavo-ra [OPTIONS] --sqlite <PATH> --ca-base <URL> --cose-key <PATH> \
-  --server-cert <PATH> --server-key <PATH> --ca-server-root <PATH> \
-  --client-cert <PATH> --client-key <PATH>
+arkavo-ra [--config <PATH>] [OPTIONS]
 ```
 
-| Flag | Default | Description |
+| Flag / TOML key | Default | Description |
 |---|---|---|
-| `--listen <ADDR>` | `127.0.0.1:8444` | TCP socket address for the ACME HTTPS listener. |
-| `--external-base <URL>` | `https://127.0.0.1:8444` | External `https://` origin used in directory and resource URLs (no credentials, query, or fragment). |
-| `--sqlite <PATH>` | *(required)* | SQLite WAL database path (mode `0600`, symlinks rejected). |
-| `--ca-base <URL>` | *(required)* | CA restricted API `https://` base URL (no credentials, query, or fragment). |
-| `--cose-key <PATH>` | *(required)* | RA ML-DSA-87 COSE signing key PEM (mode `0600`). |
-| `--server-cert <PATH>` | *(required)* | ACME listener TLS certificate chain PEM (ML-DSA leaf). |
-| `--server-key <PATH>` | *(required)* | ACME listener TLS private key PEM (mode `0600`). |
-| `--ca-server-root <PATH>` | *(required)* | CA restricted API TLS server root certificate PEM. |
-| `--client-cert <PATH>` | *(required)* | RA client certificate PEM for mTLS to the CA (ML-DSA leaf). |
-| `--client-key <PATH>` | *(required)* | RA client private key PEM for mTLS to the CA (mode `0600`). |
-| `--resolve <HOST=IP>` | *(repeatable)* | Explicit `http-01` and `tls-alpn-01` host-to-IP override for local testbeds (applies only to DCV TCP connections). |
-| `--ca-trust-anchor-id <OID>` | `32473.1001` | Public MTC CA Trust Anchor ID (dotted `RELATIVE-OID`) used for `CertificatePropertyList` metadata and ARI fallback AKI. |
-| `--ari-notices <PATH>` | *(none)* | Optional JSON file specifying ARI immediate-renewal serial ranges and `explanationURL` notices. |
-| `--require-pq-account-jws` | `false` | When set, rejects classical `ES256` on `/acme/new-account`, `/acme/key-change`, and authenticated `kid` requests with HTTP `400` `badSignatureAlgorithm`, accepting `ML-DSA-44/65/87` (`kty: "AKP"`). |
-| `--dns-resolver <ADDR>` | *(`/etc/resolv.conf`)* | Repeatable upstream DNS resolver socket address for `dns-01` TXT queries. |
-| `--require-dnssec-ad` | `false` | Require the DNSSEC Authenticated Data (`AD`) flag on `dns-01` TXT responses. |
-| `--mpic-vantage <URL>` | *(none)* | Repeatable remote MPIC vantage-point `https://` base URL queried over PQ mTLS (`POST /v1/corroborate`). |
-| `--mpic-quorum <N>` | *(vantage count)* | Minimum agreeing MPIC vantage points required for corroboration (non-`.test` domains require `>= 2`). |
-| `--mpic-root <PATH>` | *(`--ca-server-root`)* | Optional PEM trust root for MPIC vantage-point PQ mTLS. |
-| `--enable-landmark-alternate` | `false` | Advertise `Link: rel="acme-optional-alternate"` on `POST /acme/cert/{id}` and enable `POST /acme/cert/{id}/landmark` (`PLANTS-09` §9.1). Enable only when `arkavo-ca` has landmark allocation active. |
-| `--landmark-retry-after <SECS>` | `60` | Bounded `Retry-After` seconds (`1..=3600`) returned on `202 Accepted` while awaiting landmark allocation. |
+| `--config <PATH>` | *(none)* | Optional strict TOML configuration file (`deny_unknown_fields`). CLI flags override TOML values. |
+| `--listen <ADDR>` / `listen` | `127.0.0.1:8444` | TCP socket address for the ACME HTTPS listener. |
+| `--external-base <URL>` / `external_base` | `https://127.0.0.1:8444` | External `https://` origin used in directory and resource URLs (no credentials, query, or fragment). |
+| `--sqlite <PATH>` / `sqlite` | *(required)* | SQLite WAL database path (mode `0600`, symlinks rejected). |
+| `--ca-base <URL>` / `ca_base` | *(required)* | CA restricted API `https://` base URL (no credentials, query, or fragment). |
+| `--cose-key <PATH>` / `cose_key` | *(required)* | RA ML-DSA-87 COSE service key PEM (mode `0600`). |
+| `--server-cert <PATH>` / `server_cert` | *(required)* | ACME listener TLS certificate chain PEM (ML-DSA leaf). |
+| `--server-key <PATH>` / `server_key` | *(required)* | ACME listener TLS private key PEM (mode `0600`). |
+| `--ca-server-root <PATH>` / `ca_server_root` | *(required)* | CA restricted API TLS server root certificate PEM. |
+| `--client-cert <PATH>` / `client_cert` | *(required)* | RA client certificate PEM for mTLS to the CA (ML-DSA leaf). |
+| `--client-key <PATH>` / `client_key` | *(required)* | RA client private key PEM for mTLS to the CA (mode `0600`). |
+| `--client-kid <KID>` / `client_kid` | `ra-1` | RA COSE client identifier (`iss`) sent to `arkavo-ca` (1–128 non-whitespace, non-control chars). |
+| `--ca-audience <AUD>` / `ca_audience` | `oid/1.3.6.1.4.1.<ca_trust_anchor_id>` | Optional explicit CA COSE audience (`aud`) override. |
+| `--resolve <HOST=IP>` / `resolve` | *(repeatable)* | Explicit `http-01` and `tls-alpn-01` host-to-IP override for local testbeds (applies only to DCV TCP connections). |
+| `--ca-trust-anchor-id <OID>` / `ca_trust_anchor_id` | `32473.1001` | Public MTC CA Trust Anchor ID (dotted `RELATIVE-OID`) used for `CertificatePropertyList`, ARI fallback AKI, and default CA COSE `aud`. |
+| `--ari-notices <PATH>` / `ari_notices` | *(none)* | Optional JSON file specifying ARI immediate-renewal serial ranges and `explanationURL` notices. |
+| `--require-pq-account-jws` / `require_pq_account_jws` | `false` | When set, rejects classical `ES256` on `/acme/new-account`, `/acme/key-change`, and authenticated `kid` requests with HTTP `400` `badSignatureAlgorithm`, accepting `ML-DSA-44/65/87` (`kty: "AKP"`). |
+| `--dns-resolver <ADDR>` / `dns_resolver` | *(`/etc/resolv.conf`)* | Repeatable upstream DNS resolver socket address for `dns-01` TXT queries. |
+| `--require-dnssec-ad` / `require_dnssec_ad` | `false` | Require the DNSSEC Authenticated Data (`AD`) flag on `dns-01` TXT responses. |
+| `--mpic-vantage <URL>` / `mpic_vantage` | *(none)* | Repeatable remote MPIC vantage-point `https://` base URL queried over PQ mTLS (`POST /v1/corroborate`). |
+| `--mpic-quorum <N>` / `mpic_quorum` | *(vantage count)* | Minimum agreeing MPIC vantage points required for corroboration (non-`.test` domains require `>= 2`). |
+| `--mpic-root <PATH>` / `mpic_root` | *(`--ca-server-root`)* | Optional PEM trust root for MPIC vantage-point PQ mTLS. |
+| `--enable-landmark-alternate` / `enable_landmark_alternate` | `false` | Advertise `Link: rel="acme-optional-alternate"` on `POST /acme/cert/{id}` and enable `POST /acme/cert/{id}/landmark` (`PLANTS-09` §9.1). Enable only when `arkavo-ca` has landmark allocation active. |
+| `--landmark-retry-after <SECS>` / `landmark_retry_after` | `60` | Bounded `Retry-After` seconds (`1..=3600`) returned on `202 Accepted` while awaiting landmark allocation. |
+| `--admin-listen <ADDR>` / `admin_listen` | *(disabled)* | Optional plain HTTP/1.1 loopback/admin listener exposing `GET /healthz`, `GET /readyz` (SQLite + CA PQ mTLS reachability), and `GET /metrics` (Prometheus text format). |
+| `--shutdown-timeout <SECS>` / `shutdown_timeout` | `30` | Bounded graceful drain timeout (`1..=300` s; defaults above the 20 s CA/vantage timeouts) on `SIGTERM` / `SIGINT` before aborting remaining connections and checkpointing SQLite WAL. |
 
-## Building & Testing
+> **Configuration notes:** TOML config files must not be group- or world-writable (`mode & 0o022 == 0` on Unix). Relative paths in TOML resolve against the process working directory. Repeatable CLI flags (`--resolve`, `--dns-resolver`, `--mpic-vantage`) replace the corresponding TOML list when provided on the CLI.
 
-This workspace expects `arkavo-org/certificate-authority` checked out as a sibling directory (`../certificate-authority`) for the `arkavo-ca-api` path dependency.
+## Stateless MPIC Vantage Server (`arkavo-mpic-vantage`)
+
+`arkavo-mpic-vantage` is a stateless remote vantage-point server implementing `POST /v1/corroborate` over PQ-only TLS 1.3 mutual authentication (`X25519MLKEM768` / `MLKEM1024`, ML-DSA leaf certificate, dedicated `--client-auth-root`). It reuses the SSRF-hardened `http-01`, `dns-01`, and `tls-alpn-01` validators, redacts all challenge tokens and digests from logs/responses, supports strict TOML config (`--config`), exposes optional loopback `/healthz`, `/readyz`, and `/metrics` (`--admin-listen`), and drains cleanly on `SIGTERM` / `SIGINT`. Deploy each vantage with an independent DNS resolver (`--dns-resolver`) rather than a shared VPC resolver to preserve multi-perspective independence.
+
+| Flag / TOML key | Default | Description |
+|---|---|---|
+| `--config <PATH>` | *(none)* | Optional strict TOML configuration file (`deny_unknown_fields`). |
+| `--listen <ADDR>` / `listen` | `127.0.0.1:8446` | TCP socket address for the PQ mTLS `POST /v1/corroborate` listener. |
+| `--server-cert <PATH>` / `server_cert` | *(required)* | Vantage TLS certificate chain PEM (ML-DSA leaf). |
+| `--server-key <PATH>` / `server_key` | *(required)* | Vantage TLS private key PEM (mode `0600`). |
+| `--client-auth-root <PATH>` / `client_auth_root` | *(required)* | Dedicated PEM trust root(s) authenticating RA mTLS clients. |
+| `--dns-resolver <ADDR>` / `dns_resolver` | *(`/etc/resolv.conf`)* | Repeatable upstream DNS resolver socket address for `dns-01` TXT queries. |
+| `--require-dnssec-ad` / `require_dnssec_ad` | `false` | Require the DNSSEC Authenticated Data (`AD`) flag on `dns-01` TXT responses. |
+| `--resolve <HOST=IP>` / `resolve` | *(repeatable)* | Explicit `http-01` and `tls-alpn-01` host-to-IP override restricted to `.test` domains for local testbeds. |
+| `--admin-listen <ADDR>` / `admin_listen` | *(disabled)* | Optional plain HTTP/1.1 loopback/admin listener exposing `GET /healthz`, `GET /readyz`, and `GET /metrics`. |
+| `--shutdown-timeout <SECS>` / `shutdown_timeout` | `30` | Bounded graceful drain timeout (`1..=300` s) on `SIGTERM` / `SIGINT`. |
+
+## Building, Testing & Local Co-Development
+
+`Cargo.toml` pins `arkavo-ca-api` to an explicit git revision on `https://github.com/arkavo-org/certificate-authority`, so `arkavo-ra` and `arkavo-mpic-vantage` build and test cleanly in a standalone checkout without any sibling repository.
 
 ```sh
-# Build the binary
-cargo build --offline --locked --bin arkavo-ra
+# Build both binaries
+cargo build --workspace --locked --bins
 
-# Run unit and port-80 http-01 integration tests (requires binding TCP port 80)
-cargo test -p arkavo-ra --offline --locked -- --test-threads=1
+# Run unit and integration tests (port-80 http-01 tests require binding TCP port 80)
+cargo test --workspace --locked -- --test-threads=1
 
 # Run strict clippy checks
-cargo clippy --workspace --all-targets --offline --locked -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 
 # Run supply-chain policy and advisory checks
 cargo deny check && cargo audit
+```
 
-# Run cross-repo end-to-end MTC acceptance test (from registration-authority/)
+### Co-Developing Against a Local `certificate-authority` Checkout
+
+When iterating on `arkavo-ca-api` locally alongside a sibling `../certificate-authority` checkout, override the pinned git dependency using Cargo `[patch]` without modifying tracked manifests (`.cargo/config.toml` is gitignored; do not commit the patched `Cargo.lock`):
+
+```toml
+# .cargo/config.toml (gitignored)
+[patch."https://github.com/arkavo-org/certificate-authority"]
+arkavo-ca-api = { path = "../certificate-authority/crates/ca-api" }
+```
+
+Or pass it inline for a single command:
+
+```sh
+cargo test --config 'patch."https://github.com/arkavo-org/certificate-authority".arkavo-ca-api.path="../certificate-authority/crates/ca-api"'
+
+# Run cross-repo end-to-end MTC acceptance test when ../certificate-authority is present
 cargo test --manifest-path ../certificate-authority/Cargo.toml -p mtc-testbed --offline -- --test-threads=1
 ```
 

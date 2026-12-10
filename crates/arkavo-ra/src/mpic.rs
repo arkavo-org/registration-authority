@@ -46,7 +46,8 @@ pub(crate) fn is_test_domain(domain: &str) -> bool {
 ///
 /// Custom [`fmt::Debug`] redacts `token`, `expected_sha256`, and `expected_txt`
 /// so challenge secrets cannot leak into logs.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CorroborationRequest {
     /// Challenge method (`http-01`, `dns-01`, or `tls-alpn-01`).
     pub method: String,
@@ -61,6 +62,17 @@ pub struct CorroborationRequest {
     /// Base64url-nopad `SHA-256(keyAuthorization)` (`dns-01` TXT value).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_txt: Option<String>,
+}
+
+/// Wire response returned by `POST /v1/corroborate`.
+///
+/// Deserialization intentionally ignores unknown fields so the RA remains
+/// forward-compatible with vantages that add informational metadata during
+/// rolling upgrades.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorroborationResponse {
+    /// Whether this vantage independently observed the expected DCV proof.
+    pub corroborated: bool,
 }
 
 impl fmt::Debug for CorroborationRequest {
@@ -161,11 +173,6 @@ impl Corroborator for PqMtlsCorroborator {
     ) -> BoxFuture<'a, CorroborationOutcome> {
         Box::pin(async move { self.corroborate_inner(request).await })
     }
-}
-
-#[derive(Deserialize)]
-struct VantageResponse {
-    corroborated: bool,
 }
 
 impl PqMtlsCorroborator {
@@ -285,7 +292,7 @@ async fn query_vantage(
             }
         }
         conn_task.abort();
-        let parsed: VantageResponse = serde_json::from_slice(&bytes).ok()?;
+        let parsed: CorroborationResponse = serde_json::from_slice(&bytes).ok()?;
         Some(parsed.corroborated)
     })
     .await;

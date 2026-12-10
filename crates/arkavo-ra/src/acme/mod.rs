@@ -146,6 +146,8 @@ async fn profile_doc(axum::extract::Path(name): axum::extract::Path<String>) -> 
 async fn acme_headers(State(app): State<App>, request: Request, next: Next) -> Response {
     let needs_nonce = request.uri().path() == "/acme/new-nonce" || request.method() == Method::POST;
     let mut response = next.run(request).await;
+    app.metrics
+        .record_acme_response(response.status().as_u16());
     if needs_nonce
         && response.status() != StatusCode::NOT_FOUND
         && let Ok(nonce) = app.store.issue_nonce()
