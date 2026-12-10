@@ -24,14 +24,25 @@ pub(crate) const INCORRECT_RESPONSE: &str = "urn:ietf:params:acme:error:incorrec
 pub(crate) const PROFILE_UNAVAILABLE: &str = "urn:arkavo:ra:error:profile-unavailable";
 pub(crate) const ALREADY_REPLACED: &str = "urn:ietf:params:acme:error:alreadyReplaced";
 
+/// JWS `alg` values accepted for account requests (RFC 9964 ML-DSA, plus ES256).
+pub(crate) const ACCOUNT_JWS_ALGS: &[&str] = &["ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "ES256"];
+/// JWS `alg` values accepted when `--require-pq-account-jws` is set.
+pub(crate) const ACCOUNT_JWS_ALGS_PQ: &[&str] = &["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"];
+
 pub(crate) struct AcmeProblem {
     type_name: &'static str,
     detail: &'static str,
+    /// RFC 8555 §6.2: `badSignatureAlgorithm` carries the accepted `alg` values.
+    algorithms: Option<&'static [&'static str]>,
 }
 
 impl AcmeProblem {
     pub(crate) fn new(type_name: &'static str, detail: &'static str) -> Self {
-        Self { type_name, detail }
+        Self {
+            type_name,
+            detail,
+            algorithms: None,
+        }
     }
 
     pub(crate) fn malformed(detail: &'static str) -> Self {
@@ -42,8 +53,15 @@ impl AcmeProblem {
         Self::new(BAD_NONCE, "bad nonce")
     }
 
-    pub(crate) fn bad_signature_algorithm() -> Self {
-        Self::new(BAD_SIGNATURE_ALGORITHM, "unsupported signature algorithm")
+    pub(crate) fn bad_signature_algorithm(require_pq: bool) -> Self {
+        Self {
+            algorithms: Some(if require_pq {
+                ACCOUNT_JWS_ALGS_PQ
+            } else {
+                ACCOUNT_JWS_ALGS
+            }),
+            ..Self::new(BAD_SIGNATURE_ALGORITHM, "unsupported signature algorithm")
+        }
     }
 
     pub(crate) fn unauthorized(detail: &'static str) -> Self {
@@ -91,7 +109,15 @@ impl AcmeProblem {
     }
 
     pub(crate) fn into_response(self) -> Response {
-        problem_response(self.type_name, self.detail)
+        match self.algorithms {
+            Some(algorithms) => {
+                let status = status_for(self.type_name);
+                let mut body = problem_value(self.type_name, self.detail, status.as_u16());
+                body["algorithms"] = serde_json::json!(algorithms);
+                problem_body(status, &body, None)
+            }
+            None => problem_response(self.type_name, self.detail),
+        }
     }
 }
 
@@ -106,7 +132,11 @@ pub(crate) fn problem_with_status(
     location: Option<&str>,
 ) -> Response {
     let body = problem_value(type_name, detail, status.as_u16());
-    let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| Vec::new());
+    problem_body(status, &body, location)
+}
+
+fn problem_body(status: StatusCode, body: &Value, location: Option<&str>) -> Response {
+    let bytes = serde_json::to_vec(body).unwrap_or_else(|_| Vec::new());
     let mut builder = Response::builder()
         .status(status)
         .header(http::header::CONTENT_TYPE, "application/problem+json")

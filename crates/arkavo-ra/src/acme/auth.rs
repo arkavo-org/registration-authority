@@ -49,7 +49,7 @@ pub(crate) fn verify_post(
     url: &str,
     mode: PostMode,
 ) -> Result<VerifiedPost, AcmeProblem> {
-    let parsed = jws::parse(body).map_err(map_jws)?;
+    let parsed = jws::parse(body).map_err(|err| map_jws(err, app.require_pq_account_jws))?;
     let nonce = parsed
         .header
         .nonce
@@ -75,7 +75,7 @@ pub(crate) fn verify_inner(
     body: &[u8],
     expected_url: &str,
 ) -> Result<VerifiedPost, AcmeProblem> {
-    let parsed = jws::parse(body).map_err(map_jws)?;
+    let parsed = jws::parse(body).map_err(|err| map_jws(err, app.require_pq_account_jws))?;
     if parsed.header.kid.is_some() || parsed.header.nonce.is_some() {
         return Err(AcmeProblem::malformed("inner jws"));
     }
@@ -99,8 +99,8 @@ fn verify_jwk(app: &App, parsed: ParsedJws) -> Result<VerifiedPost, AcmeProblem>
         .jwk
         .clone()
         .ok_or_else(|| AcmeProblem::malformed("jwk"))?;
-    let thumb =
-        jws::verify_with_policy(&parsed, &jwk, app.require_pq_account_jws).map_err(map_jws)?;
+    let thumb = jws::verify_with_policy(&parsed, &jwk, app.require_pq_account_jws)
+        .map_err(|err| map_jws(err, app.require_pq_account_jws))?;
     Ok(VerifiedPost {
         payload: parsed.payload,
         thumb,
@@ -111,7 +111,7 @@ fn verify_jwk(app: &App, parsed: ParsedJws) -> Result<VerifiedPost, AcmeProblem>
 
 fn verify_kid(app: &App, parsed: ParsedJws) -> Result<VerifiedPost, AcmeProblem> {
     if app.require_pq_account_jws && parsed.header.alg == "ES256" {
-        return Err(AcmeProblem::bad_signature_algorithm());
+        return Err(AcmeProblem::bad_signature_algorithm(true));
     }
     let kid = parsed
         .header
@@ -135,7 +135,7 @@ fn verify_kid(app: &App, parsed: ParsedJws) -> Result<VerifiedPost, AcmeProblem>
                 // The stored account key is already validated; a key-type/level mismatch
                 // against the request's JWS `alg` means the caller signed with the wrong key.
                 JwsError::BadKey => AcmeProblem::unauthorized("signature"),
-                other => map_jws(other),
+                other => map_jws(other, app.require_pq_account_jws),
             }
         })?;
     if thumb != account.thumbprint {
@@ -168,10 +168,10 @@ fn account_id(app: &App, kid: &str) -> Option<String> {
     }
 }
 
-fn map_jws(err: JwsError) -> AcmeProblem {
+fn map_jws(err: JwsError, require_pq: bool) -> AcmeProblem {
     match err {
         JwsError::Malformed => AcmeProblem::malformed("jws"),
-        JwsError::BadAlg => AcmeProblem::bad_signature_algorithm(),
+        JwsError::BadAlg => AcmeProblem::bad_signature_algorithm(require_pq),
         JwsError::BadKey => AcmeProblem::bad_public_key(),
         JwsError::BadSig => AcmeProblem::unauthorized("signature"),
     }

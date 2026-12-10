@@ -103,7 +103,8 @@ pub struct PqMtlsCorroborator {
 }
 
 impl PqMtlsCorroborator {
-    /// Validates vantage-point `https://` URLs and quorum (`1 <= quorum <= vantages.len()`).
+    /// Validates vantage-point `https://` URLs (distinct host:port) and quorum
+    /// (`max(1, n - 1) <= quorum <= n`).
     ///
     /// # Errors
     /// Fails if any URL is invalid, `vantages` is empty, or `quorum` is out of range.
@@ -113,15 +114,30 @@ impl PqMtlsCorroborator {
                 "mpic requires at least one vantage URL".into(),
             ));
         }
-        if quorum == 0 || quorum > urls.len() {
+        // At most one vantage may disagree or fail (CA/B Forum BR §3.2.2.9), so the
+        // quorum must be at least n - 1 and at most n.
+        let floor = urls.len().saturating_sub(1).max(1);
+        if quorum < floor || quorum > urls.len() {
             return Err(RaError::Config(format!(
-                "mpic quorum ({quorum}) must be between 1 and vantage count ({})",
+                "mpic quorum ({quorum}) must be between {floor} and vantage count ({})",
                 urls.len()
             )));
         }
-        let mut vantages = Vec::with_capacity(urls.len());
+        let mut vantages: Vec<ValidatedHttpsUrl> = Vec::with_capacity(urls.len());
         for url in urls {
-            vantages.push(parse_https_base_url(url, "mpic_vantage")?);
+            let vantage = parse_https_base_url(url, "mpic_vantage")?;
+            // Repeating one vantage must not count as independent corroboration.
+            if vantages.iter().any(|seen| {
+                seen.connect_host
+                    .eq_ignore_ascii_case(&vantage.connect_host)
+                    && seen.port == vantage.port
+            }) {
+                return Err(RaError::Config(format!(
+                    "mpic vantage {} is listed more than once",
+                    vantage.normalized
+                )));
+            }
+            vantages.push(vantage);
         }
         Ok(Self {
             vantages,
@@ -452,7 +468,23 @@ mod tests {
 
         // Invalid quorum rejected at construction.
         assert!(PqMtlsCorroborator::new(&[], 1, cli_tls.clone()).is_err());
-        assert!(PqMtlsCorroborator::new(&[u2], 2, cli_tls).is_err());
+        assert!(PqMtlsCorroborator::new(std::slice::from_ref(&u2), 2, cli_tls.clone()).is_err());
+        // Quorum below n - 1 lets two vantages disagree: rejected.
+        assert!(
+            PqMtlsCorroborator::new(
+                &[
+                    "https://a.example:443".to_owned(),
+                    "https://b.example:443".to_owned(),
+                    "https://c.example:443".to_owned(),
+                    "https://d.example:443".to_owned(),
+                ],
+                2,
+                cli_tls.clone()
+            )
+            .is_err()
+        );
+        // The same vantage listed twice is not independent corroboration.
+        assert!(PqMtlsCorroborator::new(&[u2.clone(), u2], 2, cli_tls).is_err());
 
         t1.abort();
         t2.abort();
