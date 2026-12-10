@@ -974,16 +974,51 @@ readyz_require_ca = true
     .map_err(|e| e.to_string())?;
     assert!(ResolvedConfig::from_cli(bad_cidr_cli).is_err());
 
+    // Verify deduplication of equivalent CIDRs (host bits masked), TOML-only
+    // readyz_require_ca, bare --readyz-require-ca flag, and vantage TOML+CLI union.
+    let cli_dedup = Cli::try_parse_from([
+        "arkavo-ra",
+        "--config",
+        cidr_toml.to_str().unwrap_or(""),
+        "--block-cidr",
+        "34.118.224.99/20",
+    ])
+    .map_err(|e| e.to_string())?;
+    let cfg_dedup = ResolvedConfig::from_cli(cli_dedup).map_err(|e| e.to_string())?;
+    assert_eq!(cfg_dedup.blocked_cidrs.len(), 1);
+    assert!(cfg_dedup.readyz_require_ca);
+
+    let cli_bare_flag = Cli::try_parse_from([
+        "arkavo-ra",
+        "--config",
+        ra_toml.to_str().unwrap_or(""),
+        "--readyz-require-ca",
+    ])
+    .map_err(|e| e.to_string())?;
+    let cfg_bare = ResolvedConfig::from_cli(cli_bare_flag).map_err(|e| e.to_string())?;
+    assert!(cfg_bare.readyz_require_ca);
+
+    let v_cidr_toml = dir.path().join("vantage-cidr.toml");
+    std::fs::write(
+        &v_cidr_toml,
+        r#"
+server_cert = "/etc/vantage/server.crt"
+server_key = "/etc/vantage/server.key"
+client_auth_root = "/etc/vantage/client-root.crt"
+blocked_cidrs = ["34.118.224.0/20"]
+"#,
+    )
+    .map_err(|e| e.to_string())?;
     let v_cidr_cli = VantageCli::try_parse_from([
         "arkavo-mpic-vantage",
         "--config",
-        v_toml.to_str().unwrap_or(""),
+        v_cidr_toml.to_str().unwrap_or(""),
         "--block-cidr",
-        "34.118.224.0/20",
+        "2606:2800:220::/48",
     ])
     .map_err(|e| e.to_string())?;
     let v_cidr_cfg = VantageConfig::from_cli(v_cidr_cli).map_err(|e| e.to_string())?;
-    assert_eq!(v_cidr_cfg.blocked_cidrs.len(), 1);
+    assert_eq!(v_cidr_cfg.blocked_cidrs.len(), 2);
 
     // Verify TcpHttp01 and TcpTlsAlpn01 reject Azure WireServer, OCI metadata, and custom CIDRs.
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1137,6 +1172,75 @@ async fn admin_healthz_readyz_and_metrics_endpoints() -> Result<(), String> {
     assert!(body.contains(r#""ca_reachable":true"#));
     let _ = s_tx.send(true);
     let _ = strict_task.await;
+
+    // Hanging CA readiness check must NOT stall /readyz past its tight 500ms budget
+    // (keeps K8s kubelet probes with 1s timeout from dropping RA pods).
+    struct HangingCa;
+    impl CaClient for HangingCa {
+        fn issue<'a>(
+            &'a self,
+            _req: IssueRequest,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<IssueResponse, CaError>> + Send + 'a>,
+        > {
+            Box::pin(async { Err(CaError::transport("unused")) })
+        }
+        fn status<'a>(
+            &'a self,
+            _req: StatusRequest,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<StatusResponse, CaError>> + Send + 'a>,
+        > {
+            Box::pin(async { Err(CaError::transport("unused")) })
+        }
+        fn check_ready<'a>(
+            &'a self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CaError>> + Send + 'a>>
+        {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(())
+            })
+        }
+    }
+    let hang_metrics = Arc::new(RaMetrics::new());
+    let hang_draining = Arc::new(AtomicBool::new(false));
+    let hang_store = Store::open(&dir.path().join("hang.db")).map_err(|e| e.to_string())?;
+    let hang_listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let hang_addr = hang_listener.local_addr().map_err(|e| e.to_string())?;
+    let (h_tx, h_rx) = watch::channel(false);
+    let hang_task = tokio::spawn(serve_admin(
+        hang_listener,
+        ra_admin_router(
+            hang_store,
+            Arc::new(HangingCa),
+            Arc::clone(&hang_metrics),
+            hang_draining,
+            false,
+        ),
+        h_rx,
+        Duration::from_secs(5),
+    ));
+    let probe_start = std::time::Instant::now();
+    let (status, _, body) = http_get_plain(hang_addr, "/readyz").await?;
+    assert!(
+        probe_start.elapsed() < Duration::from_secs(2),
+        "hanging CA probe must time out quickly, took {:?}",
+        probe_start.elapsed()
+    );
+    assert_eq!(status, 200);
+    assert!(body.contains(r#""ca_reachable":false"#));
+    let _ = h_tx.send(true);
+    let _ = hang_task.await;
+
+    // Monotonic timestamp guard: an older slow Ok result must not overwrite a newer false.
+    let mono = RaMetrics::new();
+    let older = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let newer = std::time::Instant::now();
+    mono.set_ca_reachable_at(newer, false);
+    mono.set_ca_reachable_at(older, true);
+    assert!(mono.render_prometheus().contains("ra_ca_reachable 0"));
 
     // Also verify vantage admin router /healthz, /readyz, /metrics.
     let v_metrics = Arc::new(arkavo_ra::VantageMetrics::new());

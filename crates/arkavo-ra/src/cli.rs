@@ -324,6 +324,8 @@ impl ResolvedConfig {
     }
 }
 
+const MAX_BLOCKED_CIDRS: usize = 1024;
+
 /// Parses and combines TOML `blocked_cidrs` and CLI `--block-cidr` entries
 /// (union semantics so CLI flags never drop TOML SSRF blocks).
 pub(crate) fn parse_blocked_cidrs(
@@ -331,10 +333,19 @@ pub(crate) fn parse_blocked_cidrs(
     from_cli: &[String],
 ) -> Result<Vec<IpCidr>, RaError> {
     let mut parsed = Vec::with_capacity(from_file.len().saturating_add(from_cli.len()));
-    for raw in from_file.iter().chain(from_cli.iter()) {
+    for (source, raw) in from_file
+        .iter()
+        .map(|s| ("blocked_cidrs", s))
+        .chain(from_cli.iter().map(|s| ("--block-cidr", s)))
+    {
         let cidr = IpCidr::parse(raw)
-            .map_err(|reason| RaError::Config(format!("invalid block_cidr `{raw}`: {reason}")))?;
+            .map_err(|reason| RaError::Config(format!("invalid {source} `{raw}`: {reason}")))?;
         if !parsed.contains(&cidr) {
+            if parsed.len() >= MAX_BLOCKED_CIDRS {
+                return Err(RaError::Config(format!(
+                    "blocked_cidrs exceeds maximum of {MAX_BLOCKED_CIDRS} entries"
+                )));
+            }
             parsed.push(cidr);
         }
     }

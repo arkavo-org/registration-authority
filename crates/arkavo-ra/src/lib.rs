@@ -185,12 +185,9 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
             );
         }
         let admin_listener = std::net::TcpListener::bind(admin_addr)?;
-        let startup_ca = Arc::clone(&ca) as Arc<dyn CaClient>;
-        let startup_metrics = Arc::clone(&metrics);
-        tokio::spawn(async move {
-            let reachable = startup_ca.check_ready().await.is_ok();
-            startup_metrics.set_ca_reachable(reachable);
-        });
+        let prober_ca = Arc::clone(&ca) as Arc<dyn CaClient>;
+        let prober_metrics = Arc::clone(&metrics);
+        let mut prober_shutdown = admin_shutdown_rx.clone();
         let admin_router = admin::ra_admin_router(
             store.clone(),
             ca as Arc<dyn CaClient>,
@@ -199,12 +196,32 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
             cfg.readyz_require_ca,
         );
         Some(tokio::spawn(async move {
+            let prober = tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(15));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = prober_shutdown.changed() => break,
+                        _ = ticker.tick() => {
+                            let started = std::time::Instant::now();
+                            let reachable = tokio::select! {
+                                biased;
+                                _ = prober_shutdown.changed() => break,
+                                res = prober_ca.check_ready() => res.is_ok(),
+                            };
+                            prober_metrics.set_ca_reachable_at(started, reachable);
+                        }
+                    }
+                }
+            });
             if let Err(err) =
                 admin::serve_admin(admin_listener, admin_router, admin_shutdown_rx, drain_timeout)
                     .await
             {
                 tracing::warn!(target: "arkavo_ra", error = %err, "admin.listener_failed");
             }
+            let _ = prober.await;
         }))
     } else {
         None

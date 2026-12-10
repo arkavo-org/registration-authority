@@ -146,6 +146,10 @@ fn is_global_ipv6(ip: Ipv6Addr) -> bool {
     if s[0] == 0x2001 && (s[1] & 0xfe00) == 0 {
         return false;
     }
+    // 2002::/16 (RFC 3056 / RFC 7526 deprecated 6to4, embeds arbitrary IPv4)
+    if s[0] == 0x2002 {
+        return false;
+    }
     // fc00::/7 (RFC 4193 unique local)
     if (s[0] & 0xfe00) == 0xfc00 {
         return false;
@@ -197,6 +201,17 @@ impl IpCidr {
                 if prefix_len > 128 {
                     return Err("IPv6 CIDR prefix length must be 0..=128");
                 }
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    if prefix_len < 96 {
+                        return Err("IPv4-mapped IPv6 CIDR prefix length must be 96..=128");
+                    }
+                    let v4_prefix = prefix_len - 96;
+                    let masked = mask_ipv4(v4, v4_prefix);
+                    return Ok(Self {
+                        network: IpAddr::V4(masked),
+                        prefix_len: v4_prefix,
+                    });
+                }
                 let masked = mask_ipv6(v6, prefix_len);
                 Ok(Self {
                     network: IpAddr::V6(masked),
@@ -206,8 +221,8 @@ impl IpCidr {
         }
     }
 
-    /// Returns `true` if `ip` (including IPv4-mapped IPv6 equivalents) falls
-    /// within this CIDR prefix.
+    /// Returns `true` if `ip` (including IPv4-mapped IPv6 equivalents for IPv4
+    /// CIDRs) falls within this CIDR prefix.
     #[must_use]
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (self.network, ip) {
@@ -216,9 +231,9 @@ impl IpCidr {
                 .to_ipv4_mapped()
                 .is_some_and(|v4| mask_ipv4(v4, self.prefix_len) == net),
             (IpAddr::V6(net), IpAddr::V6(target)) => mask_ipv6(target, self.prefix_len) == net,
-            (IpAddr::V6(net), IpAddr::V4(target)) => {
-                mask_ipv6(target.to_ipv6_mapped(), self.prefix_len) == net
-            }
+            // IPv4-mapped IPv6 CIDRs are normalized to V4 in `parse`, so a pure
+            // IPv6 CIDR (including `::/0`) never accidentally blocks IPv4 targets.
+            (IpAddr::V6(_), IpAddr::V4(_)) => false,
         }
     }
 }
@@ -833,6 +848,7 @@ mod tests {
             "64:ff9b::1",
             "100::1",
             "2001:db8::1",
+            "2002:a9fe:a9fe::1",
             "fc00::1",
             "fd12:3456::1",
             "fe80::1",
@@ -871,14 +887,26 @@ mod tests {
         let all_v4 = IpCidr::parse("0.0.0.0/0").map_err(str::to_owned)?;
         assert!(all_v4.contains(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
         let all_v6 = IpCidr::parse("::/0").map_err(str::to_owned)?;
-        let sample_v6: IpAddr = "2606:2800:220::1".parse().map_err(|e: std::net::AddrParseError| e.to_string())?;
+        let sample_v6: IpAddr = "2606:2800:220::1"
+            .parse()
+            .map_err(|e: std::net::AddrParseError| e.to_string())?;
         assert!(all_v6.contains(sample_v6));
+        // Pure IPv6 ::/0 must not accidentally block IPv4 targets.
+        assert!(!all_v6.contains(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+
+        // IPv4-mapped IPv6 CIDR with >= /96 normalizes to IPv4; < /96 is rejected.
+        let mapped_v4 = IpCidr::parse("::ffff:34.118.224.0/116").map_err(str::to_owned)?;
+        assert_eq!(mapped_v4, v4_cidr);
+        assert!(mapped_v4.contains(IpAddr::V4(Ipv4Addr::new(34, 118, 224, 1))));
+        assert!(IpCidr::parse("::ffff:34.118.224.0/20").is_err());
 
         for bad in [
             "",
             "10.0.0.1",
             "10.0.0.0/33",
             "2001:db8::/129",
+            "::ffff:10.0.0.0/24",
+            "::ffff:10.0.0.0/95",
             "10.0.0.0/-1",
             "10.0.0.0/+24",
             " 10.0.0.0/24",
@@ -911,7 +939,18 @@ mod tests {
             assert!(is_allowed_ip(ip, &blocked), "{ok} should be allowed");
         }
 
-        let resolver = OverrideResolver::with_blocked_cidrs(HashMap::new(), blocked);
+        let mut map = HashMap::new();
+        map.insert(
+            "mtc.example.test".to_string(),
+            IpAddr::V4(Ipv4Addr::new(34, 118, 224, 5)),
+        );
+        let resolver = OverrideResolver::with_blocked_cidrs(map, blocked);
+        // Explicit --resolve testbed override takes precedence over blocked_cidrs,
+        // while non-overridden lookups still enforce blocked_cidrs.
+        assert_eq!(
+            resolver.resolve("mtc.example.test"),
+            Ok(IpAddr::V4(Ipv4Addr::new(34, 118, 224, 5)))
+        );
         assert_eq!(resolver.resolve("34.118.224.1"), Err(Http01Error::Resolve));
         assert_eq!(resolver.resolve("168.63.129.16"), Err(Http01Error::Resolve));
         assert_eq!(resolver.resolve("192.0.0.192"), Err(Http01Error::Resolve));

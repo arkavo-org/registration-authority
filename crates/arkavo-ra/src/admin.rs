@@ -34,6 +34,7 @@ const MAX_ADMIN_CONNECTIONS: usize = 32;
 const ADMIN_CONCURRENCY_LIMIT: usize = 32;
 const ADMIN_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const ADMIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const READYZ_CA_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const ADMIN_MAX_HEADERS: usize = 32;
 const ADMIN_MAX_BUF_SIZE: usize = 16 * 1024;
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -81,8 +82,12 @@ pub fn ra_admin_router(
                     tokio::task::spawn_blocking(move || sqlite_store.check_ready()).await,
                     Ok(Ok(()))
                 );
-                let ca_ok = ca.check_ready().await.is_ok();
-                metrics.set_ca_reachable(ca_ok);
+                let probe_started = std::time::Instant::now();
+                let ca_ok = matches!(
+                    tokio::time::timeout(READYZ_CA_PROBE_TIMEOUT, ca.check_ready()).await,
+                    Ok(Ok(()))
+                );
+                metrics.set_ca_reachable_at(probe_started, ca_ok);
                 let sqlite_str = if sqlite_ok { "ok" } else { "error" };
                 let ca_str = if ca_ok { "ok" } else { "error" };
                 let ready = sqlite_ok && (!readyz_require_ca || ca_ok);
