@@ -1746,9 +1746,9 @@ mod protocol_tests {
             .expect("fresh nonce")
             .to_string();
 
-        // Consuming past the spent cap (4) rotates the HMAC key and invalidates older nonces
-        // so previously spent nonces can never replay while memory stays bounded.
-        for n in &issued[1..=4] {
+        // Consuming up to the spent cap (4) retires gen 0 and rotates to a fresh active key,
+        // while keeping outstanding live nonces from gen 0 valid across rotation.
+        for n in &issued[1..4] {
             let req = key.sign_jws_jwk(
                 &new_acct,
                 Some(n),
@@ -1757,27 +1757,42 @@ mod protocol_tests {
             let (status, _, _) = post_jose(&router, "/acme/new-account", req).await;
             assert_eq!(status, StatusCode::OK);
         }
-        // Key rotated on the 5th consumption (when spent.len() == cap); spent map was cleared
-        // and issued[5] minted under the old key is now invalid.
-        assert_eq!(store.nonce_count().expect("count"), 0);
-        let rotated_req = key.sign_jws_jwk(
-            &new_acct,
-            Some(&issued[5]),
-            Some(&json!({"onlyReturnExisting": true})),
-        );
-        let (status, _, bytes) = post_jose(&router, "/acme/new-account", rotated_req).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        let err: Value = serde_json::from_slice(&bytes).expect("err");
-        assert_eq!(err["type"], "urn:ietf:params:acme:error:badNonce");
-
-        // Fresh nonce from before rotation is also rejected; get a post-rotation nonce and verify it works.
-        let stale_req = key.sign_jws_jwk(
+        // `fresh_nonce` was minted under gen 0 before rotation; it must STILL succeed
+        // across rotation so other clients' in-flight nonces are never broken!
+        let retired_ok_req = key.sign_jws_jwk(
             &new_acct,
             Some(&fresh_nonce),
             Some(&json!({"onlyReturnExisting": true})),
         );
-        let (status, headers, _) = post_jose(&router, "/acme/new-account", stale_req).await;
+        let (status, _, _) = post_jose(&router, "/acme/new-account", retired_ok_req.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        // Replaying `fresh_nonce` must still fail with badNonce.
+        let (status, _, bytes) = post_jose(&router, "/acme/new-account", retired_ok_req).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        let err: Value = serde_json::from_slice(&bytes).expect("err");
+        assert_eq!(err["type"], "urn:ietf:params:acme:error:badNonce");
+
+        // Drive two more full generations (2 * 4 = 8 consumptions) to evict gen 0 cleanly.
+        for _ in 0..8 {
+            let n = get_nonce(&router).await;
+            let req = key.sign_jws_jwk(
+                &new_acct,
+                Some(&n),
+                Some(&json!({"onlyReturnExisting": true})),
+            );
+            let (status, _, _) = post_jose(&router, "/acme/new-account", req).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        // Gen 0 is now evicted past MAX_RETIRED_NONCE_GENS (2); `issued[5]` is rejected.
+        let evicted_req = key.sign_jws_jwk(
+            &new_acct,
+            Some(&issued[5]),
+            Some(&json!({"onlyReturnExisting": true})),
+        );
+        let (status, headers, bytes) = post_jose(&router, "/acme/new-account", evicted_req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let err: Value = serde_json::from_slice(&bytes).expect("err");
+        assert_eq!(err["type"], "urn:ietf:params:acme:error:badNonce");
         let post_rot_nonce = headers
             .get("replay-nonce")
             .and_then(|v| v.to_str().ok())
@@ -4289,5 +4304,64 @@ mod protocol_tests {
         assert_eq!(status, StatusCode::OK);
         let done_ord: Value = serde_json::from_slice(&bytes).expect("done");
         assert_eq!(done_ord["status"], "valid");
+
+        // Non-transient CA status error (e.g. HTTP 404 unknown issuance -> CaClass::Internal)
+        // must transition the order to terminal `invalid` instead of looping in `processing`.
+        struct PermanentStatusErrorCa;
+        impl CaClient for PermanentStatusErrorCa {
+            fn issue<'a>(
+                &'a self,
+                request: IssueRequest,
+            ) -> CaFuture<'a, Result<IssueResponse, CaError>> {
+                Box::pin(async move {
+                    Ok(IssueResponse {
+                        issuance_id: format!("iss-perm-{}", request.request_id),
+                        state: IssuanceState::Logged,
+                        serial: "0x43".into(),
+                        log_number: Some(1),
+                        index: Some(0),
+                        retry_after: 0,
+                    })
+                })
+            }
+
+            fn status<'a>(
+                &'a self,
+                _request: StatusRequest,
+            ) -> CaFuture<'a, Result<StatusResponse, CaError>> {
+                Box::pin(async {
+                    Err(CaError {
+                        http_status: 404,
+                        problem_type: "urn:arkavo:ca:error:not-found".into(),
+                        detail: "unknown issuance".into(),
+                    })
+                })
+            }
+        }
+        let perm_router = crate::acme::router(App::new(
+            BASE.into(),
+            store,
+            Arc::new(PermanentStatusErrorCa),
+            mock_http01.clone() as Arc<dyn Http01Client>,
+        ));
+        let (ord3_url, ord3_json) = create_order(&perm_router, &key, &kid, "perm404.example.test").await;
+        pass_single_http01(&perm_router, &mock_http01, &key, &kid, &ord3_json).await;
+        let fin3_url = ord3_json["finalize"].as_str().expect("fin3");
+        let csr3 = build_csr("perm404.example.test");
+        let nonce = get_nonce(&perm_router).await;
+        let b3 = key.sign_jws_kid(
+            &kid,
+            fin3_url,
+            Some(&nonce),
+            Some(&json!({ "csr": URL_SAFE_NO_PAD.encode(&csr3) })),
+        );
+        let (status, _, _) = post_jose(&perm_router, path_of(fin3_url), b3).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let nonce = get_nonce(&perm_router).await;
+        let poll3 = key.sign_jws_kid(&kid, &ord3_url, Some(&nonce), None);
+        let (status, _, bytes) = post_jose(&perm_router, path_of(&ord3_url), poll3).await;
+        assert_eq!(status, StatusCode::OK);
+        let ord3_final: Value = serde_json::from_slice(&bytes).expect("ord3");
+        assert_eq!(ord3_final["status"], "invalid");
     }
 }

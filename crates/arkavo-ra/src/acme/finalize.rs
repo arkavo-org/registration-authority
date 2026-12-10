@@ -530,10 +530,10 @@ fn apply_status_error(
                 .set_invalid(order_id, UNAUTHORIZED, "validation stale");
             AcmeProblem::unauthorized("validation stale").into_response()
         }
-        CaClass::Transport | CaClass::Internal => {
+        CaClass::Transport => {
             // Never permanently invalidate an order that already has a CA `issuance_id`
-            // on transient or ambiguous CA status errors; keep `processing` so the
-            // client can poll again and retrieve the logged certificate.
+            // on transient CA status errors (0, 408, 429, 5xx); keep `processing` so
+            // the client can poll again and retrieve the logged certificate.
             let order = reload(app, order_id)?;
             let mut resp = json::order_response(app, &order, StatusCode::OK, false)?;
             resp.headers_mut().insert(
@@ -541,6 +541,10 @@ fn apply_status_error(
                 http::HeaderValue::from_static("1"),
             );
             return Ok(resp);
+        }
+        CaClass::Internal => {
+            let _ = app.store.set_invalid(order_id, SERVER_INTERNAL, "CA error");
+            problem::problem_response(SERVER_INTERNAL, "CA error")
         }
     };
     Ok(response)

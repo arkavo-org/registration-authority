@@ -6,7 +6,7 @@
 //! serial because the returned PEM is not parsed. Challenge tokens are stored
 //! and are not written to tracing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{OpenOptions, Permissions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -104,20 +104,37 @@ const NONCE_TTL: i64 = 60 * 60;
 const NONCE_CLOCK_SKEW: i64 = 5;
 const ORDER_WINDOW: i64 = 60 * 60;
 const ORDER_LIMIT: i64 = 10;
-const DEFAULT_MAX_NONCES: usize = 10_000;
+const DEFAULT_MAX_NONCES: usize = 100_000;
+const MAX_RETIRED_NONCE_GENS: usize = 2;
 const NONCE_BYTES_LEN: usize = 8 + 16 + 16;
 
-struct NonceState {
+struct NonceGeneration {
     key: hmac::Key,
     spent: HashMap<[u8; 16], i64>,
+    max_expires: i64,
+}
+
+impl NonceGeneration {
+    fn new() -> Result<Self, StoreError> {
+        Ok(Self {
+            key: random_hmac_key()?,
+            spent: HashMap::new(),
+            max_expires: 0,
+        })
+    }
+}
+
+struct NonceState {
+    active: NonceGeneration,
+    retired: VecDeque<NonceGeneration>,
     max_spent: usize,
 }
 
 impl NonceState {
     fn new(max_spent: usize) -> Result<Self, StoreError> {
         Ok(Self {
-            key: random_hmac_key()?,
-            spent: HashMap::new(),
+            active: NonceGeneration::new()?,
+            retired: VecDeque::new(),
             max_spent: max_spent.max(1),
         })
     }
@@ -526,7 +543,12 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn nonce_count(&self) -> Result<i64, StoreError> {
         let guard = self.nonces.lock().map_err(|_| StoreError::Poison)?;
-        Ok(i64::try_from(guard.spent.len()).unwrap_or(i64::MAX))
+        let total = guard
+            .active
+            .spent
+            .len()
+            .saturating_add(guard.retired.iter().map(|g| g.spent.len()).sum());
+        Ok(i64::try_from(total).unwrap_or(i64::MAX))
     }
 
     #[cfg(test)]
@@ -621,7 +643,8 @@ impl Store {
     /// Returns an error when the clock, RNG, or nonce state lock fails.
     pub fn issue_nonce(&self) -> Result<String, StoreError> {
         let now = now_i64()?;
-        let expires = u64::try_from(now.saturating_add(NONCE_TTL)).map_err(|_| StoreError::Clock)?;
+        let expires_i64 = now.saturating_add(NONCE_TTL);
+        let expires = u64::try_from(expires_i64).map_err(|_| StoreError::Clock)?;
         let mut id = [0u8; 16];
         SystemRandom::new()
             .fill(&mut id)
@@ -630,8 +653,9 @@ impl Store {
         msg[..8].copy_from_slice(&expires.to_be_bytes());
         msg[8..].copy_from_slice(&id);
         let tag = {
-            let guard = self.nonces.lock().map_err(|_| StoreError::Poison)?;
-            hmac::sign(&guard.key, &msg)
+            let mut guard = self.nonces.lock().map_err(|_| StoreError::Poison)?;
+            guard.active.max_expires = guard.active.max_expires.max(expires_i64);
+            hmac::sign(&guard.active.key, &msg)
         };
         let mut raw = [0u8; NONCE_BYTES_LEN];
         raw[..24].copy_from_slice(&msg);
@@ -643,9 +667,12 @@ impl Store {
     /// writing to SQLite.
     ///
     /// Because the HMAC key is process-ephemeral, process restarts automatically
-    /// invalidate all prior nonces. When the bounded spent-nonce set reaches
-    /// `max_spent`, the HMAC key is rotated and the spent set is cleared so
-    /// previously spent nonces can never be replayed while memory stays bounded.
+    /// invalidate all prior nonces. When the active generation's spent set
+    /// reaches `max_spent`, the active `(key, spent)` generation is retired
+    /// into a bounded queue (`MAX_RETIRED_NONCE_GENS`) while a fresh active key
+    /// is installed. Outstanding live nonces held by other clients therefore
+    /// remain valid across rotations without weakening single-use replay
+    /// protection or allowing unbounded memory growth.
     ///
     /// # Errors
     /// Returns an error when the clock, RNG, or nonce state lock fails.
@@ -671,24 +698,55 @@ impl Store {
         let presented_tag = &raw[24..40];
 
         let mut guard = self.nonces.lock().map_err(|_| StoreError::Poison)?;
-        let expected_tag = hmac::sign(&guard.key, &raw[..24]);
-        if verify_slices_are_equal(&expected_tag.as_ref()[..16], presented_tag).is_err() {
+        guard.retired.retain(|entry| entry.max_expires > now);
+
+        let active_tag = hmac::sign(&guard.active.key, &raw[..24]);
+        if verify_slices_are_equal(&active_tag.as_ref()[..16], presented_tag).is_ok() {
+            if guard.active.spent.contains_key(&id) {
+                return Ok(false);
+            }
+            if guard.active.spent.len() >= guard.max_spent {
+                guard.active.spent.retain(|_, exp| *exp > now);
+            }
+            guard.active.spent.insert(id, expires);
+            guard.active.max_expires = guard.active.max_expires.max(expires);
+            if guard.active.spent.len() >= guard.max_spent {
+                let retired = std::mem::replace(&mut guard.active, NonceGeneration::new()?);
+                guard.retired.push_back(retired);
+                while guard.retired.len() > MAX_RETIRED_NONCE_GENS {
+                    guard.retired.pop_front();
+                }
+            }
+            return Ok(true);
+        }
+
+        let matched_idx = guard.retired.iter().rposition(|entry| {
+            let tag = hmac::sign(&entry.key, &raw[..24]);
+            verify_slices_are_equal(&tag.as_ref()[..16], presented_tag).is_ok()
+        });
+        let Some(idx) = matched_idx else {
             return Ok(false);
-        }
-        if guard.spent.contains_key(&id) {
-            return Ok(false);
-        }
-        if guard.spent.len() >= guard.max_spent {
-            guard.spent.retain(|_, exp| *exp > now);
-        }
-        if guard.spent.len() >= guard.max_spent {
-            // Rotate the process-ephemeral key and clear the spent set: all
-            // nonces minted under the previous key (including this one and
-            // every previously spent nonce) immediately become invalid.
-            guard.key = random_hmac_key()?;
-            guard.spent.clear();
-        } else {
-            guard.spent.insert(id, expires);
+        };
+        let retired_cap = guard.max_spent.saturating_mul(2);
+        let drop_gen = {
+            let Some(entry) = guard.retired.get_mut(idx) else {
+                return Ok(false);
+            };
+            if entry.spent.contains_key(&id) {
+                return Ok(false);
+            }
+            if entry.spent.len() >= retired_cap {
+                entry.spent.retain(|_, exp| *exp > now);
+            }
+            if entry.spent.len() >= retired_cap {
+                true
+            } else {
+                entry.spent.insert(id, expires);
+                false
+            }
+        };
+        if drop_gen {
+            guard.retired.remove(idx);
         }
         Ok(true)
     }
@@ -2000,22 +2058,31 @@ mod tests {
         let n5 = store.issue_nonce().map_err(|e| e.to_string())?;
         assert_eq!(store.nonce_count().map_err(|e| e.to_string())?, 0);
 
-        // Consuming nonces is strictly single-use; replaying fails.
+        // Consuming 3 nonces saturates gen 0 and retires it while rotating active key.
         assert!(store.consume_nonce(&n1).map_err(|e| e.to_string())?);
         assert!(!store.consume_nonce(&n1).map_err(|e| e.to_string())?);
         assert!(store.consume_nonce(&n2).map_err(|e| e.to_string())?);
         assert!(store.consume_nonce(&n3).map_err(|e| e.to_string())?);
         assert_eq!(store.nonce_count().map_err(|e| e.to_string())?, 3);
 
-        // Consuming a 4th nonce hits the spent cap (3): rotates the HMAC key and
-        // clears the spent map so previously issued/spent nonces can never replay.
+        // Outstanding live nonce `n4` from retired gen 0 STILL succeeds across rotation,
+        // while replaying `n1` or `n4` is still rejected.
         assert!(store.consume_nonce(&n4).map_err(|e| e.to_string())?);
-        assert_eq!(store.nonce_count().map_err(|e| e.to_string())?, 0);
         assert!(!store.consume_nonce(&n4).map_err(|e| e.to_string())?);
         assert!(!store.consume_nonce(&n1).map_err(|e| e.to_string())?);
-        assert!(!store.consume_nonce(&n5).map_err(|e| e.to_string())?);
 
-        // Newly issued nonces under the rotated key work normally.
+        // Drive two more full generations to evict gen 0 beyond MAX_RETIRED_NONCE_GENS (2).
+        for _ in 0..2 {
+            for _ in 0..3 {
+                let g = store.issue_nonce().map_err(|e| e.to_string())?;
+                assert!(store.consume_nonce(&g).map_err(|e| e.to_string())?);
+            }
+        }
+        // Gen 0 was evicted once 2 newer generations retired; neither n5 nor n1 can be used.
+        assert!(!store.consume_nonce(&n5).map_err(|e| e.to_string())?);
+        assert!(!store.consume_nonce(&n1).map_err(|e| e.to_string())?);
+
+        // Newly issued nonces under the current active key work normally.
         let fresh = store.issue_nonce().map_err(|e| e.to_string())?;
         assert!(store.consume_nonce(&fresh).map_err(|e| e.to_string())?);
         assert!(!store.consume_nonce(&fresh).map_err(|e| e.to_string())?);
