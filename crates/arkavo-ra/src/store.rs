@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS orders (
     csr_der BLOB,
     issuance_id TEXT,
     certificate_pem TEXT,
+    landmark_certificate_pem TEXT,
     serial TEXT,
     not_before INTEGER,
     not_after INTEGER,
@@ -104,7 +105,7 @@ const DEFAULT_MAX_NONCES: usize = 10_000;
 const EXPIRED_ORDER_ERROR: &str = "urn:ietf:params:acme:error:orderNotReady";
 const EXPIRED_AUTHZ_ERROR: &str = "urn:ietf:params:acme:error:unauthorized";
 
-const ORDER_COLS: &str = "o.id, o.account_id, o.status, o.profile, o.identifiers_json, o.csr_der, o.issuance_id, o.certificate_pem, o.serial, o.not_before, o.not_after, o.expires, o.error_type, o.error_detail, o.created_at, r.cert_id";
+const ORDER_COLS: &str = "o.id, o.account_id, o.status, o.profile, o.identifiers_json, o.csr_der, o.issuance_id, o.certificate_pem, o.landmark_certificate_pem, o.serial, o.not_before, o.not_after, o.expires, o.error_type, o.error_detail, o.created_at, r.cert_id";
 
 /// Failure opening or updating the database.
 #[derive(Debug, thiserror::Error)]
@@ -173,6 +174,8 @@ pub struct OrderRow {
     pub issuance_id: Option<String>,
     /// PEM returned by the CA.
     pub certificate_pem: Option<String>,
+    /// Landmark-relative PEM returned by the CA once a covering landmark exists.
+    pub landmark_certificate_pem: Option<String>,
     /// CA serial (`0x` hex), not parsed from the PEM.
     pub serial: Option<String>,
     /// Certificate notBefore, Unix seconds.
@@ -189,6 +192,22 @@ pub struct OrderRow {
     pub created_at: i64,
     /// Optional `RFC 9773` §5 predecessor `certID` replaced by this order.
     pub replaces: Option<String>,
+}
+
+/// Issued certificate data recorded when an order transitions to `valid`.
+pub struct IssuedOrderCert<'a> {
+    /// Standalone MTC certificate PEM.
+    pub pem: &'a str,
+    /// Optional landmark-relative MTC PEM if already available from the CA.
+    pub landmark_pem: Option<&'a str>,
+    /// CA serial (`0x`-prefixed hex).
+    pub serial: &'a str,
+    /// Certificate `notBefore`, Unix seconds.
+    pub not_before: Option<u64>,
+    /// Certificate `notAfter`, Unix seconds.
+    pub not_after: Option<u64>,
+    /// Extracted `RFC 9773` ARI identifier (`(issuer_aki, serial_der)`).
+    pub ari_id: Option<&'a AriCertId>,
 }
 
 /// Issued certificate ARI metadata keyed by `(issuer_aki, serial_der)`.
@@ -418,6 +437,7 @@ impl Store {
         }
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
+        ensure_orders_column(&conn, "landmark_certificate_pem", "TEXT")?;
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
@@ -464,6 +484,20 @@ impl Store {
         conn.execute(
             "UPDATE authorizations SET expires = ?1 WHERE id = ?2",
             params![expires, authz_id],
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_order_not_after_for_test(
+        &self,
+        order_id: &str,
+        not_after: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE orders SET not_after = ?1 WHERE id = ?2",
+            params![not_after, order_id],
         )?;
         Ok(())
     }
@@ -1060,25 +1094,17 @@ impl Store {
     ///
     /// # Errors
     /// Returns an error when the clock, permissions, or the database fail.
-    pub fn set_valid(
-        &self,
-        order_id: &str,
-        pem: &str,
-        serial: &str,
-        not_before: Option<u64>,
-        not_after: Option<u64>,
-        ari_id: Option<&AriCertId>,
-    ) -> Result<(), StoreError> {
+    pub fn set_valid(&self, order_id: &str, cert: IssuedOrderCert<'_>) -> Result<(), StoreError> {
         let now = now_i64()?;
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let nb = opt_i64(not_before);
-        let na = opt_i64(not_after);
+        let nb = opt_i64(cert.not_before);
+        let na = opt_i64(cert.not_after);
         tx.execute(
-            "UPDATE orders SET status = 'valid', certificate_pem = ?1, serial = ?2, not_before = ?3, not_after = ?4, error_type = NULL, error_detail = NULL WHERE id = ?5",
-            params![pem, serial, nb, na, order_id],
+            "UPDATE orders SET status = 'valid', certificate_pem = ?1, landmark_certificate_pem = COALESCE(?2, landmark_certificate_pem), serial = ?3, not_before = ?4, not_after = ?5, error_type = NULL, error_detail = NULL WHERE id = ?6",
+            params![cert.pem, cert.landmark_pem, cert.serial, nb, na, order_id],
         )?;
-        if let Some(id) = ari_id
+        if let Some(id) = cert.ari_id
             && let Some(account_id) = tx
                 .query_row(
                     "SELECT account_id FROM orders WHERE id = ?1",
@@ -1110,6 +1136,21 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        drop(conn);
+        self.restrict()?;
+        Ok(())
+    }
+
+    /// Persists the landmark-relative MTC PEM for a `valid` order (`PLANTS-09` §9.1).
+    ///
+    /// # Errors
+    /// Returns an error when permissions or the database fail.
+    pub fn set_landmark_cert(&self, order_id: &str, landmark_pem: &str) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE orders SET landmark_certificate_pem = ?1 WHERE id = ?2 AND status = 'valid'",
+            params![landmark_pem, order_id],
+        )?;
         drop(conn);
         self.restrict()?;
         Ok(())
@@ -1542,15 +1583,34 @@ fn order_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OrderRow> {
         csr_der: row.get(5)?,
         issuance_id: row.get(6)?,
         certificate_pem: row.get(7)?,
-        serial: row.get(8)?,
-        not_before: row.get(9)?,
-        not_after: row.get(10)?,
-        expires: row.get(11)?,
-        error_type: row.get(12)?,
-        error_detail: row.get(13)?,
-        created_at: row.get(14)?,
-        replaces: row.get(15)?,
+        landmark_certificate_pem: row.get(8)?,
+        serial: row.get(9)?,
+        not_before: row.get(10)?,
+        not_after: row.get(11)?,
+        expires: row.get(12)?,
+        error_type: row.get(13)?,
+        error_detail: row.get(14)?,
+        created_at: row.get(15)?,
+        replaces: row.get(16)?,
     })
+}
+
+fn ensure_orders_column(conn: &Connection, name: &str, sql_type: &str) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(orders)")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let col_name: String = row.get(1)?;
+        if col_name == name {
+            return Ok(());
+        }
+    }
+    drop(rows);
+    drop(stmt);
+    conn.execute(
+        &format!("ALTER TABLE orders ADD COLUMN {name} {sql_type}"),
+        [],
+    )?;
+    Ok(())
 }
 
 fn challenge_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChallengeView> {

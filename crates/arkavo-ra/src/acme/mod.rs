@@ -54,6 +54,10 @@ pub(crate) fn router(app: App) -> Router {
         .route("/acme/authz/{id}", post(challenge::authz))
         .route("/acme/chall/{id}", post(challenge::challenge))
         .route("/acme/cert/{id}", post(order::certificate))
+        .route(
+            "/acme/cert/{id}/landmark",
+            post(order::landmark_certificate),
+        )
         .route("/acme/renewal-info/{cert_id}", get(ari::renewal_info))
         .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(app.clone(), acme_headers))
