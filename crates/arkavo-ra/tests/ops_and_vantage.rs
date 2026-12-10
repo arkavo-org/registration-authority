@@ -932,6 +932,31 @@ async fn admin_healthz_readyz_and_metrics_endpoints() -> Result<(), String> {
     Ok(())
 }
 
+struct BlockingHttp01 {
+    body: Vec<u8>,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl Http01Client for BlockingHttp01 {
+    fn fetch<'a>(
+        &'a self,
+        _name: &'a str,
+        _token: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Http01Outcome, Http01Error>> + Send + 'a>,
+    > {
+        let body = self.body.clone();
+        let entered = Arc::clone(&self.entered);
+        let release = Arc::clone(&self.release);
+        Box::pin(async move {
+            entered.notify_one();
+            release.notified().await;
+            Ok(Http01Outcome::Body { status: 200, body })
+        })
+    }
+}
+
 #[tokio::test]
 async fn graceful_shutdown_drains_inflight_request_and_checkpoints_wal() -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -941,13 +966,99 @@ async fn graceful_shutdown_drains_inflight_request_and_checkpoints_wal() -> Resu
     let _ = store.issue_nonce().map_err(|e| e.to_string())?;
 
     let bundle = generate_mtls_bundle()?;
-    // Build ACME server TLS (no client auth).
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let token = "drain-test-token";
+    let key_auth = format!("{token}.thumbprint-drain");
+    let expected_sha = sha256_hex(key_auth.as_bytes());
+
+    let vantage_app = VantageApp::new(
+        Arc::new(BlockingHttp01 {
+            body: key_auth.as_bytes().to_vec(),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        }),
+        Arc::new(MapDns01Resolver::new()),
+        Arc::new(MockTlsAlpn01 {
+            expected: HashMap::new(),
+        }),
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let srv = tokio::spawn(serve_vantage_with_shutdown(
+        listener,
+        Arc::clone(&bundle.server_tls),
+        vantage_app,
+        shutdown_rx,
+        Duration::from_secs(5),
+    ));
+
+    // Send a complete HTTP/1.1 request whose handler blocks deterministically
+    // until `release` is notified.
+    let req_body = serde_json::to_vec(&CorroborationRequest {
+        method: "http-01".into(),
+        domain: "drain.example.test".into(),
+        token: Some(token.into()),
+        expected_sha256: Some(expected_sha),
+        expected_txt: None,
+    })
+    .map_err(|e| e.to_string())?;
+    let client_tls = bundle.client_tls.clone();
+    let client_task = tokio::spawn(async move {
+        pq_https_post(
+            addr,
+            client_tls,
+            "/v1/corroborate",
+            "application/json",
+            &req_body,
+        )
+        .await
+    });
+
+    // Wait until the handler is actively executing mid-flight.
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .map_err(|_| "handler did not enter in time".to_owned())?;
+
+    // Trigger graceful shutdown while the request is in flight.
+    let _ = shutdown_tx.send(true);
+
+    // Wait for the listener to close and verify new TCP connections are refused.
+    let mut refused = false;
+    for _ in 0..40 {
+        if TcpStream::connect(addr).await.is_err() {
+            refused = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(refused, "listener must stop accepting new connections on shutdown");
+    assert!(
+        !srv.is_finished(),
+        "server must remain draining until in-flight request finishes"
+    );
+
+    // Release the in-flight handler and verify the client receives 200 OK.
+    release.notify_one();
+    let (status, resp_body) = client_task
+        .await
+        .map_err(|e| e.to_string())??;
+    assert_eq!(status, 200);
+    assert_eq!(resp_body, r#"{"corroborated":true}"#);
+
+    srv.await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+
+    // Also verify arkavo-ra serve_with_shutdown stops cleanly and checkpoints SQLite WAL.
     let srv_certs = pqtls::certs_from_pem(&bundle.server_cert_pem).map_err(|e| e.to_string())?;
     let srv_key_path = dir.path().join("srv.key");
     write_private_file(&srv_key_path, &bundle.server_key_pem)?;
     let srv_key = pqtls::load_private_key(&srv_key_path).map_err(|e| e.to_string())?;
-    let acme_tls = Arc::new(pqtls::server_config(srv_certs, srv_key, None).map_err(|e| e.to_string())?);
-
+    let acme_tls =
+        Arc::new(pqtls::server_config(srv_certs, srv_key, None).map_err(|e| e.to_string())?);
     let ca = Arc::new(StubCa {
         ready: Arc::new(AtomicBool::new(true)),
         delay: None,
@@ -960,61 +1071,18 @@ async fn graceful_shutdown_drains_inflight_request_and_checkpoints_wal() -> Resu
             responses: HashMap::new(),
         }),
     );
-
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let srv = tokio::spawn(serve_with_shutdown(
-        listener,
+    let ra_listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let (ra_tx, ra_rx) = watch::channel(false);
+    let ra_srv = tokio::spawn(serve_with_shutdown(
+        ra_listener,
         acme_tls,
         app,
-        shutdown_rx,
+        ra_rx,
         Duration::from_secs(5),
     ));
-
-    // Open a TLS connection, start sending an HTTP/1.1 request, trigger shutdown mid-flight,
-    // finish sending the request, and verify the response still completes cleanly!
-    let tcp = TcpStream::connect(addr)
+    let _ = ra_tx.send(true);
+    ra_srv
         .await
-        .map_err(|e| e.to_string())?;
-    let sni = ServerName::try_from("127.0.0.1").map_err(|e| e.to_string())?;
-    let mut tls_stream = TlsConnector::from(Arc::new(bundle.untrusted_client_tls))
-        .connect(sni, tcp)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    // Send first half of the request so connection is actively handled.
-    tls_stream
-        .write_all(b"GET /acme/directory HTTP/1.1\r\n")
-        .await
-        .map_err(|e| e.to_string())?;
-    tokio::time::sleep(Duration::from_millis(30)).await;
-
-    // Trigger graceful shutdown while this request is in flight.
-    let _ = shutdown_tx.send(true);
-    tokio::time::sleep(Duration::from_millis(30)).await;
-
-    // New TCP connections must now be refused because the listener was dropped.
-    assert!(TcpStream::connect(addr).await.is_err());
-
-    // Complete the in-flight HTTP request and verify it receives 200 OK.
-    let tail = format!("Host: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", addr.port());
-    tls_stream
-        .write_all(tail.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut raw = Vec::new();
-    tls_stream
-        .read_to_end(&mut raw)
-        .await
-        .map_err(|e| e.to_string())?;
-    let text = String::from_utf8(raw).map_err(|e| e.to_string())?;
-    assert!(
-        text.starts_with("HTTP/1.1 200"),
-        "expected 200 OK for drained request, got: {text}"
-    );
-
-    srv.await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
 
