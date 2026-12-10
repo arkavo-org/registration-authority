@@ -1,0 +1,528 @@
+//! Order finalization: CSR checks, atomic finalize claim, and CA issue/status calls.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use arkavo_ca_api::{
+    Identifier, IssuanceState, IssueRequest, IssueResponse, Profile, StatusRequest, StatusResponse,
+    Validation, ValidityHint,
+};
+use axum::extract::{Path, Request, State};
+use axum::response::Response;
+use http::StatusCode;
+
+use crate::ca::{self, CaError};
+use crate::csr::{self, CsrError};
+use crate::serve::App;
+use crate::store::{ClaimFinalize, OrderRow, ValidatedName};
+use crate::util::{b64url, b64url_decode};
+
+use super::auth::{self, PostMode};
+use super::json;
+use super::order::owned_order;
+use super::problem::{
+    self, AcmeProblem, ORDER_NOT_READY, PROFILE_UNAVAILABLE, REJECTED_IDENTIFIER, SERVER_INTERNAL,
+    UNAUTHORIZED,
+};
+
+pub(crate) async fn finalize(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    problem::into_response(finalize_inner(app, id, request).await)
+}
+
+pub(crate) async fn refresh(app: &App, order: &OrderRow) -> Result<Response, AcmeProblem> {
+    let Some(issuance_id) = order.issuance_id.clone() else {
+        // A finalize call has claimed this order and is currently submitting to the CA.
+        let mut response = json::order_response(app, order, StatusCode::OK, false)?;
+        response
+            .headers_mut()
+            .insert(http::header::RETRY_AFTER, http::HeaderValue::from_static("1"));
+        return Ok(response);
+    };
+    poll_status(app, &order.id, &issuance_id).await
+}
+
+async fn finalize_inner(app: App, id: String, request: Request) -> Result<Response, AcmeProblem> {
+    let url = app.url(&format!("/acme/order/{id}/finalize"));
+    let body = auth::read_jose(request).await?;
+    let post = auth::verify_post(&app, &body, &url, PostMode::Kid)?;
+    let account = post
+        .account
+        .ok_or_else(|| AcmeProblem::unauthorized("account"))?;
+    auth::require_active(&account)?;
+    let order = owned_order(&app, &account, &id)?;
+    match order.status.as_str() {
+        "pending" | "processing" => Err(AcmeProblem::order_not_ready()),
+        "invalid" => Ok(stored_problem(&order)),
+        "valid" => json::order_response(&app, &order, StatusCode::OK, false),
+        "ready" => finalize_ready(&app, &order, &post.payload).await,
+        _ => Err(AcmeProblem::internal()),
+    }
+}
+
+fn stored_problem(order: &OrderRow) -> Response {
+    let type_name = order.error_type.as_deref().unwrap_or(SERVER_INTERNAL);
+    let detail = order.error_detail.as_deref().unwrap_or("invalid");
+    problem::problem_response(type_name, detail)
+}
+
+async fn finalize_ready(
+    app: &App,
+    order: &OrderRow,
+    payload: &[u8],
+) -> Result<Response, AcmeProblem> {
+    let csr = decode_csr(payload)?;
+    let expected = name_set(order)?;
+    if let Err(err) = csr::check_csr(&csr, &expected) {
+        return Err(map_csr(err));
+    }
+    if profile_of(&order.profile).is_none() {
+        let _ = app
+            .store
+            .set_invalid(&order.id, PROFILE_UNAVAILABLE, "profile unavailable");
+        return Err(AcmeProblem::profile_unavailable());
+    }
+    // Atomically transition ready -> processing and persist CSR so concurrent
+    // duplicate finalize requests cannot overwrite CSR bytes or double-call CA.
+    let validated = match app
+        .store
+        .claim_finalize(&order.id, &csr)
+        .map_err(auth::store_problem)?
+    {
+        ClaimFinalize::Claimed(validated) => validated,
+        ClaimFinalize::Expired => {
+            let fresh = reload(app, &order.id)?;
+            return Ok(stored_problem(&fresh));
+        }
+        ClaimFinalize::NotReady(_) => return Err(AcmeProblem::order_not_ready()),
+    };
+    let request = match build_issue(order, &csr, &validated) {
+        Ok(req) => req,
+        Err(problem) => {
+            let _ = app.store.revert_ready(&order.id);
+            return Err(problem);
+        }
+    };
+    issue_and_finish(app, order, request).await
+}
+
+fn map_csr(err: CsrError) -> AcmeProblem {
+    match err {
+        CsrError::Shape | CsrError::Names => AcmeProblem::bad_csr(),
+    }
+}
+
+fn decode_csr(payload: &[u8]) -> Result<Vec<u8>, AcmeProblem> {
+    let object = auth::payload_object(payload)?;
+    let text = object
+        .get("csr")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(AcmeProblem::bad_csr)?;
+    b64url_decode(text)
+        .filter(|bytes| !bytes.is_empty())
+        .ok_or_else(AcmeProblem::bad_csr)
+}
+
+fn name_set(order: &OrderRow) -> Result<BTreeSet<String>, AcmeProblem> {
+    Ok(order
+        .names()
+        .map_err(|_| AcmeProblem::internal())?
+        .into_iter()
+        .collect())
+}
+
+fn profile_of(wire: &str) -> Option<Profile> {
+    match wire {
+        "mtc-tls-server" => Some(Profile::MtcTlsServer),
+        _ => None,
+    }
+}
+
+fn build_issue(
+    order: &OrderRow,
+    csr: &[u8],
+    validated: &[ValidatedName],
+) -> Result<IssueRequest, AcmeProblem> {
+    let profile = profile_of(&order.profile).ok_or_else(AcmeProblem::profile_unavailable)?;
+    let expected = name_set(order)?;
+    let mut got = BTreeSet::new();
+    let mut identifiers = Vec::new();
+    for name in validated {
+        got.insert(name.value.clone());
+        identifiers.push(Identifier {
+            kind: "dns".to_string(),
+            value: name.value.clone(),
+            validation: Validation {
+                method: "http-01".to_string(),
+                validated_at: u64::try_from(name.validated_at).unwrap_or(0),
+            },
+        });
+    }
+    if got != expected {
+        return Err(AcmeProblem::order_not_ready());
+    }
+    identifiers.sort_by(|left, right| left.value.cmp(&right.value));
+    Ok(IssueRequest {
+        request_id: order.id.clone(),
+        profile,
+        csr: b64url(csr),
+        identifiers,
+        validity_hint: ValidityHint::default(),
+    })
+}
+
+async fn issue_and_finish(
+    app: &App,
+    order: &OrderRow,
+    request: IssueRequest,
+) -> Result<Response, AcmeProblem> {
+    let body = match ca::issue_signing_body(&request) {
+        Ok(body) => body,
+        Err(_) => {
+            let _ = app.store.revert_ready(&order.id);
+            return Err(AcmeProblem::new(SERVER_INTERNAL, "CA request"));
+        }
+    };
+    let sha = match ca::body_sha256(&body) {
+        Ok(sha) => sha,
+        Err(_) => {
+            let _ = app.store.revert_ready(&order.id);
+            return Err(AcmeProblem::new(SERVER_INTERNAL, "CA request"));
+        }
+    };
+    match app.ca.issue(request).await {
+        Ok(response) => on_issue(app, &order.id, &sha, response).await,
+        Err(err) => Ok(on_issue_error(app, &order.id, &sha, &err)),
+    }
+}
+
+async fn on_issue(
+    app: &App,
+    order_id: &str,
+    sha: &str,
+    response: IssueResponse,
+) -> Result<Response, AcmeProblem> {
+    record(app, order_id, sha, Some(&response.issuance_id), 202);
+    log_ok("issue", sha, &response.issuance_id);
+    if response.state == IssuanceState::Rejected {
+        let _ = app
+            .store
+            .set_invalid(order_id, SERVER_INTERNAL, "CA rejected");
+        return Ok(problem::problem_response(SERVER_INTERNAL, "CA rejected"));
+    }
+    app.store
+        .set_issuance_id(order_id, &response.issuance_id)
+        .map_err(auth::store_problem)?;
+    poll_status(app, order_id, &response.issuance_id).await
+}
+
+fn on_issue_error(app: &App, order_id: &str, sha: &str, err: &CaError) -> Response {
+    record(app, order_id, sha, None, err.http_status);
+    log_problem("issue", sha, &err.problem_type);
+    match classify(err) {
+        CaClass::BadCsr => {
+            let _ = app.store.revert_ready(order_id);
+            AcmeProblem::bad_csr().into_response()
+        }
+        CaClass::Rejected => {
+            let _ = app
+                .store
+                .set_invalid(order_id, REJECTED_IDENTIFIER, "identifier rejected");
+            AcmeProblem::rejected().into_response()
+        }
+        CaClass::Profile => {
+            let _ = app
+                .store
+                .set_invalid(order_id, PROFILE_UNAVAILABLE, "profile unavailable");
+            AcmeProblem::profile_unavailable().into_response()
+        }
+        CaClass::Conflict => {
+            let _ = app
+                .store
+                .set_invalid(order_id, ORDER_NOT_READY, "order conflict");
+            AcmeProblem::order_not_ready().into_response()
+        }
+        CaClass::ValidationStale => {
+            let _ = app
+                .store
+                .set_invalid(order_id, UNAUTHORIZED, "validation stale");
+            AcmeProblem::unauthorized("validation stale").into_response()
+        }
+        CaClass::Transport => {
+            let _ = app.store.revert_ready(order_id);
+            problem::problem_response(SERVER_INTERNAL, "CA unreachable")
+        }
+        CaClass::Internal => {
+            let _ = app.store.set_invalid(order_id, SERVER_INTERNAL, "CA error");
+            problem::problem_response(SERVER_INTERNAL, "CA error")
+        }
+    }
+}
+
+async fn poll_status(
+    app: &App,
+    order_id: &str,
+    issuance_id: &str,
+) -> Result<Response, AcmeProblem> {
+    for attempt in 0..5 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if let Some(response) = poll_once(app, order_id, issuance_id).await? {
+            return Ok(response);
+        }
+    }
+    let order = reload(app, order_id)?;
+    json::order_response(app, &order, StatusCode::OK, false)
+}
+
+async fn poll_once(
+    app: &App,
+    order_id: &str,
+    issuance_id: &str,
+) -> Result<Option<Response>, AcmeProblem> {
+    let request = StatusRequest {
+        issuance_id: issuance_id.to_string(),
+    };
+    let body = serde_json::to_value(&request)
+        .map_err(|_| AcmeProblem::new(SERVER_INTERNAL, "CA request"))?;
+    let sha =
+        ca::body_sha256(&body).map_err(|_| AcmeProblem::new(SERVER_INTERNAL, "CA request"))?;
+    match app.ca.status(request).await {
+        Ok(status) => apply_status(app, order_id, issuance_id, &sha, status),
+        Err(err) => Ok(Some(apply_status_error(app, order_id, &sha, &err)?)),
+    }
+}
+
+fn apply_status(
+    app: &App,
+    order_id: &str,
+    issuance_id: &str,
+    sha: &str,
+    status: StatusResponse,
+) -> Result<Option<Response>, AcmeProblem> {
+    record(app, order_id, sha, Some(issuance_id), 200);
+    log_ok("issue-status", sha, issuance_id);
+    match status.state {
+        IssuanceState::Logged => Ok(None),
+        IssuanceState::Issued => issued(app, order_id, status),
+        IssuanceState::Rejected => {
+            let _ = app
+                .store
+                .set_invalid(order_id, SERVER_INTERNAL, "CA rejected");
+            Ok(Some(problem::problem_response(
+                SERVER_INTERNAL,
+                "CA rejected",
+            )))
+        }
+    }
+}
+
+fn issued(
+    app: &App,
+    order_id: &str,
+    status: StatusResponse,
+) -> Result<Option<Response>, AcmeProblem> {
+    let Some(pem) = status.certificate_pem else {
+        return Ok(None);
+    };
+    app.store
+        .set_valid(
+            order_id,
+            &pem,
+            &status.serial,
+            status.not_before,
+            status.not_after,
+        )
+        .map_err(auth::store_problem)?;
+    let order = reload(app, order_id)?;
+    Ok(Some(json::order_response(
+        app,
+        &order,
+        StatusCode::OK,
+        false,
+    )?))
+}
+
+fn apply_status_error(
+    app: &App,
+    order_id: &str,
+    sha: &str,
+    err: &CaError,
+) -> Result<Response, AcmeProblem> {
+    record(app, order_id, sha, None, err.http_status);
+    log_problem("issue-status", sha, &err.problem_type);
+    let response = match classify(err) {
+        CaClass::BadCsr => {
+            let _ = app.store.revert_ready(order_id);
+            AcmeProblem::bad_csr().into_response()
+        }
+        CaClass::Rejected => {
+            let _ = app
+                .store
+                .set_invalid(order_id, REJECTED_IDENTIFIER, "identifier rejected");
+            AcmeProblem::rejected().into_response()
+        }
+        CaClass::Profile => {
+            let _ = app
+                .store
+                .set_invalid(order_id, PROFILE_UNAVAILABLE, "profile unavailable");
+            AcmeProblem::profile_unavailable().into_response()
+        }
+        CaClass::Conflict => {
+            let _ = app
+                .store
+                .set_invalid(order_id, ORDER_NOT_READY, "order conflict");
+            AcmeProblem::order_not_ready().into_response()
+        }
+        CaClass::ValidationStale => {
+            let _ = app
+                .store
+                .set_invalid(order_id, UNAUTHORIZED, "validation stale");
+            AcmeProblem::unauthorized("validation stale").into_response()
+        }
+        CaClass::Transport => {
+            let order = reload(app, order_id)?;
+            return json::order_response(app, &order, StatusCode::OK, false);
+        }
+        CaClass::Internal => {
+            let _ = app.store.set_invalid(order_id, SERVER_INTERNAL, "CA error");
+            problem::problem_response(SERVER_INTERNAL, "CA error")
+        }
+    };
+    Ok(response)
+}
+
+fn reload(app: &App, order_id: &str) -> Result<OrderRow, AcmeProblem> {
+    app.store
+        .order(order_id)
+        .map_err(auth::store_problem)?
+        .ok_or_else(AcmeProblem::internal)
+}
+
+fn record(app: &App, order_id: &str, sha: &str, issuance_id: Option<&str>, status: u16) {
+    let _ = app
+        .store
+        .record_ca_call(order_id, sha, issuance_id, i64::from(status));
+}
+
+fn log_ok(op: &str, sha: &str, issuance_id: &str) {
+    tracing::info!(target: "arkavo_ra", op, request_sha256 = %sha, issuance_id, "ca.call");
+}
+
+fn log_problem(op: &str, sha: &str, problem: &str) {
+    tracing::info!(target: "arkavo_ra", op, request_sha256 = %sha, problem, "ca.call");
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CaClass {
+    BadCsr,
+    Rejected,
+    Profile,
+    Conflict,
+    ValidationStale,
+    Transport,
+    Internal,
+}
+
+fn classify(err: &CaError) -> CaClass {
+    let kind = err.problem_type.to_ascii_lowercase();
+    let detail = err.detail.to_ascii_lowercase();
+    let blob = format!("{kind} {detail}");
+    if err.http_status == 0 || err.http_status == 408 || err.http_status == 503 {
+        CaClass::Transport
+    } else if kind.contains("profile-unavailable") || detail == "profile" {
+        CaClass::Profile
+    } else if err.http_status == 409 || kind.contains("conflict") || detail == "conflict" {
+        CaClass::Conflict
+    } else if blob.contains("validation-stale") {
+        CaClass::ValidationStale
+    } else if blob.contains("pop-failed")
+        || blob.contains("lint")
+        || blob.contains("forbidden-key")
+    {
+        CaClass::BadCsr
+    } else if blob.contains("caa-unsupported")
+        || blob.contains("name-set")
+        || blob.contains("namespace")
+    {
+        CaClass::Rejected
+    } else {
+        CaClass::Internal
+    }
+}
+
+#[cfg(test)]
+mod class_tests {
+    use super::{CaClass, classify};
+    use crate::ca::CaError;
+
+    #[test]
+    fn maps_ca_problem_text() {
+        let profile = CaError {
+            http_status: 403,
+            problem_type: "urn:arkavo:ca:error:profile-unavailable".into(),
+            detail: String::new(),
+        };
+        assert_eq!(classify(&profile), CaClass::Profile);
+        let lint = CaError {
+            http_status: 403,
+            problem_type: "urn:arkavo:ca:error:policy".into(),
+            detail: "lint".into(),
+        };
+        assert_eq!(classify(&lint), CaClass::BadCsr);
+        let pop = CaError {
+            http_status: 403,
+            problem_type: "urn:arkavo:ca:error:policy".into(),
+            detail: "pop-failed".into(),
+        };
+        assert_eq!(classify(&pop), CaClass::BadCsr);
+        let forbidden_key = CaError {
+            http_status: 403,
+            problem_type: "urn:arkavo:ca:error:policy".into(),
+            detail: "forbidden-key".into(),
+        };
+        assert_eq!(classify(&forbidden_key), CaClass::BadCsr);
+        let names = CaError {
+            http_status: 403,
+            problem_type: "urn:arkavo:ca:error:policy".into(),
+            detail: "name-set".into(),
+        };
+        assert_eq!(classify(&names), CaClass::Rejected);
+        let caa = CaError {
+            http_status: 403,
+            problem_type: "urn:arkavo:ca:error:policy".into(),
+            detail: "caa-unsupported".into(),
+        };
+        assert_eq!(classify(&caa), CaClass::Rejected);
+        let namespace = CaError {
+            http_status: 403,
+            problem_type: "urn:arkavo:ca:error:policy".into(),
+            detail: "namespace".into(),
+        };
+        assert_eq!(classify(&namespace), CaClass::Rejected);
+        let stale = CaError {
+            http_status: 403,
+            problem_type: "urn:arkavo:ca:error:policy".into(),
+            detail: "validation-stale".into(),
+        };
+        assert_eq!(classify(&stale), CaClass::ValidationStale);
+        let conflict = CaError {
+            http_status: 409,
+            problem_type: "urn:arkavo:ca:error:conflict".into(),
+            detail: String::new(),
+        };
+        assert_eq!(classify(&conflict), CaClass::Conflict);
+        let down = CaError::transport("down");
+        assert_eq!(classify(&down), CaClass::Transport);
+        let overloaded = CaError {
+            http_status: 503,
+            problem_type: "urn:arkavo:ca:error:overloaded".into(),
+            detail: "overloaded".into(),
+        };
+        assert_eq!(classify(&overloaded), CaClass::Transport);
+    }
+}
