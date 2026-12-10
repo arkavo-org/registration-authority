@@ -25,20 +25,80 @@ use hyper_util::rt::TokioIo;
 use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use serde::de::DeserializeOwned;
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use crate::error::RaError;
+use crate::tai::TrustAnchorId;
 use crate::util::{ValidatedHttpsUrl, parse_https_base_url, sha256_hex, try_unix_now};
 
 /// Boxed send future used by [`CaClient`] so the trait is object-safe.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-const ISS: &str = "ra-1";
-const AUD: &str = "oid/1.3.6.1.4.1.32473.1001";
+/// Default RA COSE client identifier (`iss`) sent to `arkavo-ca`.
+pub const DEFAULT_CLIENT_KID: &str = "ra-1";
+const MAX_CLIENT_KID_LEN: usize = 128;
+const MAX_CA_AUDIENCE_LEN: usize = 256;
 const MAX_CA_RESPONSE_BYTES: usize = 1024 * 1024;
 const CA_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const CA_READY_TIMEOUT: Duration = Duration::from_secs(2);
 const HTTP1_CLIENT_MAX_BUF_SIZE: usize = 64 * 1024;
+
+/// Validates an RA COSE client identifier (`--client-kid`).
+///
+/// Rejects empty strings, strings over 128 bytes, and any whitespace or control
+/// characters.
+///
+/// # Errors
+/// Returns [`RaError::Config`] when `kid` is invalid.
+pub fn validate_client_kid(kid: &str) -> Result<(), RaError> {
+    if kid.is_empty()
+        || kid.len() > MAX_CLIENT_KID_LEN
+        || kid.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || kid.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(RaError::Config(
+            "client_kid must be 1..=128 non-whitespace, non-control characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a CA COSE audience (`--ca-audience`).
+///
+/// Rejects empty strings, strings over 256 bytes, and any whitespace or control
+/// characters.
+///
+/// # Errors
+/// Returns [`RaError::Config`] when `audience` is invalid.
+pub fn validate_ca_audience(audience: &str) -> Result<(), RaError> {
+    if audience.is_empty()
+        || audience.len() > MAX_CA_AUDIENCE_LEN
+        || audience.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || audience
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(RaError::Config(
+            "ca_audience must be 1..=256 non-whitespace, non-control characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Derives the CA COSE `aud` claim (`oid/1.3.6.1.4.1.<ca_trust_anchor_id>`) from
+/// a validated dotted `RELATIVE-OID` Trust Anchor ID.
+///
+/// # Errors
+/// Returns [`RaError::Config`] if `ca_trust_anchor_id` is not a valid Trust Anchor ID.
+pub fn derive_ca_audience(ca_trust_anchor_id: &str) -> Result<String, RaError> {
+    let _ = TrustAnchorId::from_dotted(ca_trust_anchor_id)
+        .map_err(|_| RaError::Config("invalid ca_trust_anchor_id".into()))?;
+    let audience = format!("oid/1.3.6.1.4.1.{ca_trust_anchor_id}");
+    validate_ca_audience(&audience)?;
+    Ok(audience)
+}
 
 /// A CA call failed.
 #[derive(Clone, Debug)]
@@ -89,6 +149,10 @@ pub trait CaClient: Send + Sync {
         &'a self,
         request: StatusRequest,
     ) -> BoxFuture<'a, Result<StatusResponse, CaError>>;
+    /// Lightweight readiness probe verifying CA connectivity/TLS handshake.
+    fn check_ready<'a>(&'a self) -> BoxFuture<'a, Result<(), CaError>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// JSON object that `sign_request` embeds for an issuance.
@@ -119,24 +183,64 @@ pub struct HttpCa {
     base: ValidatedHttpsUrl,
     key: MlDsaKey,
     tls: Arc<ClientConfig>,
+    client_kid: String,
+    audience: String,
 }
 
 impl HttpCa {
-    /// Builds a client that presents `tls` and signs with `key`.
+    /// Builds a client that presents `tls` and signs COSE_Sign1 envelopes with
+    /// `key`, issuer `client_kid`, and CA audience `audience`.
     ///
     /// # Errors
-    /// Returns an error when `base` is not a clean `https://` URL or `key` is not
-    /// ML-DSA-87.
-    pub fn new(base: String, key: MlDsaKey, tls: ClientConfig) -> Result<Self, RaError> {
+    /// Returns an error when `base` is not a clean `https://` URL, `key` is not
+    /// ML-DSA-87, or `client_kid`/`audience` fail validation.
+    pub fn new(
+        base: String,
+        key: MlDsaKey,
+        tls: ClientConfig,
+        client_kid: String,
+        audience: String,
+    ) -> Result<Self, RaError> {
         let base = parse_https_base_url(&base, "ca_base")?;
         if key.level() != MlDsaLevel::L87 {
             return Err(RaError::Config("RA COSE key must be ML-DSA-87".into()));
         }
+        validate_client_kid(&client_kid)?;
+        validate_ca_audience(&audience)?;
         Ok(Self {
             base,
             key,
             tls: Arc::new(tls),
+            client_kid,
+            audience,
         })
+    }
+
+    /// Configured RA COSE client identifier (`iss`).
+    #[must_use]
+    pub fn client_kid(&self) -> &str {
+        &self.client_kid
+    }
+
+    /// Configured CA COSE audience (`aud`).
+    #[must_use]
+    pub fn audience(&self) -> &str {
+        &self.audience
+    }
+
+    /// Signs a tagged COSE_Sign1 request envelope using the configured `client_kid`
+    /// and `audience`.
+    ///
+    /// # Errors
+    /// Returns [`CaError`] if signing fails.
+    pub fn sign_envelope(
+        &self,
+        op: Operation,
+        body: &serde_json::Value,
+        now: u64,
+    ) -> Result<Vec<u8>, CaError> {
+        sign_request(&self.key, &self.client_kid, &self.audience, op, body, now)
+            .map_err(|err| CaError::transport(err.to_string()))
     }
 
     async fn post_value<T: DeserializeOwned>(
@@ -146,8 +250,7 @@ impl HttpCa {
         body: &serde_json::Value,
     ) -> Result<T, CaError> {
         let now = try_unix_now().ok_or_else(|| CaError::transport("system clock unavailable"))?;
-        let cose = sign_request(&self.key, ISS, AUD, op, body, now)
-            .map_err(|err| CaError::transport(err.to_string()))?;
+        let cose = self.sign_envelope(op, body, now)?;
         let target = format!("{}{path}", self.base.base_path);
         let request = Request::builder()
             .method(Method::POST)
@@ -252,6 +355,29 @@ impl CaClient for HttpCa {
                 .await
         })
     }
+
+    fn check_ready<'a>(&'a self) -> BoxFuture<'a, Result<(), CaError>> {
+        Box::pin(async move {
+            let probe = tokio::time::timeout(CA_READY_TIMEOUT, async {
+                let tcp = TcpStream::connect((self.base.connect_host.as_str(), self.base.port))
+                    .await
+                    .map_err(|err| CaError::transport(err.to_string()))?;
+                let server_name = ServerName::try_from(self.base.connect_host.clone())
+                    .map_err(|err| CaError::transport(err.to_string()))?;
+                let mut tls_stream = TlsConnector::from(Arc::clone(&self.tls))
+                    .connect(server_name, tcp)
+                    .await
+                    .map_err(|err| CaError::transport(err.to_string()))?;
+                let _ = tls_stream.shutdown().await;
+                Ok(())
+            })
+            .await;
+            match probe {
+                Ok(res) => res,
+                Err(_) => Err(CaError::transport("CA readiness check timed out")),
+            }
+        })
+    }
 }
 
 /// Test double: issue returns `logged`, status returns a fixed PEM and serial.
@@ -332,9 +458,31 @@ impl CaClient for FakeCa {
 
 #[cfg(test)]
 mod tests {
-    use super::{HttpCa, issue_signing_body};
-    use arkavo_ca_api::{IssueRequest, MlDsaKey, MlDsaLevel, Profile, ValidityHint, pqtls};
+    use super::{
+        DEFAULT_CLIENT_KID, HttpCa, derive_ca_audience, issue_signing_body, validate_ca_audience,
+        validate_client_kid,
+    };
+    use arkavo_ca_api::envelope::{ReplayGuard, VerifierPolicy, verify_request};
+    use arkavo_ca_api::{
+        IssueRequest, MlDsaKey, MlDsaLevel, Operation, Profile, ValidityHint, pqtls,
+    };
     use rustls::RootCertStore;
+
+    fn test_client_tls() -> Result<rustls::ClientConfig, String> {
+        let root_key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).map_err(|e| e.to_string())?;
+        let mut params = rcgen::CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        let root_cert = params.self_signed(&root_key).map_err(|e| e.to_string())?;
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(
+                root_cert.der().as_ref().to_vec(),
+            ))
+            .map_err(|e| e.to_string())?;
+        pqtls::client_config(roots, None).map_err(|e| e.to_string())
+    }
 
     #[test]
     fn issue_body_omits_empty_validity_hint() -> Result<(), super::CaError> {
@@ -355,22 +503,22 @@ mod tests {
     }
 
     #[test]
-    fn http_ca_validates_https_url_and_key_level() -> Result<(), String> {
-        let root_key =
-            rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).map_err(|e| e.to_string())?;
-        let mut params = rcgen::CertificateParams::default();
-        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
-        let root_cert = params.self_signed(&root_key).map_err(|e| e.to_string())?;
-        let mut roots = RootCertStore::empty();
-        roots
-            .add(rustls::pki_types::CertificateDer::from(
-                root_cert.der().as_ref().to_vec(),
-            ))
-            .map_err(|e| e.to_string())?;
-        let tls = pqtls::client_config(roots, None).map_err(|e| e.to_string())?;
+    fn http_ca_validates_https_url_key_level_kid_and_audience() -> Result<(), String> {
+        let tls = test_client_tls()?;
+        let aud = derive_ca_audience("32473.1001").map_err(|e| e.to_string())?;
+        assert_eq!(aud, "oid/1.3.6.1.4.1.32473.1001");
+
         let bad_level = MlDsaKey::generate(MlDsaLevel::L65).map_err(|e| e.to_string())?;
-        assert!(HttpCa::new("https://127.0.0.1:8445".into(), bad_level, tls.clone()).is_err());
+        assert!(
+            HttpCa::new(
+                "https://127.0.0.1:8445".into(),
+                bad_level,
+                tls.clone(),
+                DEFAULT_CLIENT_KID.into(),
+                aud.clone(),
+            )
+            .is_err()
+        );
 
         for bad_url in [
             "http://127.0.0.1:8445",
@@ -381,13 +529,144 @@ mod tests {
         ] {
             let key = MlDsaKey::generate(MlDsaLevel::L87).map_err(|e| e.to_string())?;
             assert!(
-                HttpCa::new(bad_url.into(), key, tls.clone()).is_err(),
+                HttpCa::new(
+                    bad_url.into(),
+                    key,
+                    tls.clone(),
+                    DEFAULT_CLIENT_KID.into(),
+                    aud.clone(),
+                )
+                .is_err(),
                 "{bad_url:?} should fail"
             );
         }
 
+        for bad_kid in ["", " ", "ra 1", "ra-1\n", "ra-1\t", "ra\x001", "ra\x7f1"] {
+            assert!(validate_client_kid(bad_kid).is_err(), "{bad_kid:?}");
+            let key = MlDsaKey::generate(MlDsaLevel::L87).map_err(|e| e.to_string())?;
+            assert!(
+                HttpCa::new(
+                    "https://127.0.0.1:8445".into(),
+                    key,
+                    tls.clone(),
+                    bad_kid.into(),
+                    aud.clone(),
+                )
+                .is_err()
+            );
+        }
+        let too_long_kid = "a".repeat(129);
+        assert!(validate_client_kid(&too_long_kid).is_err());
+
+        for bad_aud in ["", " ", "oid/1.3.6 1", "oid/1.3.6\n"] {
+            assert!(validate_ca_audience(bad_aud).is_err(), "{bad_aud:?}");
+        }
+        assert!(derive_ca_audience("not-an-oid").is_err());
+
         let good_key = MlDsaKey::generate(MlDsaLevel::L87).map_err(|e| e.to_string())?;
-        assert!(HttpCa::new("https://127.0.0.1:8445/".into(), good_key, tls).is_ok());
+        let ca = HttpCa::new(
+            "https://127.0.0.1:8445/".into(),
+            good_key,
+            tls,
+            "ra-us-east-2".into(),
+            aud,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(ca.client_kid(), "ra-us-east-2");
+        assert_eq!(ca.audience(), "oid/1.3.6.1.4.1.32473.1001");
+        Ok(())
+    }
+
+    #[test]
+    fn http_ca_cose_envelope_uses_configured_trust_anchor_aud_and_client_kid() -> Result<(), String>
+    {
+        let tls = test_client_tls()?;
+        let key = MlDsaKey::generate(MlDsaLevel::L87).map_err(|e| e.to_string())?;
+        let pk = key.public_key().clone();
+        let expected_key_id = pk.key_id();
+
+        // Derived audience from non-32473 Trust Anchor ID.
+        let derived_aud = derive_ca_audience("54321.2002").map_err(|e| e.to_string())?;
+        assert_eq!(derived_aud, "oid/1.3.6.1.4.1.54321.2002");
+
+        let ca = HttpCa::new(
+            "https://127.0.0.1:8445".into(),
+            key,
+            tls.clone(),
+            "ra-eu-west-1".into(),
+            derived_aud.clone(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let body = serde_json::json!({ "issuance_id": "iss-42" });
+        let now = 1_700_000_000u64;
+        let cose_bytes = ca
+            .sign_envelope(Operation::IssueStatus, &body, now)
+            .map_err(|e| e.to_string())?;
+
+        let lookup = |k: &str| (k == expected_key_id).then(|| pk.clone());
+
+        // Old hardcoded documentation audience must fail verification.
+        let old_policy = VerifierPolicy::new("oid/1.3.6.1.4.1.32473.1001");
+        let old_guard = ReplayGuard::default();
+        assert!(
+            verify_request(
+                &cose_bytes,
+                lookup,
+                &old_policy,
+                &old_guard,
+                Operation::IssueStatus,
+                now,
+            )
+            .is_err()
+        );
+
+        // Configured audience succeeds and claims match configured client_kid and aud.
+        let policy = VerifierPolicy::new(&derived_aud);
+        let guard = ReplayGuard::default();
+        let verified = verify_request(
+            &cose_bytes,
+            lookup,
+            &policy,
+            &guard,
+            Operation::IssueStatus,
+            now,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(verified.kid, expected_key_id);
+        assert_eq!(verified.claims.iss, "ra-eu-west-1");
+        assert_eq!(verified.claims.aud, "oid/1.3.6.1.4.1.54321.2002");
+
+        // Explicit --ca-audience override works independently of Trust Anchor ID.
+        let key2 = MlDsaKey::generate(MlDsaLevel::L87).map_err(|e| e.to_string())?;
+        let pk2 = key2.public_key().clone();
+        let kid2 = pk2.key_id();
+        let custom_aud = "urn:arkavo:ca:custom-prod";
+        let ca2 = HttpCa::new(
+            "https://127.0.0.1:8445".into(),
+            key2,
+            tls,
+            "ra-custom".into(),
+            custom_aud.into(),
+        )
+        .map_err(|e| e.to_string())?;
+        let cose_bytes2 = ca2
+            .sign_envelope(Operation::Issue, &serde_json::json!({"request_id": "r1"}), now)
+            .map_err(|e| e.to_string())?;
+        let policy2 = VerifierPolicy::new(custom_aud);
+        let guard2 = ReplayGuard::default();
+        let verified2 = verify_request(
+            &cose_bytes2,
+            |k| (k == kid2).then(|| pk2.clone()),
+            &policy2,
+            &guard2,
+            Operation::Issue,
+            now,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(verified2.kid, kid2);
+        assert_eq!(verified2.claims.iss, "ra-custom");
+        assert_eq!(verified2.claims.aud, custom_aud);
         Ok(())
     }
 }

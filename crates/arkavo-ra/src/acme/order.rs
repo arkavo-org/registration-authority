@@ -1,6 +1,7 @@
 //! New orders, order reads, certificate download.
 
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 use arkavo_ca_api::{IssuanceState, StatusRequest};
 use axum::extract::{Path, Request, State};
@@ -10,6 +11,7 @@ use serde_json::Value;
 
 use crate::ari::AriCertId;
 use crate::ca;
+use crate::metrics::{CaCallOutcome, CaOp, OrderOutcome};
 use crate::names::normalize_dns;
 use crate::serve::{App, MAX_LANDMARK_RETRY_AFTER};
 use crate::store::{AccountRow, InsertOrder, OrderRow};
@@ -73,7 +75,13 @@ async fn create_order(app: App, request: Request) -> Result<Response, AcmeProble
         .account
         .ok_or_else(|| AcmeProblem::unauthorized("account"))?;
     auth::require_active(&account)?;
-    let parsed = parse_new_order(&post.payload)?;
+    let parsed = match parse_new_order(&post.payload) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            app.metrics.record_order(OrderOutcome::Rejected);
+            return Err(err);
+        }
+    };
     match app
         .store
         .insert_order(
@@ -84,18 +92,28 @@ async fn create_order(app: App, request: Request) -> Result<Response, AcmeProble
         )
         .map_err(auth::store_problem)?
     {
-        InsertOrder::RateLimited => Err(AcmeProblem::rate_limited()),
+        InsertOrder::RateLimited => {
+            app.metrics.record_order(OrderOutcome::RateLimited);
+            Err(AcmeProblem::rate_limited())
+        }
         InsertOrder::ReplacesNotFound => {
+            app.metrics.record_order(OrderOutcome::Rejected);
             Err(AcmeProblem::malformed("replaces certificate not found"))
         }
         InsertOrder::ReplacesUnauthorized => {
+            app.metrics.record_order(OrderOutcome::Rejected);
             Err(AcmeProblem::unauthorized("replaces account mismatch"))
         }
         InsertOrder::ReplacesMismatch => {
+            app.metrics.record_order(OrderOutcome::Rejected);
             Err(AcmeProblem::malformed("replaces identifier mismatch"))
         }
-        InsertOrder::AlreadyReplaced => Err(AcmeProblem::already_replaced()),
+        InsertOrder::AlreadyReplaced => {
+            app.metrics.record_order(OrderOutcome::Rejected);
+            Err(AcmeProblem::already_replaced())
+        }
         InsertOrder::Created(created) => {
+            app.metrics.record_order(OrderOutcome::Created);
             let names = parsed.names.join(",");
             tracing::info!(
                 target: "arkavo_ra",
@@ -232,8 +250,11 @@ async fn read_landmark_certificate(
     let sha =
         ca::body_sha256(&req_json).map_err(|_| AcmeProblem::new(SERVER_INTERNAL, "CA request"))?;
 
+    let started = Instant::now();
     match app.ca.status(status_req).await {
         Ok(status) => {
+            app.metrics
+                .record_ca_call(CaOp::IssueStatus, CaCallOutcome::Ok, started.elapsed());
             let _ = app
                 .store
                 .record_ca_call(&order.id, &sha, Some(issuance_id), 200);
@@ -279,6 +300,11 @@ async fn read_landmark_certificate(
             Ok(problem::empty(StatusCode::ACCEPTED, Some(&retry_text)))
         }
         Err(err) => {
+            app.metrics.record_ca_call(
+                CaOp::IssueStatus,
+                CaCallOutcome::from_http_status(err.http_status),
+                started.elapsed(),
+            );
             let _ = app.store.record_ca_call(
                 &order.id,
                 &sha,

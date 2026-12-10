@@ -2135,7 +2135,14 @@ mod protocol_tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let cose = MlDsaKey::generate(MlDsaLevel::L87).expect("cose");
-        let ca = HttpCa::new(format!("https://127.0.0.1:{port}"), cose, client_tls).expect("ca");
+        let ca = HttpCa::new(
+            format!("https://127.0.0.1:{port}"),
+            cose,
+            client_tls,
+            crate::DEFAULT_CLIENT_KID.into(),
+            crate::derive_ca_audience("32473.1001").expect("aud"),
+        )
+        .expect("ca");
         let err = ca
             .status(StatusRequest {
                 issuance_id: "iss-1".into(),

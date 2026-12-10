@@ -4,6 +4,7 @@
 //! service key. It never loads a CA cosigner, issuer, log-operator, or mirror key.
 
 mod acme;
+pub mod admin;
 mod ari;
 mod ca;
 mod cli;
@@ -12,6 +13,7 @@ mod dns01;
 mod error;
 mod http01;
 mod jws;
+pub mod metrics;
 mod mpic;
 mod names;
 mod serve;
@@ -19,25 +21,36 @@ mod store;
 mod tai;
 mod tls_alpn01;
 mod util;
+pub mod vantage;
+
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use arkavo_ca_api::{MlDsaKey, MlDsaLevel, MlDsaPublicKey, pqtls};
 use der::{Decode, Encode};
 use rustls_pki_types::CertificateDer;
+use tokio::sync::watch;
 
 pub use ari::{AriCertId, AriNotice, AriPolicy};
-pub use ca::{CaClient, CaError, HttpCa};
-pub use cli::Cli;
+pub use ca::{
+    CaClient, CaError, DEFAULT_CLIENT_KID, HttpCa, derive_ca_audience, validate_ca_audience,
+    validate_client_kid,
+};
+pub use cli::{Cli, ConfigFile, ResolvedConfig};
 pub use dns01::{Dns01Error, Dns01Resolver, MapDns01Resolver, UdpTcpDnsResolver};
 pub use error::RaError;
 pub use http01::{
-    Http01Client, Http01Error, MapResolver, OverrideResolver, ResolveName, SystemResolver,
-    TcpHttp01,
+    Http01Client, Http01Error, Http01Outcome, MapResolver, OverrideResolver, ResolveName,
+    SystemResolver, TcpHttp01,
 };
+pub use metrics::{CaCallOutcome, CaOp, OrderOutcome, RaMetrics, VantageMetrics, VantageOutcome};
 pub use mpic::{
-    CorroborationOutcome, CorroborationRequest, Corroborator, MIN_PUBLIC_MPIC_QUORUM,
-    PqMtlsCorroborator,
+    CorroborationOutcome, CorroborationRequest, CorroborationResponse, Corroborator,
+    MIN_PUBLIC_MPIC_QUORUM, PqMtlsCorroborator,
 };
-pub use serve::{App, MAX_ACME_CONNECTIONS, serve};
+pub use serve::{App, MAX_ACME_CONNECTIONS, serve, serve_with_shutdown, shutdown_signal};
 pub use store::{ChallengeSummary, IssuedCertRow, Store, StoreError};
 pub use tai::{
     CertificateProperty, CertificatePropertyList, TaiError, TrustAnchorId, TrustAnchorIdPattern,
@@ -47,11 +60,12 @@ pub use tls_alpn01::{TcpTlsAlpn01, TlsAlpn01Client, TlsAlpn01Error};
 #[cfg(test)]
 mod tests;
 
-/// Loads configuration, validates URLs and pairwise key distinctness, binds the
-/// ACME listener, and serves until it stops.
+/// Loads configuration (CLI + optional TOML), validates URLs and pairwise key
+/// distinctness, binds the ACME and optional admin listeners, and serves until
+/// `SIGTERM`/`SIGINT` with graceful drain and SQLite WAL checkpoint.
 ///
 /// # Errors
-/// Returns an error if configuration, keys, the database, TLS, or the listener
+/// Returns an error if configuration, keys, the database, TLS, or a listener
 /// cannot be validated or started.
 pub async fn run(cli: Cli) -> Result<(), RaError> {
     let _ = tracing_subscriber::fmt()
@@ -62,16 +76,17 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
         )
         .try_init();
 
-    let external_base = util::validate_https_base_url(&cli.external_base, "external_base")?;
-    let ca_base = util::validate_https_base_url(&cli.ca_base, "ca_base")?;
+    let cfg = ResolvedConfig::from_cli(cli)?;
+    let external_base = util::validate_https_base_url(&cfg.external_base, "external_base")?;
+    let ca_base = util::validate_https_base_url(&cfg.ca_base, "ca_base")?;
 
-    let cose = MlDsaKey::load_pem_file(&cli.cose_key)?;
+    let cose = MlDsaKey::load_pem_file(&cfg.cose_key)?;
     if cose.level() != MlDsaLevel::L87 {
         return Err(RaError::Config("RA COSE key must be ML-DSA-87".into()));
     }
-    let server_chain = pqtls::load_certs(&cli.server_cert)?;
-    let client_chain = pqtls::load_certs(&cli.client_cert)?;
-    let ca_server_roots = pqtls::load_certs(&cli.ca_server_root)?;
+    let server_chain = pqtls::load_certs(&cfg.server_cert)?;
+    let client_chain = pqtls::load_certs(&cfg.client_cert)?;
+    let ca_server_roots = pqtls::load_certs(&cfg.ca_server_root)?;
     validate_startup_keys(
         cose.public_key(),
         &server_chain,
@@ -79,8 +94,8 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
         &ca_server_roots,
     )?;
 
-    let server_key = pqtls::load_private_key(&cli.server_key)?;
-    let client_key = pqtls::load_private_key(&cli.client_key)?;
+    let server_key = pqtls::load_private_key(&cfg.server_key)?;
+    let client_key = pqtls::load_private_key(&cfg.client_key)?;
     let server_tls = serve::server_config_from(server_chain, server_key)?;
     let ca_tls = serve::ca_client_config_from(
         &ca_server_roots,
@@ -88,59 +103,131 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
         client_key.clone_key(),
     )?;
 
-    let ca_trust_anchor_id = TrustAnchorId::from_dotted(&cli.ca_trust_anchor_id)
+    let ca_trust_anchor_id = TrustAnchorId::from_dotted(&cfg.ca_trust_anchor_id)
         .map_err(|_| RaError::Config("invalid ca_trust_anchor_id".into()))?;
-    let ari_policy = match &cli.ari_notices {
+    let ari_policy = match &cfg.ari_notices {
         Some(path) => AriPolicy::from_json_file(path)?,
         None => AriPolicy::default(),
     };
-    let resolves = parse_resolves(&cli.resolve)?;
-    let ca = std::sync::Arc::new(HttpCa::new(ca_base, cose, ca_tls)?);
-    let store = Store::open(&cli.sqlite)?;
-    let http01 = std::sync::Arc::new(TcpHttp01::new(OverrideResolver::new(resolves.clone())));
-    let tls_alpn01 = std::sync::Arc::new(TcpTlsAlpn01::new(OverrideResolver::new(resolves)));
-    let dns01 = std::sync::Arc::new(if cli.dns_resolver.is_empty() {
-        UdpTcpDnsResolver::from_system_resolv_conf(cli.require_dnssec_ad)
+    let resolves = parse_resolves(&cfg.resolve)?;
+    let ca = Arc::new(HttpCa::new(
+        ca_base,
+        cose,
+        ca_tls,
+        cfg.client_kid,
+        cfg.ca_audience,
+    )?);
+    let store = Store::open(&cfg.sqlite)?;
+    let http01 = Arc::new(TcpHttp01::new(OverrideResolver::new(resolves.clone())));
+    let tls_alpn01 = Arc::new(TcpTlsAlpn01::new(OverrideResolver::new(resolves)));
+    let dns01 = Arc::new(if cfg.dns_resolver.is_empty() {
+        UdpTcpDnsResolver::from_system_resolv_conf(cfg.require_dnssec_ad)
     } else {
-        UdpTcpDnsResolver::new(cli.dns_resolver, cli.require_dnssec_ad)
+        UdpTcpDnsResolver::new(cfg.dns_resolver, cfg.require_dnssec_ad)
     });
-    if !(1..=serve::MAX_LANDMARK_RETRY_AFTER).contains(&cli.landmark_retry_after) {
-        return Err(RaError::Config(format!(
-            "landmark_retry_after must be between 1 and {} seconds",
-            serve::MAX_LANDMARK_RETRY_AFTER
-        )));
-    }
-    let mut app = App::new(external_base, store, ca, http01)
-        .with_dns01(dns01)
-        .with_tls_alpn01(tls_alpn01)
-        .with_require_pq_account_jws(cli.require_pq_account_jws)
-        .with_ca_trust_anchor_id(ca_trust_anchor_id)
-        .with_ari_policy(ari_policy)
-        .with_landmark_alternate(cli.enable_landmark_alternate)
-        .with_landmark_retry_after(cli.landmark_retry_after);
+    let mut app = App::new(
+        external_base,
+        store.clone(),
+        Arc::clone(&ca) as Arc<dyn CaClient>,
+        http01,
+    )
+    .with_dns01(dns01)
+    .with_tls_alpn01(tls_alpn01)
+    .with_require_pq_account_jws(cfg.require_pq_account_jws)
+    .with_ca_trust_anchor_id(ca_trust_anchor_id)
+    .with_ari_policy(ari_policy)
+    .with_landmark_alternate(cfg.enable_landmark_alternate)
+    .with_landmark_retry_after(cfg.landmark_retry_after);
 
-    if !cli.mpic_vantage.is_empty() {
-        let quorum = cli.mpic_quorum.unwrap_or(cli.mpic_vantage.len());
-        let mpic_roots = match &cli.mpic_root {
+    if !cfg.mpic_vantage.is_empty() {
+        let quorum = cfg.mpic_quorum.unwrap_or(cfg.mpic_vantage.len());
+        let mpic_roots = match &cfg.mpic_root {
             Some(path) => pqtls::load_certs(path)?,
             None => ca_server_roots,
         };
         let mpic_tls = serve::ca_client_config_from(&mpic_roots, client_chain, client_key)?;
-        let corroborator = PqMtlsCorroborator::new(&cli.mpic_vantage, quorum, mpic_tls)?;
-        app = app.with_corroborator(std::sync::Arc::new(corroborator));
-    } else if cli.mpic_quorum.is_some() {
+        let corroborator = PqMtlsCorroborator::new(&cfg.mpic_vantage, quorum, mpic_tls)?;
+        app = app.with_corroborator(Arc::new(corroborator));
+    } else if cfg.mpic_quorum.is_some() {
         return Err(RaError::Config(
             "mpic_quorum requires at least one --mpic-vantage".into(),
         ));
     }
-    let listener = std::net::TcpListener::bind(cli.listen)?;
-    tokio::select! {
-        result = serve(listener, server_tls, app) => result?,
-        ctrl = tokio::signal::ctrl_c() => {
-            ctrl?;
+
+    let metrics = app.metrics();
+    let listener = std::net::TcpListener::bind(cfg.listen)?;
+    let drain_timeout = Duration::from_secs(cfg.shutdown_timeout);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let draining = Arc::new(AtomicBool::new(false));
+
+    let admin_handle = if let Some(admin_addr) = cfg.admin_listen {
+        if !admin_addr.ip().is_loopback() {
+            tracing::warn!(
+                target: "arkavo_ra",
+                addr = %admin_addr,
+                "admin listener bound to non-loopback address"
+            );
+        }
+        let admin_listener = std::net::TcpListener::bind(admin_addr)?;
+        let admin_router = admin::ra_admin_router(
+            store.clone(),
+            ca as Arc<dyn CaClient>,
+            metrics,
+            Arc::clone(&draining),
+        );
+        let admin_shutdown = shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            let _ =
+                admin::serve_admin(admin_listener, admin_router, admin_shutdown, drain_timeout)
+                    .await;
+        }))
+    } else {
+        None
+    };
+
+    let mut main_task = tokio::spawn(serve_with_shutdown(
+        listener,
+        server_tls,
+        app,
+        shutdown_rx,
+        drain_timeout,
+    ));
+
+    let serve_result: Result<(), RaError> = tokio::select! {
+        res = &mut main_task => {
+            draining.store(true, Ordering::Release);
+            let _ = shutdown_tx.send(true);
+            if let Some(admin) = admin_handle {
+                let _ = admin.await;
+            }
+            match res {
+                Ok(inner) => inner.map_err(RaError::from),
+                Err(err) => Err(RaError::Io(io::Error::other(err.to_string()))),
+            }
+        }
+        sig = shutdown_signal() => {
+            sig?;
+            tracing::info!(target: "arkavo_ra", "shutdown.signal_received");
+            draining.store(true, Ordering::Release);
+            let _ = shutdown_tx.send(true);
+            let main_res = main_task.await;
+            if let Some(admin) = admin_handle {
+                let _ = admin.await;
+            }
+            match main_res {
+                Ok(inner) => inner.map_err(RaError::from),
+                Err(err) => Err(RaError::Io(io::Error::other(err.to_string()))),
+            }
+        }
+    };
+
+    if let Err(err) = store.checkpoint_wal() {
+        tracing::warn!(target: "arkavo_ra", error = %err, "shutdown.wal_checkpoint_failed");
+        if serve_result.is_ok() {
+            return Err(RaError::Store(err));
         }
     }
-    Ok(())
+    serve_result
 }
 
 /// Enforces pairwise key distinctness across the RA COSE identity, ACME TLS
@@ -195,7 +282,7 @@ pub(crate) fn require_distinct_spkis<'a>(
     Ok(())
 }
 
-fn first_cert<'a>(
+pub(crate) fn first_cert<'a>(
     chain: &'a [CertificateDer<'_>],
     label: &str,
 ) -> Result<&'a CertificateDer<'a>, RaError> {
@@ -204,7 +291,7 @@ fn first_cert<'a>(
         .ok_or_else(|| RaError::Config(format!("{label} has no certificates")))
 }
 
-fn certificate_spki(cert: &CertificateDer<'_>, label: &str) -> Result<Vec<u8>, RaError> {
+pub(crate) fn certificate_spki(cert: &CertificateDer<'_>, label: &str) -> Result<Vec<u8>, RaError> {
     let parsed = x509_cert::Certificate::from_der(cert.as_ref())
         .map_err(|_| RaError::Config(format!("{label} is not a valid X.509 certificate")))?;
     parsed
@@ -214,7 +301,7 @@ fn certificate_spki(cert: &CertificateDer<'_>, label: &str) -> Result<Vec<u8>, R
         .map_err(|_| RaError::Config(format!("{label} SPKI encoding failed")))
 }
 
-fn parse_resolves(
+pub(crate) fn parse_resolves(
     values: &[String],
 ) -> Result<std::collections::HashMap<String, std::net::IpAddr>, RaError> {
     let mut overrides = std::collections::HashMap::new();

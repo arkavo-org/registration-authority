@@ -1,0 +1,1205 @@
+//! Integration tests for:
+//! - #12 Parameterized CA COSE `aud` and RA `client_kid` (`iss`)
+//! - #13 Stateless `arkavo-mpic-vantage` PQ mTLS corroboration server
+//! - #14 Production operational readiness: TOML config, `/healthz`, `/readyz`,
+//!   `/metrics`, and graceful `SIGTERM` drain + SQLite WAL checkpoint.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use arkavo_ca_api::envelope::{ReplayGuard, VerifierPolicy, verify_request};
+use arkavo_ca_api::{
+    IssuanceState, IssueRequest, IssueResponse, MlDsaKey, MlDsaLevel, Operation, StatusRequest,
+    StatusResponse, pqtls,
+};
+use arkavo_ra::admin::{ra_admin_router, serve_admin, vantage_admin_router};
+use arkavo_ra::vantage::{
+    VantageApp, VantageCli, VantageConfig, serve_with_shutdown as serve_vantage_with_shutdown,
+};
+use arkavo_ra::{
+    App, CaClient, CaError, Cli, CorroborationOutcome, CorroborationRequest, Corroborator,
+    Dns01Resolver, Http01Client, Http01Error, Http01Outcome, HttpCa, MapDns01Resolver,
+    PqMtlsCorroborator, RaMetrics, ResolvedConfig, Store, TlsAlpn01Client, TlsAlpn01Error,
+    derive_ca_audience, serve_with_shutdown,
+};
+use aws_lc_rs::digest::{SHA256, digest};
+use axum::Router;
+use axum::body::Bytes;
+use axum::routing::post;
+use clap::Parser;
+use http::{HeaderMap, StatusCode};
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose, PKCS_ML_DSA_65, PKCS_ML_DSA_87,
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{Mutex, Notify, watch};
+use tokio_rustls::TlsConnector;
+
+struct MtlsBundle {
+    server_tls: Arc<ServerConfig>,
+    client_tls: ClientConfig,
+    untrusted_client_tls: ClientConfig,
+    server_cert_pem: String,
+    server_key_pem: String,
+    server_root_pem: String,
+    client_cert_pem: String,
+    client_key_pem: String,
+    client_root_pem: String,
+}
+
+fn generate_mtls_bundle() -> Result<MtlsBundle, String> {
+    let srv_root_key = KeyPair::generate_for(&PKCS_ML_DSA_87).map_err(|e| e.to_string())?;
+    let mut srv_root_params = CertificateParams::default();
+    srv_root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    srv_root_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    srv_root_params
+        .distinguished_name
+        .push(DnType::CommonName, "test-server-root");
+    let srv_root = srv_root_params
+        .self_signed(&srv_root_key)
+        .map_err(|e| e.to_string())?;
+    let srv_root_pem = srv_root.pem();
+    let srv_root_der = CertificateDer::from(srv_root.der().as_ref().to_vec());
+
+    let cli_root_key = KeyPair::generate_for(&PKCS_ML_DSA_87).map_err(|e| e.to_string())?;
+    let mut cli_root_params = CertificateParams::default();
+    cli_root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    cli_root_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    cli_root_params
+        .distinguished_name
+        .push(DnType::CommonName, "test-client-root");
+    let cli_root = cli_root_params
+        .self_signed(&cli_root_key)
+        .map_err(|e| e.to_string())?;
+    let cli_root_pem = cli_root.pem();
+    let cli_root_der = CertificateDer::from(cli_root.der().as_ref().to_vec());
+
+    let srv_issuer = Issuer::new(srv_root_params, srv_root_key);
+    let srv_key = KeyPair::generate_for(&PKCS_ML_DSA_65).map_err(|e| e.to_string())?;
+    let mut srv_params =
+        CertificateParams::new(vec!["127.0.0.1".into()]).map_err(|e| e.to_string())?;
+    srv_params.is_ca = IsCa::NoCa;
+    srv_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    srv_params.distinguished_name = DistinguishedName::new();
+    srv_params
+        .distinguished_name
+        .push(DnType::CommonName, "test-server");
+    let srv_cert = srv_params
+        .signed_by(&srv_key, &srv_issuer)
+        .map_err(|e| e.to_string())?;
+    let srv_cert_pem = srv_cert.pem();
+    let srv_key_pem = srv_key.serialize_pem();
+    let srv_cert_der = CertificateDer::from(srv_cert.der().as_ref().to_vec());
+    let srv_key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(srv_key.serialize_der()));
+
+    let cli_issuer = Issuer::new(cli_root_params, cli_root_key);
+    let cli_key = KeyPair::generate_for(&PKCS_ML_DSA_65).map_err(|e| e.to_string())?;
+    let mut cli_params = CertificateParams::default();
+    cli_params.is_ca = IsCa::NoCa;
+    cli_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    cli_params.distinguished_name = DistinguishedName::new();
+    cli_params
+        .distinguished_name
+        .push(DnType::CommonName, "test-client");
+    let cli_cert = cli_params
+        .signed_by(&cli_key, &cli_issuer)
+        .map_err(|e| e.to_string())?;
+    let cli_cert_pem = cli_cert.pem();
+    let cli_key_pem = cli_key.serialize_pem();
+    let cli_cert_der = CertificateDer::from(cli_cert.der().as_ref().to_vec());
+    let cli_key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cli_key.serialize_der()));
+
+    let mut client_roots = RootCertStore::empty();
+    client_roots
+        .add(cli_root_der)
+        .map_err(|e| e.to_string())?;
+    let server_tls = Arc::new(
+        pqtls::server_config(vec![srv_cert_der], srv_key_der, Some(client_roots))
+            .map_err(|e| e.to_string())?,
+    );
+
+    let mut server_roots = RootCertStore::empty();
+    server_roots
+        .add(srv_root_der.clone())
+        .map_err(|e| e.to_string())?;
+    let client_tls =
+        pqtls::client_config(server_roots, Some((vec![cli_cert_der], cli_key_der)))
+            .map_err(|e| e.to_string())?;
+
+    let mut untrusted_roots = RootCertStore::empty();
+    untrusted_roots
+        .add(srv_root_der)
+        .map_err(|e| e.to_string())?;
+    let untrusted_client_tls =
+        pqtls::client_config(untrusted_roots, None).map_err(|e| e.to_string())?;
+
+    Ok(MtlsBundle {
+        server_tls,
+        client_tls,
+        untrusted_client_tls,
+        server_cert_pem: srv_cert_pem,
+        server_key_pem: srv_key_pem,
+        server_root_pem: srv_root_pem,
+        client_cert_pem: cli_cert_pem,
+        client_key_pem: cli_key_pem,
+        client_root_pem: cli_root_pem,
+    })
+}
+
+fn write_private_file(path: &Path, content: &str) -> Result<(), String> {
+    std::fs::write(path, content).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    arkavo_ca_api::keys::hex_lower(digest(&SHA256, bytes).as_ref())
+}
+
+struct MockHttp01 {
+    responses: HashMap<(String, String), Vec<u8>>,
+}
+
+impl Http01Client for MockHttp01 {
+    fn fetch<'a>(
+        &'a self,
+        name: &'a str,
+        token: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Http01Outcome, Http01Error>> + Send + 'a>,
+    > {
+        let key = (name.to_ascii_lowercase(), token.to_owned());
+        let body = self.responses.get(&key).cloned();
+        Box::pin(async move {
+            match body {
+                Some(body) => Ok(Http01Outcome::Body { status: 200, body }),
+                None => Ok(Http01Outcome::Body {
+                    status: 404,
+                    body: Vec::new(),
+                }),
+            }
+        })
+    }
+}
+
+struct MockTlsAlpn01 {
+    expected: HashMap<String, [u8; 32]>,
+}
+
+impl TlsAlpn01Client for MockTlsAlpn01 {
+    fn verify<'a>(
+        &'a self,
+        domain: &'a str,
+        expected_digest: [u8; 32],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), TlsAlpn01Error>> + Send + 'a>>
+    {
+        let matched = self
+            .expected
+            .get(&domain.to_ascii_lowercase())
+            .is_some_and(|d| *d == expected_digest);
+        Box::pin(async move {
+            if matched {
+                Ok(())
+            } else {
+                Err(TlsAlpn01Error::DigestMismatch)
+            }
+        })
+    }
+}
+
+struct StubCa {
+    ready: Arc<AtomicBool>,
+    delay: Option<(Arc<Notify>, Arc<Notify>)>,
+}
+
+impl CaClient for StubCa {
+    fn issue<'a>(
+        &'a self,
+        request: IssueRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<IssueResponse, CaError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            Ok(IssueResponse {
+                issuance_id: format!("iss-{}", request.request_id),
+                state: IssuanceState::Logged,
+                serial: "0x1".into(),
+                log_number: Some(1),
+                index: Some(0),
+                retry_after: 0,
+            })
+        })
+    }
+
+    fn status<'a>(
+        &'a self,
+        _request: StatusRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<StatusResponse, CaError>> + Send + 'a>,
+    > {
+        let delay = self.delay.clone();
+        Box::pin(async move {
+            if let Some((entered, release)) = delay {
+                entered.notify_one();
+                release.notified().await;
+            }
+            Ok(StatusResponse {
+                state: IssuanceState::Issued,
+                serial: "0x1".into(),
+                certificate_pem: None,
+                landmark_certificate_pem: None,
+                not_before: None,
+                not_after: None,
+                detail: None,
+            })
+        })
+    }
+
+    fn check_ready<'a>(
+        &'a self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CaError>> + Send + 'a>> {
+        let ok = self.ready.load(Ordering::Acquire);
+        Box::pin(async move {
+            if ok {
+                Ok(())
+            } else {
+                Err(CaError::transport("ca down"))
+            }
+        })
+    }
+}
+
+async fn http_get_plain(addr: SocketAddr, path: &str) -> Result<(u16, String, String), String> {
+    let mut stream = TcpStream::connect(addr)
+        .await
+        .map_err(|e| e.to_string())?;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .await
+        .map_err(|e| e.to_string())?;
+    let text = String::from_utf8(raw).map_err(|e| e.to_string())?;
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "missing HTTP header terminator".to_owned())?;
+    let status_line = head.lines().next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| format!("bad status line: {status_line}"))?
+        .parse()
+        .map_err(|e: std::num::ParseIntError| e.to_string())?;
+    Ok((status, head.to_owned(), body.to_owned()))
+}
+
+async fn pq_https_post(
+    addr: SocketAddr,
+    tls: ClientConfig,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<(u16, String), String> {
+    let tcp = TcpStream::connect(addr)
+        .await
+        .map_err(|e| e.to_string())?;
+    let sni = ServerName::try_from("127.0.0.1").map_err(|e| e.to_string())?;
+    let mut stream = TlsConnector::from(Arc::new(tls))
+        .connect(sni, tcp)
+        .await
+        .map_err(|e| e.to_string())?;
+    let header = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        addr.port(),
+        body.len()
+    );
+    stream
+        .write_all(header.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    stream.write_all(body).await.map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .await
+        .map_err(|e| e.to_string())?;
+    let text = String::from_utf8(raw).map_err(|e| e.to_string())?;
+    let (head, resp_body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "missing HTTP header terminator".to_owned())?;
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| "missing status".to_owned())?
+        .parse()
+        .map_err(|e: std::num::ParseIntError| e.to_string())?;
+    Ok((status, resp_body.to_owned()))
+}
+
+#[tokio::test]
+async fn http_ca_wire_cose_headers_match_configured_kid_and_audience() -> Result<(), String> {
+    let bundle = generate_mtls_bundle()?;
+    let cose = MlDsaKey::generate(MlDsaLevel::L87).map_err(|e| e.to_string())?;
+    let pk = cose.public_key().clone();
+    let expected_kid = pk.key_id();
+
+    let expected_aud = derive_ca_audience("54321.1001").map_err(|e| e.to_string())?;
+    let captured: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured);
+    let pk_srv = pk.clone();
+    let expected_kid_srv = expected_kid.clone();
+    let expected_aud_srv = expected_aud.clone();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let router = Router::new().route(
+        "/v1/issue/status",
+        post(move |_headers: HeaderMap, body: Bytes| {
+            let captured = Arc::clone(&captured_srv);
+            let pk = pk_srv.clone();
+            let expected_kid = expected_kid_srv.clone();
+            let expected_aud = expected_aud_srv.clone();
+            async move {
+                let policy = VerifierPolicy::new(&expected_aud);
+                let guard = ReplayGuard::default();
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let verified = verify_request(
+                    &body,
+                    |k| (k == expected_kid).then(|| pk.clone()),
+                    &policy,
+                    &guard,
+                    Operation::IssueStatus,
+                    now,
+                );
+                match verified {
+                    Ok(v) => {
+                        captured
+                            .lock()
+                            .await
+                            .push((v.kid, v.claims.iss, v.claims.aud));
+                        let resp = StatusResponse {
+                            state: IssuanceState::Issued,
+                            serial: "0x1".into(),
+                            certificate_pem: None,
+                            landmark_certificate_pem: None,
+                            not_before: None,
+                            not_after: None,
+                            detail: None,
+                        };
+                        let json = serde_json::to_string(&resp).unwrap_or_default();
+                        (StatusCode::OK, json)
+                    }
+                    Err(_) => (StatusCode::UNAUTHORIZED, "{}".to_owned()),
+                }
+            }
+        }),
+    );
+
+    let server_tls = Arc::clone(&bundle.server_tls);
+    let srv = tokio::spawn(async move {
+        let mut rx = shutdown_rx;
+        listener.set_nonblocking(true).ok();
+        let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
+            return;
+        };
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_tls);
+        loop {
+            let stream = tokio::select! {
+                _ = rx.changed() => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((s, _)) => s,
+                    Err(_) => break,
+                }
+            };
+            let acceptor = acceptor.clone();
+            let router = router.clone();
+            tokio::spawn(async move {
+                if let Ok(tls) = acceptor.accept(stream).await {
+                    let io = hyper_util::rt::TokioIo::new(tls);
+                    let svc = hyper_util::service::TowerToHyperService::new(router);
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                }
+            });
+        }
+    });
+
+    let ca = HttpCa::new(
+        format!("https://127.0.0.1:{}", addr.port()),
+        cose,
+        bundle.client_tls,
+        "ra-region-ap-south-1".into(),
+        expected_aud.clone(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    // check_ready verifies live PQ mTLS connectivity to CA.
+    ca.check_ready().await.map_err(|e| e.to_string())?;
+
+    let status = ca
+        .status(StatusRequest {
+            issuance_id: "iss-99".into(),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(status.state, IssuanceState::Issued);
+
+    let records = captured.lock().await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].0, expected_kid);
+    assert_eq!(records[0].1, "ra-region-ap-south-1");
+    assert_eq!(records[0].2, "oid/1.3.6.1.4.1.54321.1001");
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv.await;
+    Ok(())
+}
+
+async fn spawn_live_vantage(
+    tls: Arc<ServerConfig>,
+    app: VantageApp,
+) -> Result<(SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<std::io::Result<()>>), String>
+{
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(serve_vantage_with_shutdown(
+        listener,
+        tls,
+        app,
+        rx,
+        Duration::from_secs(5),
+    ));
+    Ok((addr, tx, handle))
+}
+
+#[tokio::test]
+async fn mpic_corroborator_against_live_vantages_quorum_disagreement_and_unreachable()
+-> Result<(), String> {
+    let bundle = generate_mtls_bundle()?;
+    let domain = "app.example.com";
+    let token = "super-secret-http01-token";
+    let key_auth = format!("{token}.thumbprint-xyz");
+    let expected_sha = sha256_hex(key_auth.as_bytes());
+    let expected_digest: [u8; 32] = digest(&SHA256, key_auth.as_bytes())
+        .as_ref()
+        .try_into()
+        .map_err(|_| "digest len".to_owned())?;
+    let expected_txt = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        expected_digest,
+    );
+
+    let mut agree_http = HashMap::new();
+    agree_http.insert(
+        (domain.to_owned(), token.to_owned()),
+        key_auth.as_bytes().to_vec(),
+    );
+    let agree_dns = Arc::new(MapDns01Resolver::new());
+    agree_dns.set_txt(&format!("_acme-challenge.{domain}"), vec![expected_txt.clone()]);
+    let mut agree_tls = HashMap::new();
+    agree_tls.insert(domain.to_owned(), expected_digest);
+
+    let v1_app = VantageApp::new(
+        Arc::new(MockHttp01 {
+            responses: agree_http.clone(),
+        }),
+        agree_dns.clone() as Arc<dyn Dns01Resolver>,
+        Arc::new(MockTlsAlpn01 {
+            expected: agree_tls.clone(),
+        }),
+    );
+    let v1_metrics = v1_app.metrics();
+    let v2_app = VantageApp::new(
+        Arc::new(MockHttp01 {
+            responses: agree_http,
+        }),
+        agree_dns as Arc<dyn Dns01Resolver>,
+        Arc::new(MockTlsAlpn01 {
+            expected: agree_tls,
+        }),
+    );
+    // Vantage 3 disagrees on all three challenge methods.
+    let v3_app = VantageApp::new(
+        Arc::new(MockHttp01 {
+            responses: HashMap::new(),
+        }),
+        Arc::new(MapDns01Resolver::new()),
+        Arc::new(MockTlsAlpn01 {
+            expected: HashMap::new(),
+        }),
+    );
+
+    let (a1, s1, h1) = spawn_live_vantage(Arc::clone(&bundle.server_tls), v1_app).await?;
+    let (a2, s2, h2) = spawn_live_vantage(Arc::clone(&bundle.server_tls), v2_app).await?;
+    let (a3, s3, h3) = spawn_live_vantage(Arc::clone(&bundle.server_tls), v3_app).await?;
+
+    let u1 = format!("https://127.0.0.1:{}", a1.port());
+    let u2 = format!("https://127.0.0.1:{}", a2.port());
+    let u3 = format!("https://127.0.0.1:{}", a3.port());
+
+    let corr_2_of_3 = PqMtlsCorroborator::new(
+        &[u1.clone(), u2.clone(), u3.clone()],
+        2,
+        bundle.client_tls.clone(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    // 1. Quorum pass (2-of-3) across http-01, dns-01, and tls-alpn-01.
+    let http_req = CorroborationRequest {
+        method: "http-01".into(),
+        domain: domain.into(),
+        token: Some(token.into()),
+        expected_sha256: Some(expected_sha.clone()),
+        expected_txt: None,
+    };
+    assert_eq!(
+        corr_2_of_3.corroborate(&http_req).await,
+        CorroborationOutcome {
+            corroborated: true,
+            agreed: 2,
+            attempted: 3,
+            required: 2,
+        }
+    );
+
+    let dns_req = CorroborationRequest {
+        method: "dns-01".into(),
+        domain: domain.into(),
+        token: None,
+        expected_sha256: None,
+        expected_txt: Some(expected_txt.clone()),
+    };
+    assert_eq!(
+        corr_2_of_3.corroborate(&dns_req).await,
+        CorroborationOutcome {
+            corroborated: true,
+            agreed: 2,
+            attempted: 3,
+            required: 2,
+        }
+    );
+
+    let tls_req = CorroborationRequest {
+        method: "tls-alpn-01".into(),
+        domain: domain.into(),
+        token: None,
+        expected_sha256: Some(expected_sha.clone()),
+        expected_txt: None,
+    };
+    assert_eq!(
+        corr_2_of_3.corroborate(&tls_req).await,
+        CorroborationOutcome {
+            corroborated: true,
+            agreed: 2,
+            attempted: 3,
+            required: 2,
+        }
+    );
+
+    // 2. Disagreement fails closed when quorum is 3-of-3 (only 2 agree, 1 disagrees).
+    let corr_3_of_3 = PqMtlsCorroborator::new(
+        &[u1.clone(), u2.clone(), u3.clone()],
+        3,
+        bundle.client_tls.clone(),
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(
+        corr_3_of_3.corroborate(&http_req).await,
+        CorroborationOutcome {
+            corroborated: false,
+            agreed: 2,
+            attempted: 3,
+            required: 3,
+        }
+    );
+
+    // 3. Unauthenticated client (no mTLS client cert) is rejected by PQ mTLS handshake.
+    let unauth_res = pq_https_post(
+        a1,
+        bundle.untrusted_client_tls.clone(),
+        "/v1/corroborate",
+        "application/json",
+        br#"{"method":"http-01","domain":"app.example.com"}"#,
+    )
+    .await;
+    assert!(unauth_res.is_err(), "client without mTLS cert must fail TLS");
+
+    // 4. Malformed requests & wrong content type fail closed without echoing secrets.
+    let (status_ct, body_ct) = pq_https_post(
+        a1,
+        bundle.client_tls.clone(),
+        "/v1/corroborate",
+        "text/plain",
+        format!(r#"{{"token":"{token}"}}"#).as_bytes(),
+    )
+    .await?;
+    assert_eq!(status_ct, 415);
+    assert!(!body_ct.contains(token));
+
+    let (status_unk, body_unk) = pq_https_post(
+        a1,
+        bundle.client_tls.clone(),
+        "/v1/corroborate",
+        "application/json",
+        format!(r#"{{"method":"http-01","domain":"app.example.com","token":"{token}","expected_sha256":"{expected_sha}","extra":1}}"#).as_bytes(),
+    )
+    .await?;
+    assert_eq!(status_unk, 400);
+    assert_eq!(body_unk, r#"{"corroborated":false}"#);
+    assert!(!body_unk.contains(token));
+    assert!(!body_unk.contains(&expected_sha));
+
+    // 5. Verify vantage metrics contain counts and zero secrets/domains.
+    let prom = v1_metrics.render_prometheus();
+    assert!(prom.contains(r#"arkavo_mpic_corroborations_total{method="http-01",outcome="corroborated"} 2"#));
+    assert!(prom.contains(r#"arkavo_mpic_corroborations_total{method="dns-01",outcome="corroborated"} 1"#));
+    assert!(prom.contains(r#"arkavo_mpic_corroborations_total{method="tls-alpn-01",outcome="corroborated"} 1"#));
+    assert!(!prom.contains(token));
+    assert!(!prom.contains(&expected_sha));
+    assert!(!prom.contains(domain));
+
+    // 6. Shut down vantage 2 -> unreachable vantage causes 2-of-3 quorum to fail closed.
+    let _ = s2.send(true);
+    let _ = h2.await;
+    assert_eq!(
+        corr_2_of_3.corroborate(&http_req).await,
+        CorroborationOutcome {
+            corroborated: false,
+            agreed: 1,
+            attempted: 3,
+            required: 2,
+        }
+    );
+
+    let _ = s1.send(true);
+    let _ = s3.send(true);
+    let _ = h1.await;
+    let _ = h3.await;
+    Ok(())
+}
+
+#[test]
+fn ra_and_vantage_toml_config_parsing_cli_overrides_and_unknown_field_rejection()
+-> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let ra_toml = dir.path().join("ra.toml");
+    std::fs::write(
+        &ra_toml,
+        r#"
+listen = "127.0.0.1:9444"
+external_base = "https://ra.example.test:9444"
+sqlite = "/var/lib/arkavo-ra/ra.db"
+ca_base = "https://ca.internal:8445"
+cose_key = "/etc/arkavo-ra/cose.key"
+server_cert = "/etc/arkavo-ra/server.crt"
+server_key = "/etc/arkavo-ra/server.key"
+ca_server_root = "/etc/arkavo-ra/ca-root.crt"
+client_cert = "/etc/arkavo-ra/client.crt"
+client_key = "/etc/arkavo-ra/client.key"
+client_kid = "ra-eu-central-1"
+ca_trust_anchor_id = "54321.1001"
+require_pq_account_jws = true
+require_dnssec_ad = true
+dns_resolver = ["1.1.1.1:53"]
+mpic_vantage = ["https://v1.example:8446", "https://v2.example:8446"]
+mpic_quorum = 2
+enable_landmark_alternate = true
+landmark_retry_after = 120
+admin_listen = "127.0.0.1:9090"
+shutdown_timeout = 25
+"#,
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Pure TOML config.
+    let cli = Cli::try_parse_from(["arkavo-ra", "--config", ra_toml.to_str().unwrap_or("")])
+        .map_err(|e| e.to_string())?;
+    let cfg = ResolvedConfig::from_cli(cli).map_err(|e| e.to_string())?;
+    assert_eq!(
+        cfg.listen,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9444)
+    );
+    assert_eq!(cfg.client_kid, "ra-eu-central-1");
+    assert_eq!(cfg.ca_audience, "oid/1.3.6.1.4.1.54321.1001");
+    assert!(cfg.require_pq_account_jws);
+    assert!(cfg.require_dnssec_ad);
+    assert!(cfg.enable_landmark_alternate);
+    assert_eq!(cfg.landmark_retry_after, 120);
+    assert_eq!(
+        cfg.admin_listen,
+        Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090))
+    );
+    assert_eq!(cfg.shutdown_timeout, 25);
+
+    // CLI overrides TOML values, including explicit boolean override and explicit ca_audience.
+    let cli_override = Cli::try_parse_from([
+        "arkavo-ra",
+        "--config",
+        ra_toml.to_str().unwrap_or(""),
+        "--listen",
+        "127.0.0.1:9555",
+        "--client-kid",
+        "ra-override",
+        "--ca-audience",
+        "urn:arkavo:ca:override",
+        "--require-pq-account-jws=false",
+        "--shutdown-timeout",
+        "10",
+    ])
+    .map_err(|e| e.to_string())?;
+    let cfg2 = ResolvedConfig::from_cli(cli_override).map_err(|e| e.to_string())?;
+    assert_eq!(cfg2.listen.port(), 9555);
+    assert_eq!(cfg2.client_kid, "ra-override");
+    assert_eq!(cfg2.ca_audience, "urn:arkavo:ca:override");
+    assert!(!cfg2.require_pq_account_jws);
+    assert_eq!(cfg2.shutdown_timeout, 10);
+
+    // Unknown TOML field must be rejected.
+    let bad_ra_toml = dir.path().join("bad-ra.toml");
+    std::fs::write(
+        &bad_ra_toml,
+        r#"
+sqlite = "/tmp/ra.db"
+unknown_setting = true
+"#,
+    )
+    .map_err(|e| e.to_string())?;
+    let bad_cli =
+        Cli::try_parse_from(["arkavo-ra", "--config", bad_ra_toml.to_str().unwrap_or("")])
+            .map_err(|e| e.to_string())?;
+    assert!(ResolvedConfig::from_cli(bad_cli).is_err());
+
+    // Vantage TOML config + CLI override + unknown field rejection.
+    let v_toml = dir.path().join("vantage.toml");
+    std::fs::write(
+        &v_toml,
+        r#"
+listen = "127.0.0.1:8446"
+server_cert = "/etc/vantage/server.crt"
+server_key = "/etc/vantage/server.key"
+client_auth_root = "/etc/vantage/client-root.crt"
+dns_resolver = ["9.9.9.9:53"]
+require_dnssec_ad = true
+admin_listen = "127.0.0.1:9091"
+shutdown_timeout = 20
+"#,
+    )
+    .map_err(|e| e.to_string())?;
+    let v_cli = VantageCli::try_parse_from([
+        "arkavo-mpic-vantage",
+        "--config",
+        v_toml.to_str().unwrap_or(""),
+        "--require-dnssec-ad=false",
+    ])
+    .map_err(|e| e.to_string())?;
+    let v_cfg = VantageConfig::from_cli(v_cli).map_err(|e| e.to_string())?;
+    assert_eq!(v_cfg.listen.port(), 8446);
+    assert!(!v_cfg.require_dnssec_ad);
+    assert_eq!(v_cfg.shutdown_timeout, 20);
+    assert_eq!(v_cfg.admin_listen.map(|a| a.port()), Some(9091));
+
+    let bad_v_toml = dir.path().join("bad-vantage.toml");
+    std::fs::write(&bad_v_toml, "bogus_key = 123\n").map_err(|e| e.to_string())?;
+    let bad_v_cli = VantageCli::try_parse_from([
+        "arkavo-mpic-vantage",
+        "--config",
+        bad_v_toml.to_str().unwrap_or(""),
+    ])
+    .map_err(|e| e.to_string())?;
+    assert!(VantageConfig::from_cli(bad_v_cli).is_err());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn admin_healthz_readyz_and_metrics_endpoints() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let db_path = dir.path().join("ra.db");
+    let store = Store::open(&db_path).map_err(|e| e.to_string())?;
+    let ca_ready = Arc::new(AtomicBool::new(true));
+    let ca = Arc::new(StubCa {
+        ready: Arc::clone(&ca_ready),
+        delay: None,
+    });
+    let metrics = Arc::new(RaMetrics::new());
+    metrics.record_order(arkavo_ra::OrderOutcome::Created);
+    metrics.record_challenge("http-01", true, Duration::from_millis(12));
+    metrics.record_ca_call(
+        arkavo_ra::CaOp::Issue,
+        arkavo_ra::CaCallOutcome::Ok,
+        Duration::from_millis(45),
+    );
+    let draining = Arc::new(AtomicBool::new(false));
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let (tx, rx) = watch::channel(false);
+    let router = ra_admin_router(
+        store,
+        ca,
+        Arc::clone(&metrics),
+        Arc::clone(&draining),
+    );
+    let admin_task = tokio::spawn(serve_admin(listener, router, rx, Duration::from_secs(5)));
+
+    let (status, headers, body) = http_get_plain(addr, "/healthz").await?;
+    assert_eq!(status, 200);
+    assert_eq!(body, r#"{"status":"ok"}"#);
+    assert!(headers.to_ascii_lowercase().contains("cache-control: no-store"));
+
+    let (status, _, body) = http_get_plain(addr, "/readyz").await?;
+    assert_eq!(status, 200);
+    assert!(body.contains(r#""status":"ready""#));
+    assert!(body.contains(r#""sqlite":"ok""#));
+    assert!(body.contains(r#""ca":"ok""#));
+
+    // When CA becomes unreachable, /readyz returns 503 while /healthz stays 200.
+    ca_ready.store(false, Ordering::Release);
+    let (status, _, body) = http_get_plain(addr, "/readyz").await?;
+    assert_eq!(status, 503);
+    assert!(body.contains(r#""ca":"error""#));
+    let (h_status, _, _) = http_get_plain(addr, "/healthz").await?;
+    assert_eq!(h_status, 200);
+
+    // When draining begins, /readyz immediately returns 503 with draining=true.
+    ca_ready.store(true, Ordering::Release);
+    draining.store(true, Ordering::Release);
+    let (status, _, body) = http_get_plain(addr, "/readyz").await?;
+    assert_eq!(status, 503);
+    assert!(body.contains(r#""draining":true"#));
+
+    let (status, headers, body) = http_get_plain(addr, "/metrics").await?;
+    assert_eq!(status, 200);
+    assert!(headers.to_ascii_lowercase().contains("text/plain"));
+    assert!(body.contains(r#"arkavo_ra_acme_orders_total{outcome="created"} 1"#));
+    assert!(body.contains(r#"arkavo_ra_acme_challenges_total{method="http-01",outcome="valid"} 1"#));
+    assert!(body.contains(r#"arkavo_ra_ca_calls_total{op="issue",outcome="ok"} 1"#));
+    assert!(body.contains(r#"arkavo_ra_ca_call_duration_seconds_count{op="issue"} 1"#));
+
+    let _ = tx.send(true);
+    let _ = admin_task.await;
+
+    // Also verify vantage admin router /healthz, /readyz, /metrics.
+    let v_metrics = Arc::new(arkavo_ra::VantageMetrics::new());
+    let v_draining = Arc::new(AtomicBool::new(false));
+    let v_listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let v_addr = v_listener.local_addr().map_err(|e| e.to_string())?;
+    let (v_tx, v_rx) = watch::channel(false);
+    let v_task = tokio::spawn(serve_admin(
+        v_listener,
+        vantage_admin_router(v_metrics, Arc::clone(&v_draining)),
+        v_rx,
+        Duration::from_secs(5),
+    ));
+    let (s, _, b) = http_get_plain(v_addr, "/readyz").await?;
+    assert_eq!(s, 200);
+    assert_eq!(b, r#"{"status":"ready"}"#);
+    v_draining.store(true, Ordering::Release);
+    let (s, _, b) = http_get_plain(v_addr, "/readyz").await?;
+    assert_eq!(s, 503);
+    assert_eq!(b, r#"{"status":"draining"}"#);
+    let _ = v_tx.send(true);
+    let _ = v_task.await;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn graceful_shutdown_drains_inflight_request_and_checkpoints_wal() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let db_path = dir.path().join("drain.db");
+    let store = Store::open(&db_path).map_err(|e| e.to_string())?;
+    // Write a nonce so WAL has committed frames before checkpoint.
+    let _ = store.issue_nonce().map_err(|e| e.to_string())?;
+
+    let bundle = generate_mtls_bundle()?;
+    // Build ACME server TLS (no client auth).
+    let srv_certs = pqtls::certs_from_pem(&bundle.server_cert_pem).map_err(|e| e.to_string())?;
+    let srv_key_path = dir.path().join("srv.key");
+    write_private_file(&srv_key_path, &bundle.server_key_pem)?;
+    let srv_key = pqtls::load_private_key(&srv_key_path).map_err(|e| e.to_string())?;
+    let acme_tls = Arc::new(pqtls::server_config(srv_certs, srv_key, None).map_err(|e| e.to_string())?);
+
+    let ca = Arc::new(StubCa {
+        ready: Arc::new(AtomicBool::new(true)),
+        delay: None,
+    });
+    let app = App::new(
+        "https://127.0.0.1:0".into(),
+        store.clone(),
+        ca,
+        Arc::new(MockHttp01 {
+            responses: HashMap::new(),
+        }),
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let srv = tokio::spawn(serve_with_shutdown(
+        listener,
+        acme_tls,
+        app,
+        shutdown_rx,
+        Duration::from_secs(5),
+    ));
+
+    // Open a TLS connection, start sending an HTTP/1.1 request, trigger shutdown mid-flight,
+    // finish sending the request, and verify the response still completes cleanly!
+    let tcp = TcpStream::connect(addr)
+        .await
+        .map_err(|e| e.to_string())?;
+    let sni = ServerName::try_from("127.0.0.1").map_err(|e| e.to_string())?;
+    let mut tls_stream = TlsConnector::from(Arc::new(bundle.untrusted_client_tls))
+        .connect(sni, tcp)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // Send first half of the request so connection is actively handled.
+    tls_stream
+        .write_all(b"GET /acme/directory HTTP/1.1\r\n")
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Trigger graceful shutdown while this request is in flight.
+    let _ = shutdown_tx.send(true);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // New TCP connections must now be refused because the listener was dropped.
+    assert!(TcpStream::connect(addr).await.is_err());
+
+    // Complete the in-flight HTTP request and verify it receives 200 OK.
+    let tail = format!("Host: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", addr.port());
+    tls_stream
+        .write_all(tail.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    tls_stream
+        .read_to_end(&mut raw)
+        .await
+        .map_err(|e| e.to_string())?;
+    let text = String::from_utf8(raw).map_err(|e| e.to_string())?;
+    assert!(
+        text.starts_with("HTTP/1.1 200"),
+        "expected 200 OK for drained request, got: {text}"
+    );
+
+    srv.await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+
+    // Flush SQLite WAL cleanly.
+    store.checkpoint_wal().map_err(|e| e.to_string())?;
+    let wal_path = dir.path().join("drain.db-wal");
+    if wal_path.exists() {
+        let len = std::fs::metadata(&wal_path)
+            .map_err(|e| e.to_string())?
+            .len();
+        assert_eq!(len, 0, "WAL should be truncated to 0 bytes after checkpoint");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn binaries_handle_sigterm_gracefully_with_toml_config_and_admin_listener()
+-> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let bundle = generate_mtls_bundle()?;
+    let cose = MlDsaKey::generate(MlDsaLevel::L87).map_err(|e| e.to_string())?;
+
+    let cose_path = dir.path().join("cose.key");
+    let srv_cert_path = dir.path().join("server.crt");
+    let srv_key_path = dir.path().join("server.key");
+    let cli_cert_path = dir.path().join("client.crt");
+    let cli_key_path = dir.path().join("client.key");
+    let srv_root_path = dir.path().join("ca-root.crt");
+    let cli_root_path = dir.path().join("client-root.crt");
+    let db_path = dir.path().join("ra.db");
+
+    write_private_file(
+        &cose_path,
+        &cose.to_pkcs8_pem().map_err(|e| e.to_string())?,
+    )?;
+    std::fs::write(&srv_cert_path, &bundle.server_cert_pem).map_err(|e| e.to_string())?;
+    write_private_file(&srv_key_path, &bundle.server_key_pem)?;
+    std::fs::write(&cli_cert_path, &bundle.client_cert_pem).map_err(|e| e.to_string())?;
+    write_private_file(&cli_key_path, &bundle.client_key_pem)?;
+    std::fs::write(&srv_root_path, &bundle.server_root_pem).map_err(|e| e.to_string())?;
+    std::fs::write(&cli_root_path, &bundle.client_root_pem).map_err(|e| e.to_string())?;
+
+    // Reserve free ephemeral ports for RA and vantage listeners.
+    let pick_port = || -> Result<u16, String> {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        Ok(l.local_addr().map_err(|e| e.to_string())?.port())
+    };
+    let ra_port = pick_port()?;
+    let ra_admin_port = pick_port()?;
+    let v_port = pick_port()?;
+    let v_admin_port = pick_port()?;
+
+    let ra_toml = dir.path().join("ra.toml");
+    std::fs::write(
+        &ra_toml,
+        format!(
+            r#"
+listen = "127.0.0.1:{ra_port}"
+external_base = "https://127.0.0.1:{ra_port}"
+sqlite = "{}"
+ca_base = "https://127.0.0.1:1"
+cose_key = "{}"
+server_cert = "{}"
+server_key = "{}"
+ca_server_root = "{}"
+client_cert = "{}"
+client_key = "{}"
+client_kid = "ra-sigterm-test"
+ca_trust_anchor_id = "54321.1001"
+admin_listen = "127.0.0.1:{ra_admin_port}"
+shutdown_timeout = 5
+"#,
+            db_path.display(),
+            cose_path.display(),
+            srv_cert_path.display(),
+            srv_key_path.display(),
+            srv_root_path.display(),
+            cli_cert_path.display(),
+            cli_key_path.display(),
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let ra_child = std::process::Command::new(env!("CARGO_BIN_EXE_arkavo-ra"))
+        .args(["--config", ra_toml.to_str().unwrap_or("")])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    let ra_admin_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ra_admin_port);
+    let mut ready = false;
+    for _ in 0..50 {
+        if let Ok((200, _, body)) = http_get_plain(ra_admin_addr, "/healthz").await
+            && body.contains("ok")
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready, "arkavo-ra admin /healthz did not become ready");
+
+    // Send SIGTERM to arkavo-ra and assert clean exit 0 + WAL checkpointed.
+    let kill_status = std::process::Command::new("kill")
+        .args(["-TERM", &ra_child.id().to_string()])
+        .status()
+        .map_err(|e| e.to_string())?;
+    assert!(kill_status.success());
+
+    let ra_exit = tokio::task::spawn_blocking(move || ra_child.wait_with_output())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    assert!(
+        ra_exit.status.success(),
+        "arkavo-ra should exit 0 on SIGTERM, stderr={}",
+        String::from_utf8_lossy(&ra_exit.stderr)
+    );
+    let wal_path = dir.path().join("ra.db-wal");
+    if wal_path.exists() {
+        assert_eq!(
+            std::fs::metadata(&wal_path)
+                .map_err(|e| e.to_string())?
+                .len(),
+            0
+        );
+    }
+
+    // Now test arkavo-mpic-vantage binary with TOML config + admin listener + SIGTERM.
+    let v_toml = dir.path().join("vantage.toml");
+    std::fs::write(
+        &v_toml,
+        format!(
+            r#"
+listen = "127.0.0.1:{v_port}"
+server_cert = "{}"
+server_key = "{}"
+client_auth_root = "{}"
+admin_listen = "127.0.0.1:{v_admin_port}"
+shutdown_timeout = 5
+"#,
+            srv_cert_path.display(),
+            srv_key_path.display(),
+            cli_root_path.display(),
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let v_child = std::process::Command::new(env!("CARGO_BIN_EXE_arkavo-mpic-vantage"))
+        .args(["--config", v_toml.to_str().unwrap_or("")])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    let v_admin_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), v_admin_port);
+    let mut v_ready = false;
+    for _ in 0..50 {
+        if let Ok((200, _, body)) = http_get_plain(v_admin_addr, "/readyz").await
+            && body.contains("ready")
+        {
+            v_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(v_ready, "arkavo-mpic-vantage admin /readyz did not become ready");
+
+    let kill_v = std::process::Command::new("kill")
+        .args(["-TERM", &v_child.id().to_string()])
+        .status()
+        .map_err(|e| e.to_string())?;
+    assert!(kill_v.success());
+
+    let v_exit = tokio::task::spawn_blocking(move || v_child.wait_with_output())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    assert!(
+        v_exit.status.success(),
+        "arkavo-mpic-vantage should exit 0 on SIGTERM, stderr={}",
+        String::from_utf8_lossy(&v_exit.stderr)
+    );
+
+    Ok(())
+}
