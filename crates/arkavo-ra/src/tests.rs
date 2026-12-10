@@ -1718,20 +1718,25 @@ mod protocol_tests {
         assert_eq!(get_resp.status(), StatusCode::NO_CONTENT);
         assert!(get_resp.headers().contains_key("replay-nonce"));
 
-        // Nonce cap: issuing 6 nonces keeps table bounded at 4; oldest 2 are evicted.
+        // Issuing many nonces does not write to storage or evict live nonces.
         let mut issued = Vec::new();
         for _ in 0..6 {
             issued.push(get_nonce(&router).await);
         }
-        assert_eq!(store.nonce_count().expect("count"), 4);
+        assert_eq!(store.nonce_count().expect("count"), 0);
 
-        // Evicted oldest nonce triggers badNonce and supplies a fresh Replay-Nonce header.
-        let evicted_req = key.sign_jws_jwk(
+        // Consuming nonces is strictly single-use; replaying a spent nonce returns badNonce
+        // and supplies a fresh Replay-Nonce header.
+        let ok_req = key.sign_jws_jwk(
             &new_acct,
             Some(&issued[0]),
             Some(&json!({"termsOfServiceAgreed": true})),
         );
-        let (status, headers, bytes) = post_jose(&router, "/acme/new-account", evicted_req).await;
+        let (status, _, _) = post_jose(&router, "/acme/new-account", ok_req.clone()).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(store.nonce_count().expect("count"), 1);
+
+        let (status, headers, bytes) = post_jose(&router, "/acme/new-account", ok_req).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let err: Value = serde_json::from_slice(&bytes).expect("err");
         assert_eq!(err["type"], "urn:ietf:params:acme:error:badNonce");
@@ -1741,19 +1746,50 @@ mod protocol_tests {
             .expect("fresh nonce")
             .to_string();
 
-        // Using the fresh nonce from badNonce succeeds; replaying it fails with badNonce.
-        let ok_req = key.sign_jws_jwk(
+        // Consuming past the spent cap (4) rotates the HMAC key and invalidates older nonces
+        // so previously spent nonces can never replay while memory stays bounded.
+        for n in &issued[1..=4] {
+            let req = key.sign_jws_jwk(
+                &new_acct,
+                Some(n),
+                Some(&json!({"onlyReturnExisting": true})),
+            );
+            let (status, _, _) = post_jose(&router, "/acme/new-account", req).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        // Key rotated on the 5th consumption (when spent.len() == cap); spent map was cleared
+        // and issued[5] minted under the old key is now invalid.
+        assert_eq!(store.nonce_count().expect("count"), 0);
+        let rotated_req = key.sign_jws_jwk(
             &new_acct,
-            Some(&fresh_nonce),
-            Some(&json!({"termsOfServiceAgreed": true})),
+            Some(&issued[5]),
+            Some(&json!({"onlyReturnExisting": true})),
         );
-        let (status, _, _) = post_jose(&router, "/acme/new-account", ok_req.clone()).await;
-        assert_eq!(status, StatusCode::CREATED);
-        let (status, headers, bytes) = post_jose(&router, "/acme/new-account", ok_req).await;
+        let (status, _, bytes) = post_jose(&router, "/acme/new-account", rotated_req).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let err: Value = serde_json::from_slice(&bytes).expect("err");
         assert_eq!(err["type"], "urn:ietf:params:acme:error:badNonce");
-        assert!(headers.contains_key("replay-nonce"));
+
+        // Fresh nonce from before rotation is also rejected; get a post-rotation nonce and verify it works.
+        let stale_req = key.sign_jws_jwk(
+            &new_acct,
+            Some(&fresh_nonce),
+            Some(&json!({"onlyReturnExisting": true})),
+        );
+        let (status, headers, _) = post_jose(&router, "/acme/new-account", stale_req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let post_rot_nonce = headers
+            .get("replay-nonce")
+            .and_then(|v| v.to_str().ok())
+            .expect("post-rotation nonce")
+            .to_string();
+        let ok_post_rot = key.sign_jws_jwk(
+            &new_acct,
+            Some(&post_rot_nonce),
+            Some(&json!({"onlyReturnExisting": true})),
+        );
+        let (status, _, _) = post_jose(&router, "/acme/new-account", ok_post_rot).await;
+        assert_eq!(status, StatusCode::OK);
 
         // Unsupported JWS alg ("EdDSA") returns HTTP 400 badSignatureAlgorithm.
         let nonce = get_nonce(&router).await;
@@ -3888,5 +3924,370 @@ mod protocol_tests {
         for h in handles {
             let _ = h.await;
         }
+    }
+
+    #[tokio::test]
+    async fn contact_validation_deactivated_account_blocking_and_concurrent_challenge_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(&dir.path().join("ra.db")).expect("store");
+        let fake_ca = Arc::new(FakeCa::new());
+
+        // Slow Http01 mock that delays so two concurrent POST /acme/chall/{id} overlap.
+        struct SlowHttp01 {
+            calls: AtomicUsize,
+            expected: Mutex<HashMap<String, Vec<u8>>>,
+        }
+        impl Http01Client for SlowHttp01 {
+            fn fetch<'a>(
+                &'a self,
+                _name: &'a str,
+                token: &'a str,
+            ) -> crate::http01::BoxFuture<'a, Result<Http01Outcome, Http01Error>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let body = self
+                    .expected
+                    .lock()
+                    .expect("lock")
+                    .get(token)
+                    .cloned()
+                    .unwrap_or_default();
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    Ok(Http01Outcome::Body { status: 200, body })
+                })
+            }
+        }
+        let slow_http01 = Arc::new(SlowHttp01 {
+            calls: AtomicUsize::new(0),
+            expected: Mutex::new(HashMap::new()),
+        });
+        let router = crate::acme::router(
+            App::new(
+                BASE.into(),
+                store.clone(),
+                fake_ca.clone() as Arc<dyn CaClient>,
+                slow_http01.clone() as Arc<dyn Http01Client>,
+            )
+            .with_landmark_alternate(true),
+        );
+
+        let key = TestKey::es256();
+        let new_acct = format!("{BASE}/acme/new-account");
+
+        // M2: Reject invalid/unsupported/oversized contact lists.
+        for (bad_contacts, expected_type) in [
+            (
+                json!(["https://evil.example/cb"]),
+                "urn:ietf:params:acme:error:unsupportedContact",
+            ),
+            (
+                json!(["mailto:not-an-email"]),
+                "urn:ietf:params:acme:error:invalidContact",
+            ),
+            (
+                json!(["mailto:ops@localhost"]),
+                "urn:ietf:params:acme:error:invalidContact",
+            ),
+            (
+                json!([format!("mailto:{}@example.test", "a".repeat(250))]),
+                "urn:ietf:params:acme:error:invalidContact",
+            ),
+            (
+                json!((0..9).map(|i| format!("mailto:u{i}@example.test")).collect::<Vec<_>>()),
+                "urn:ietf:params:acme:error:invalidContact",
+            ),
+        ] {
+            let nonce = get_nonce(&router).await;
+            let body = key.sign_jws_jwk(
+                &new_acct,
+                Some(&nonce),
+                Some(&json!({
+                    "termsOfServiceAgreed": true,
+                    "contact": bad_contacts,
+                })),
+            );
+            let (status, _, bytes) = post_jose(&router, "/acme/new-account", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let err: Value = serde_json::from_slice(&bytes).expect("err");
+            assert_eq!(err["type"], expected_type);
+        }
+
+        // Valid mailto contact succeeds.
+        let kid = create_account(&router, &key).await;
+        let (ord_url, ord_json) = create_order(&router, &key, &kid, "lock.example.test").await;
+        let authz_url = ord_json["authorizations"][0].as_str().expect("authz");
+        let nonce = get_nonce(&router).await;
+        let body = key.sign_jws_kid(&kid, authz_url, Some(&nonce), None);
+        let (_, _, bytes) = post_jose(&router, path_of(authz_url), body).await;
+        let authz: Value = serde_json::from_slice(&bytes).expect("authz");
+        let (chall_url, token) = find_challenge(&authz, "http-01");
+        slow_http01
+            .expected
+            .lock()
+            .expect("lock")
+            .insert(token.to_owned(), format!("{token}.{}", key.thumbprint()).into_bytes());
+
+        // L7: Two concurrent POSTs to the same challenge only trigger ONE validation.
+        let n1 = get_nonce(&router).await;
+        let n2 = get_nonce(&router).await;
+        let b1 = key.sign_jws_kid(&kid, chall_url, Some(&n1), Some(&json!({})));
+        let b2 = key.sign_jws_kid(&kid, chall_url, Some(&n2), Some(&json!({})));
+        let (r1, r2) = tokio::join!(
+            post_jose(&router, path_of(chall_url), b1),
+            post_jose(&router, path_of(chall_url), b2),
+        );
+        assert_eq!(r1.0, StatusCode::OK);
+        assert_eq!(r2.0, StatusCode::OK);
+        assert_eq!(
+            slow_http01.calls.load(Ordering::SeqCst),
+            1,
+            "duplicate concurrent challenge POST must not trigger a second DCV validation"
+        );
+        let j1: Value = serde_json::from_slice(&r1.2).expect("j1");
+        let j2: Value = serde_json::from_slice(&r2.2).expect("j2");
+        let statuses = [
+            j1["status"].as_str().unwrap_or(""),
+            j2["status"].as_str().unwrap_or(""),
+        ];
+        assert!(
+            statuses.contains(&"valid") && statuses.contains(&"processing"),
+            "expected one valid and one processing response, got {statuses:?}"
+        );
+
+        // Finalize the order so a certificate URL exists.
+        let fin_url = ord_json["finalize"].as_str().expect("fin");
+        let csr = build_csr("lock.example.test");
+        let nonce = get_nonce(&router).await;
+        let fin_body = key.sign_jws_kid(
+            &kid,
+            fin_url,
+            Some(&nonce),
+            Some(&json!({ "csr": URL_SAFE_NO_PAD.encode(&csr) })),
+        );
+        let (status, _, bytes) = post_jose(&router, path_of(fin_url), fin_body).await;
+        assert_eq!(status, StatusCode::OK);
+        let fin: Value = serde_json::from_slice(&bytes).expect("fin");
+        let cert_url = fin["certificate"].as_str().expect("cert url").to_owned();
+        let landmark_url = format!("{cert_url}/landmark");
+        let orders_url = format!("{kid}/orders");
+
+        // Deactivate account.
+        let nonce = get_nonce(&router).await;
+        let deact = key.sign_jws_kid(&kid, &kid, Some(&nonce), Some(&json!({"status": "deactivated"})));
+        let (status, _, _) = post_jose(&router, path_of(&kid), deact).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // L6: Deactivated account must be rejected (401 unauthorized) on orders list,
+        // order read, certificate download, and landmark endpoint.
+        for protected_url in [orders_url, ord_url, cert_url, landmark_url] {
+            let nonce = get_nonce(&router).await;
+            let body = key.sign_jws_kid(&kid, &protected_url, Some(&nonce), None);
+            let (status, _, bytes) = post_jose(&router, path_of(&protected_url), body).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "deactivated account must not access {protected_url}"
+            );
+            let err: Value = serde_json::from_slice(&bytes).expect("err");
+            assert_eq!(err["type"], "urn:ietf:params:acme:error:unauthorized");
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_mpic_outage_returns_retryable_503_and_transient_ca_502_does_not_invalidate_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(&dir.path().join("ra.db")).expect("store");
+        let mock_http01 = Arc::new(MockHttp01::new());
+
+        // M1: Corroborator whose remote vantages are unreachable (agreed=1, unreachable=2, required=2).
+        struct UnreachableCorroborator;
+        impl crate::mpic::Corroborator for UnreachableCorroborator {
+            fn corroborate<'a>(
+                &'a self,
+                _request: &'a crate::mpic::CorroborationRequest,
+            ) -> crate::mpic::BoxFuture<'a, crate::mpic::CorroborationOutcome> {
+                Box::pin(async {
+                    crate::mpic::CorroborationOutcome {
+                        corroborated: false,
+                        agreed: 1,
+                        attempted: 3,
+                        required: 2,
+                    }
+                })
+            }
+
+            fn corroborate_detailed<'a>(
+                &'a self,
+                _request: &'a crate::mpic::CorroborationRequest,
+            ) -> crate::mpic::BoxFuture<'a, crate::mpic::DetailedCorroborationOutcome> {
+                Box::pin(async {
+                    crate::mpic::DetailedCorroborationOutcome {
+                        outcome: crate::mpic::CorroborationOutcome {
+                            corroborated: false,
+                            agreed: 1,
+                            attempted: 3,
+                            required: 2,
+                        },
+                        unreachable: 2,
+                    }
+                })
+            }
+        }
+
+        let mpic_router = crate::acme::router(
+            App::new(
+                BASE.into(),
+                store.clone(),
+                Arc::new(FakeCa::new()),
+                mock_http01.clone() as Arc<dyn Http01Client>,
+            )
+            .with_corroborator(Arc::new(UnreachableCorroborator)),
+        );
+        let key = TestKey::es256();
+        let kid = create_account(&mpic_router, &key).await;
+        let (_ord_url, ord_json) = create_order(&mpic_router, &key, &kid, "outage.example.com").await;
+        let authz_url = ord_json["authorizations"][0].as_str().expect("authz");
+        let nonce = get_nonce(&mpic_router).await;
+        let body = key.sign_jws_kid(&kid, authz_url, Some(&nonce), None);
+        let (_, _, bytes) = post_jose(&mpic_router, path_of(authz_url), body).await;
+        let authz: Value = serde_json::from_slice(&bytes).expect("authz");
+        let (chall_url, token) = find_challenge(&authz, "http-01");
+        mock_http01.set_body(token, format!("{token}.{}", key.thumbprint()).into_bytes());
+
+        let nonce = get_nonce(&mpic_router).await;
+        let body = key.sign_jws_kid(&kid, chall_url, Some(&nonce), Some(&json!({})));
+        let (status, headers, _) = post_jose(&mpic_router, path_of(chall_url), body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(headers.contains_key(http::header::RETRY_AFTER));
+        // Challenge must remain `pending`, NOT permanently burned to `invalid`.
+        let nonce = get_nonce(&mpic_router).await;
+        let poll = key.sign_jws_kid(&kid, chall_url, Some(&nonce), None);
+        let (status, _, bytes) = post_jose(&mpic_router, path_of(chall_url), poll).await;
+        assert_eq!(status, StatusCode::OK);
+        let chall_state: Value = serde_json::from_slice(&bytes).expect("chall");
+        assert_eq!(chall_state["status"], "pending");
+
+        // M3 + L1: CA returns 502 on first issue, then logs on retry, then returns 502 on first
+        // status poll before returning Issued on second poll. Order must stay valid, never invalid.
+        struct FlakyCa {
+            issue_calls: AtomicUsize,
+            status_calls: AtomicUsize,
+            pem: String,
+        }
+        impl CaClient for FlakyCa {
+            fn issue<'a>(
+                &'a self,
+                request: IssueRequest,
+            ) -> CaFuture<'a, Result<IssueResponse, CaError>> {
+                let n = self.issue_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if n == 0 {
+                        return Err(CaError {
+                            http_status: 502,
+                            problem_type: "urn:arkavo:ca:error:bad-gateway".into(),
+                            detail: "bad gateway".into(),
+                        });
+                    }
+                    Ok(IssueResponse {
+                        issuance_id: format!("iss-flaky-{}", request.request_id),
+                        state: IssuanceState::Logged,
+                        serial: "0x42".into(),
+                        log_number: Some(1),
+                        index: Some(0),
+                        retry_after: 0,
+                    })
+                })
+            }
+
+            fn status<'a>(
+                &'a self,
+                _request: StatusRequest,
+            ) -> CaFuture<'a, Result<StatusResponse, CaError>> {
+                let n = self.status_calls.fetch_add(1, Ordering::SeqCst);
+                let pem = self.pem.clone();
+                Box::pin(async move {
+                    if n == 0 {
+                        return Err(CaError {
+                            http_status: 502,
+                            problem_type: "urn:arkavo:ca:error:bad-gateway".into(),
+                            detail: "bad gateway".into(),
+                        });
+                    }
+                    Ok(StatusResponse {
+                        state: IssuanceState::Issued,
+                        serial: "0x42".into(),
+                        certificate_pem: Some(pem),
+                        landmark_certificate_pem: None,
+                        not_before: Some(1_700_000_000),
+                        not_after: Some(1_700_600_000),
+                        detail: None,
+                    })
+                })
+            }
+        }
+
+        let flaky_ca = Arc::new(FlakyCa {
+            issue_calls: AtomicUsize::new(0),
+            status_calls: AtomicUsize::new(0),
+            pem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".into(),
+        });
+        let ca_router = crate::acme::router(App::new(
+            BASE.into(),
+            store.clone(),
+            flaky_ca.clone() as Arc<dyn CaClient>,
+            mock_http01.clone() as Arc<dyn Http01Client>,
+        ));
+
+        let (ord2_url, ord2_json) = create_order(&ca_router, &key, &kid, "flaky.example.test").await;
+        pass_single_http01(&ca_router, &mock_http01, &key, &kid, &ord2_json).await;
+        let fin_url = ord2_json["finalize"].as_str().expect("fin");
+        let csr_a = build_csr("flaky.example.test");
+        let csr_b = build_csr("flaky.example.test");
+
+        // First finalize hits CA 502 -> reverts ready keeping csr_a.
+        let nonce = get_nonce(&ca_router).await;
+        let b_a = key.sign_jws_kid(
+            &kid,
+            fin_url,
+            Some(&nonce),
+            Some(&json!({ "csr": URL_SAFE_NO_PAD.encode(&csr_a) })),
+        );
+        let (status, _, _) = post_jose(&ca_router, path_of(fin_url), b_a).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+        // Retrying with a DIFFERENT CSR must fail with badCSR instead of risking CA 409.
+        let nonce = get_nonce(&ca_router).await;
+        let b_b = key.sign_jws_kid(
+            &kid,
+            fin_url,
+            Some(&nonce),
+            Some(&json!({ "csr": URL_SAFE_NO_PAD.encode(&csr_b) })),
+        );
+        let (status, _, bytes) = post_jose(&ca_router, path_of(fin_url), b_b).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let err: Value = serde_json::from_slice(&bytes).expect("err");
+        assert_eq!(err["type"], "urn:ietf:params:acme:error:badCSR");
+
+        // Retrying with the IDENTICAL CSR succeeds; status poll 1 gets 502 -> stays `processing`
+        // (NOT invalid!), and polling the order succeeds with `valid`.
+        let nonce = get_nonce(&ca_router).await;
+        let b_a2 = key.sign_jws_kid(
+            &kid,
+            fin_url,
+            Some(&nonce),
+            Some(&json!({ "csr": URL_SAFE_NO_PAD.encode(&csr_a) })),
+        );
+        let (status, headers, bytes) = post_jose(&ca_router, path_of(fin_url), b_a2).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.contains_key(http::header::RETRY_AFTER));
+        let proc_ord: Value = serde_json::from_slice(&bytes).expect("proc");
+        assert_eq!(proc_ord["status"], "processing");
+
+        let nonce = get_nonce(&ca_router).await;
+        let poll_ord = key.sign_jws_kid(&kid, &ord2_url, Some(&nonce), None);
+        let (status, _, bytes) = post_jose(&ca_router, path_of(&ord2_url), poll_ord).await;
+        assert_eq!(status, StatusCode::OK);
+        let done_ord: Value = serde_json::from_slice(&bytes).expect("done");
+        assert_eq!(done_ord["status"], "valid");
     }
 }

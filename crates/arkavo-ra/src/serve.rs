@@ -3,10 +3,12 @@
 //! Client authentication is not required on the ACME socket; PQ mTLS is
 //! supported via [`serve_router_with_shutdown`] for `arkavo-mpic-vantage`.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::sync::Arc;
+use std::net::IpAddr;
 use std::sync::atomic::AtomicU64;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use arkavo_ca_api::pqtls;
 use axum::Router;
@@ -22,7 +24,7 @@ use crate::ari::AriPolicy;
 use crate::ca::CaClient;
 use crate::dns01::{Dns01Resolver, UdpTcpDnsResolver};
 use crate::error::RaError;
-use crate::http01::{Http01Client, SystemResolver};
+use crate::http01::{Http01Client, IpCidr, SystemResolver};
 use crate::metrics::{ActiveConnectionGuard, RaMetrics};
 use crate::mpic::Corroborator;
 use crate::store::Store;
@@ -31,11 +33,201 @@ use crate::tls_alpn01::{TcpTlsAlpn01, TlsAlpn01Client};
 
 /// Maximum concurrent TLS connections accepted on the ACME listener.
 pub const MAX_ACME_CONNECTIONS: usize = 128;
+/// Maximum concurrent TLS connections accepted from a single source IP on the ACME listener.
+pub const MAX_ACME_CONNECTIONS_PER_IP: usize = 16;
+/// Maximum concurrent PQ mTLS connections accepted from a single source IP on a vantage listener.
+pub const MAX_VANTAGE_CONNECTIONS_PER_IP: usize = 32;
 
-const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP1_MAX_HEADERS: usize = 32;
 const HTTP1_MAX_BUF_SIZE: usize = 32 * 1024;
+
+const MAX_TRACKED_RATE_LIMIT_IPS: usize = 16_384;
+const MAX_POST_CONCURRENCY_PER_IP: usize = 16;
+const NEW_NONCE_LIMIT_PER_MIN: usize = 300;
+const NEW_ACCOUNT_LIMIT_PER_HOUR: usize = 30;
+const NEW_ORDER_LIMIT_PER_HOUR_PER_IP: usize = 60;
+
+/// Canonicalized peer IP address injected into HTTP request extensions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PeerIp(pub(crate) IpAddr);
+
+#[derive(Clone)]
+struct PeerIpService {
+    inner: Router,
+    peer_ip: IpAddr,
+}
+
+impl tower::Service<http::Request<hyper::body::Incoming>> for PeerIpService {
+    type Response = <Router as tower::Service<http::Request<hyper::body::Incoming>>>::Response;
+    type Error = <Router as tower::Service<http::Request<hyper::body::Incoming>>>::Error;
+    type Future = <Router as tower::Service<http::Request<hyper::body::Incoming>>>::Future;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        <Router as tower::Service<http::Request<hyper::body::Incoming>>>::poll_ready(
+            &mut self.inner,
+            cx,
+        )
+    }
+
+    fn call(&mut self, mut req: http::Request<hyper::body::Incoming>) -> Self::Future {
+        req.extensions_mut().insert(PeerIp(self.peer_ip));
+        <Router as tower::Service<http::Request<hyper::body::Incoming>>>::call(&mut self.inner, req)
+    }
+}
+
+pub(crate) fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
+/// Per-IP active slot tracker with RAII drop guards.
+#[derive(Clone)]
+pub(crate) struct PerIpLimiter {
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    max_per_ip: usize,
+}
+
+pub(crate) struct PerIpPermit {
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl PerIpLimiter {
+    pub(crate) fn new(max_per_ip: usize) -> Self {
+        Self {
+            counts: Arc::new(Mutex::new(HashMap::new())),
+            max_per_ip: max_per_ip.max(1),
+        }
+    }
+
+    pub(crate) fn try_acquire(&self, ip: IpAddr) -> Option<PerIpPermit> {
+        let ip = canonical_ip(ip);
+        let mut guard = self.counts.lock().ok()?;
+        let current = guard.get(&ip).copied().unwrap_or(0);
+        if current >= self.max_per_ip {
+            return None;
+        }
+        guard.insert(ip, current + 1);
+        Some(PerIpPermit {
+            counts: Arc::clone(&self.counts),
+            ip,
+        })
+    }
+}
+
+impl Drop for PerIpPermit {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.counts.lock()
+            && let Some(count) = guard.get_mut(&self.ip)
+        {
+            if *count <= 1 {
+                guard.remove(&self.ip);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+/// Bounded in-memory per-IP sliding-window rate limiter for ACME endpoints.
+struct SlidingWindowLimiter {
+    window: Duration,
+    max_hits: usize,
+    entries: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+}
+
+impl SlidingWindowLimiter {
+    fn new(window: Duration, max_hits: usize) -> Self {
+        Self {
+            window,
+            max_hits: max_hits.max(1),
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn allow(&self, ip: IpAddr) -> bool {
+        let ip = canonical_ip(ip);
+        let now = Instant::now();
+        let Ok(mut map) = self.entries.lock() else {
+            return false;
+        };
+        if map.len() >= MAX_TRACKED_RATE_LIMIT_IPS && !map.contains_key(&ip) {
+            map.retain(|_, hits| {
+                while hits
+                    .front()
+                    .is_some_and(|t| now.saturating_duration_since(*t) >= self.window)
+                {
+                    hits.pop_front();
+                }
+                !hits.is_empty()
+            });
+            if map.len() >= MAX_TRACKED_RATE_LIMIT_IPS {
+                // Fail closed on table saturation so an IP-spray cannot exhaust RAM.
+                return false;
+            }
+        }
+        let hits = map.entry(ip).or_default();
+        while hits
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= self.window)
+        {
+            hits.pop_front();
+        }
+        if hits.len() >= self.max_hits {
+            return false;
+        }
+        hits.push_back(now);
+        true
+    }
+}
+
+/// Per-IP concurrency and rate limits for the ACME HTTP surface.
+pub(crate) struct AcmeIpLimits {
+    post_concurrency: PerIpLimiter,
+    new_nonce: SlidingWindowLimiter,
+    new_account: SlidingWindowLimiter,
+    new_order: SlidingWindowLimiter,
+}
+
+impl AcmeIpLimits {
+    pub(crate) fn new() -> Self {
+        Self {
+            post_concurrency: PerIpLimiter::new(MAX_POST_CONCURRENCY_PER_IP),
+            new_nonce: SlidingWindowLimiter::new(Duration::from_secs(60), NEW_NONCE_LIMIT_PER_MIN),
+            new_account: SlidingWindowLimiter::new(
+                Duration::from_secs(3600),
+                NEW_ACCOUNT_LIMIT_PER_HOUR,
+            ),
+            new_order: SlidingWindowLimiter::new(
+                Duration::from_secs(3600),
+                NEW_ORDER_LIMIT_PER_HOUR_PER_IP,
+            ),
+        }
+    }
+
+    pub(crate) fn try_acquire_post(&self, ip: IpAddr) -> Option<PerIpPermit> {
+        self.post_concurrency.try_acquire(ip)
+    }
+
+    pub(crate) fn allow_new_nonce(&self, ip: IpAddr) -> bool {
+        self.new_nonce.allow(ip)
+    }
+
+    pub(crate) fn allow_new_account(&self, ip: IpAddr) -> bool {
+        self.new_account.allow(ip)
+    }
+
+    pub(crate) fn allow_new_order(&self, ip: IpAddr) -> bool {
+        self.new_order.allow(ip)
+    }
+}
 
 /// Default `Retry-After` seconds for `202 Accepted` landmark alternate polling.
 pub(crate) const DEFAULT_LANDMARK_RETRY_AFTER: u64 = 60;
@@ -58,6 +250,8 @@ pub struct App {
     pub(crate) enable_landmark_alternate: bool,
     pub(crate) landmark_retry_after: u64,
     pub(crate) metrics: Arc<RaMetrics>,
+    pub(crate) ip_limits: Arc<AcmeIpLimits>,
+    pub(crate) active_finalizes: Arc<Mutex<HashSet<String>>>,
 }
 
 impl App {
@@ -82,6 +276,8 @@ impl App {
             enable_landmark_alternate: false,
             landmark_retry_after: DEFAULT_LANDMARK_RETRY_AFTER,
             metrics: Arc::new(RaMetrics::new()),
+            ip_limits: Arc::new(AcmeIpLimits::new()),
+            active_finalizes: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -260,6 +456,8 @@ pub async fn serve_with_shutdown(
         tls,
         acme::router(app),
         MAX_ACME_CONNECTIONS,
+        MAX_ACME_CONNECTIONS_PER_IP,
+        &[],
         Some(active),
         shutdown,
         drain_timeout,
@@ -279,6 +477,8 @@ pub(crate) async fn serve_router(
         tls,
         router,
         MAX_ACME_CONNECTIONS,
+        MAX_VANTAGE_CONNECTIONS_PER_IP,
+        &[],
         None,
         rx,
         Duration::from_secs(5),
@@ -286,11 +486,14 @@ pub(crate) async fn serve_router(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_router_with_shutdown(
     listener: std::net::TcpListener,
     tls: Arc<ServerConfig>,
     router: Router,
     max_connections: usize,
+    max_connections_per_ip: usize,
+    allow_client_cidrs: &[IpCidr],
     active_connections: Option<Arc<AtomicU64>>,
     mut shutdown: watch::Receiver<bool>,
     drain_timeout: Duration,
@@ -299,6 +502,8 @@ pub(crate) async fn serve_router_with_shutdown(
     let listener = TcpListener::from_std(listener)?;
     let acceptor = TlsAcceptor::from(tls);
     let permits = Arc::new(Semaphore::new(max_connections));
+    let per_ip = PerIpLimiter::new(max_connections_per_ip);
+    let allow_cidrs = allow_client_cidrs.to_vec();
     let mut tasks = JoinSet::new();
 
     loop {
@@ -306,7 +511,7 @@ pub(crate) async fn serve_router_with_shutdown(
         if *shutdown.borrow() {
             break;
         }
-        let stream = tokio::select! {
+        let (stream, peer_addr) = tokio::select! {
             biased;
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -315,7 +520,7 @@ pub(crate) async fn serve_router_with_shutdown(
                 continue;
             }
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => stream,
+                Ok((stream, addr)) => (stream, addr),
                 Err(err) if is_transient_accept_error(&err) => {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                     continue;
@@ -323,7 +528,17 @@ pub(crate) async fn serve_router_with_shutdown(
                 Err(err) => return Err(err),
             }
         };
+        let peer_ip = canonical_ip(peer_addr.ip());
+        if !allow_cidrs.is_empty() && !allow_cidrs.iter().any(|cidr| cidr.contains(peer_ip)) {
+            drop(stream);
+            continue;
+        }
+        let Some(ip_permit) = per_ip.try_acquire(peer_ip) else {
+            drop(stream);
+            continue;
+        };
         let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            drop(ip_permit);
             drop(stream);
             continue;
         };
@@ -333,6 +548,7 @@ pub(crate) async fn serve_router_with_shutdown(
         let mut conn_shutdown = shutdown.clone();
         tasks.spawn(async move {
             let _permit = permit;
+            let _ip_permit = ip_permit;
             let _active_guard = active.map(ActiveConnectionGuard::acquire);
             if *conn_shutdown.borrow() {
                 return;
@@ -348,7 +564,10 @@ pub(crate) async fn serve_router_with_shutdown(
                 }
             };
             let io = hyper_util::rt::TokioIo::new(tls_stream);
-            let service = hyper_util::service::TowerToHyperService::new(router);
+            let service = hyper_util::service::TowerToHyperService::new(PeerIpService {
+                inner: router,
+                peer_ip,
+            });
             let mut builder = hyper::server::conn::http1::Builder::new();
             builder
                 .timer(hyper_util::rt::TokioTimer::new())

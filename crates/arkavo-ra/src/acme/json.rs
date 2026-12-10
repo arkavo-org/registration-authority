@@ -164,19 +164,61 @@ fn error_field(type_name: Option<&str>, detail: Option<&str>) -> Value {
     }
 }
 
+const MAX_ACCOUNT_CONTACTS: usize = 8;
+const MAX_CONTACT_LEN: usize = 254;
+
 pub(crate) fn contacts_from(object: &Map<String, Value>) -> Result<String, AcmeProblem> {
     match object.get("contact") {
         None | Some(Value::Null) => Ok("[]".to_string()),
         Some(Value::Array(items)) => {
-            let mut contacts = Vec::new();
+            if items.len() > MAX_ACCOUNT_CONTACTS {
+                return Err(AcmeProblem::invalid_contact("too many contacts"));
+            }
+            let mut contacts = Vec::with_capacity(items.len());
             for item in items {
                 let contact = item
                     .as_str()
                     .ok_or_else(|| AcmeProblem::malformed("contact"))?;
+                validate_contact_uri(contact)?;
                 contacts.push(contact);
             }
             serde_json::to_string(&contacts).map_err(|_| AcmeProblem::internal())
         }
         Some(_) => Err(AcmeProblem::malformed("contact")),
     }
+}
+
+fn validate_contact_uri(raw: &str) -> Result<(), AcmeProblem> {
+    if raw.is_empty() || raw.len() > MAX_CONTACT_LEN || !raw.is_ascii() {
+        return Err(AcmeProblem::invalid_contact("invalid contact length or encoding"));
+    }
+    if raw.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return Err(AcmeProblem::invalid_contact("contact contains whitespace or control chars"));
+    }
+    let Some(prefix) = raw.get(..7) else {
+        return Err(AcmeProblem::unsupported_contact());
+    };
+    if !prefix.eq_ignore_ascii_case("mailto:") {
+        return Err(AcmeProblem::unsupported_contact());
+    }
+    let addr = &raw[7..];
+    let Some((local, domain)) = addr.split_once('@') else {
+        return Err(AcmeProblem::invalid_contact("malformed mailto address"));
+    };
+    if local.is_empty() || local.len() > 64 || domain.contains('@') {
+        return Err(AcmeProblem::invalid_contact("malformed mailto address"));
+    }
+    if !local.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'.' | b'_' | b'-' | b'+' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'/' | b'=' | b'?' | b'^' | b'`' | b'{' | b'|' | b'}' | b'~'
+            )
+    }) {
+        return Err(AcmeProblem::invalid_contact("invalid mailto local part"));
+    }
+    if crate::names::normalize_dns(domain).is_none() {
+        return Err(AcmeProblem::invalid_contact("invalid mailto domain"));
+    }
+    Ok(())
 }

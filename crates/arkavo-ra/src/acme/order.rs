@@ -13,7 +13,7 @@ use crate::ari::AriCertId;
 use crate::ca;
 use crate::metrics::{CaCallOutcome, CaOp, OrderOutcome};
 use crate::names::normalize_dns;
-use crate::serve::{App, MAX_LANDMARK_RETRY_AFTER};
+use crate::serve::{App, MAX_LANDMARK_RETRY_AFTER, PeerIp};
 use crate::store::{AccountRow, InsertOrder, OrderRow};
 use crate::tai::{self, CertificatePropertyList, TrustAnchorId};
 use crate::util::try_unix_now_i64;
@@ -68,6 +68,7 @@ pub(crate) fn owned_order(
 }
 
 async fn create_order(app: App, request: Request) -> Result<Response, AcmeProblem> {
+    let peer_ip = request.extensions().get::<PeerIp>().copied();
     let url = app.url("/acme/new-order");
     let body = auth::read_jose(request).await?;
     let post = auth::verify_post(&app, &body, &url, PostMode::Kid)?;
@@ -75,6 +76,12 @@ async fn create_order(app: App, request: Request) -> Result<Response, AcmeProble
         .account
         .ok_or_else(|| AcmeProblem::unauthorized("account"))?;
     auth::require_active(&account)?;
+    if let Some(PeerIp(ip)) = peer_ip
+        && !app.ip_limits.allow_new_order(ip)
+    {
+        app.metrics.record_order(OrderOutcome::RateLimited);
+        return Err(AcmeProblem::rate_limited());
+    }
     let parsed = match parse_new_order(&post.payload) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -82,14 +89,14 @@ async fn create_order(app: App, request: Request) -> Result<Response, AcmeProble
             return Err(err);
         }
     };
+    let account_id = account.id.clone();
+    let wire = parsed.wire;
+    let names_for_db = parsed.names.clone();
+    let replaces = parsed.replaces;
     match app
         .store
-        .insert_order(
-            &account.id,
-            parsed.wire,
-            &parsed.names,
-            parsed.replaces.as_ref(),
-        )
+        .blocking(move |s| s.insert_order(&account_id, wire, &names_for_db, replaces.as_ref()))
+        .await
         .map_err(auth::store_problem)?
     {
         InsertOrder::RateLimited => {
@@ -143,6 +150,7 @@ async fn read_order(app: App, id: String, request: Request) -> Result<Response, 
     let account = post
         .account
         .ok_or_else(|| AcmeProblem::unauthorized("account"))?;
+    auth::require_active(&account)?;
     let order = owned_order(&app, &account, &id)?;
     if order.status == "processing" {
         finalize::refresh(&app, &order).await
@@ -162,6 +170,7 @@ async fn read_certificate(app: App, id: String, request: Request) -> Result<Resp
     let account = post
         .account
         .ok_or_else(|| AcmeProblem::unauthorized("account"))?;
+    auth::require_active(&account)?;
     let order = owned_order(&app, &account, &id)?;
     let Some(pem) = order
         .certificate_pem
@@ -217,6 +226,7 @@ async fn read_landmark_certificate(
     let account = post
         .account
         .ok_or_else(|| AcmeProblem::unauthorized("account"))?;
+    auth::require_active(&account)?;
     let order = owned_order(&app, &account, &id)?;
     if order.status != "valid" || order.certificate_pem.is_none() {
         return Err(AcmeProblem::order_not_ready());

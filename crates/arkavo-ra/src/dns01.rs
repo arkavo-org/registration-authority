@@ -135,6 +135,13 @@ impl UdpTcpDnsResolver {
         timeout(self.overall_timeout, async {
             let mut last_err = Dns01Error::Config;
             for &server in &self.servers {
+                // Plain UDP/TCP DNS transport cannot authenticate the DNSSEC AD bit
+                // across an untrusted network path; require a local loopback
+                // validating resolver whenever `require_ad` is enabled.
+                if require_ad && !server.ip().is_loopback() {
+                    last_err = Dns01Error::Config;
+                    continue;
+                }
                 let txid = random_txid()?;
                 let query = build_txt_query(txid, &target_norm)?;
                 match timeout(
@@ -710,6 +717,14 @@ mod tests {
         assert_eq!(got, vec![expected]);
         udp_task.abort();
         tcp_task.abort();
+
+        // Non-loopback resolver with require_ad=true must fail closed with Config.
+        let remote: SocketAddr = "1.1.1.1:53".parse().map_err(|e: std::net::AddrParseError| e.to_string())?;
+        let remote_ad = UdpTcpDnsResolver::new(vec![remote], true);
+        assert_eq!(
+            remote_ad.lookup_txt(fqdn).await,
+            Err(Dns01Error::Config)
+        );
         Ok(())
     }
 }

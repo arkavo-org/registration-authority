@@ -27,9 +27,12 @@ pub(crate) async fn renewal_info(State(app): State<App>, Path(cert_id): Path<Str
             None,
         );
     };
+    let aki = parsed.aki.clone();
+    let serial_der = parsed.serial_der.clone();
     let cert = match app
         .store
-        .issued_cert_by_aki_serial(&parsed.aki, &parsed.serial_der)
+        .blocking(move |s| s.issued_cert_by_aki_serial(&aki, &serial_der))
+        .await
     {
         Ok(Some(row)) => row,
         Ok(None) => {
