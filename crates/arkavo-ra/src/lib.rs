@@ -104,12 +104,20 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
     } else {
         UdpTcpDnsResolver::new(cli.dns_resolver, cli.require_dnssec_ad)
     });
+    if !(1..=serve::MAX_LANDMARK_RETRY_AFTER).contains(&cli.landmark_retry_after) {
+        return Err(RaError::Config(format!(
+            "landmark_retry_after must be between 1 and {} seconds",
+            serve::MAX_LANDMARK_RETRY_AFTER
+        )));
+    }
     let mut app = App::new(external_base, store, ca, http01)
         .with_dns01(dns01)
         .with_tls_alpn01(tls_alpn01)
         .with_require_pq_account_jws(cli.require_pq_account_jws)
         .with_ca_trust_anchor_id(ca_trust_anchor_id)
-        .with_ari_policy(ari_policy);
+        .with_ari_policy(ari_policy)
+        .with_landmark_alternate(cli.enable_landmark_alternate)
+        .with_landmark_retry_after(cli.landmark_retry_after);
 
     if !cli.mpic_vantage.is_empty() {
         let quorum = cli.mpic_quorum.unwrap_or(cli.mpic_vantage.len());

@@ -66,4 +66,11 @@ pub struct Cli {
     /// Optional PEM trust root for MPIC vantage-point PQ mTLS; defaults to --ca-server-root.
     #[arg(long)]
     pub mpic_root: Option<PathBuf>,
+    /// Advertise Link: rel="acme-optional-alternate" and serve POST /acme/cert/{id}/landmark.
+    /// Enable only when arkavo-ca has landmark allocation enabled.
+    #[arg(long, default_value_t = false)]
+    pub enable_landmark_alternate: bool,
+    /// Bounded Retry-After seconds returned on 202 Accepted while awaiting landmark allocation (1..=3600).
+    #[arg(long, default_value_t = 60)]
+    pub landmark_retry_after: u64,
 }

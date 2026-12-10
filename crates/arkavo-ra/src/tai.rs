@@ -139,6 +139,51 @@ impl TrustAnchorId {
         TrustAnchorIdPattern::from_bytes(&bytes)
     }
 
+    /// Builds the landmark-relative Trust Anchor ID `{caID}.1.{N}.{L}` (`PLANTS-09` §8.2).
+    ///
+    /// # Errors
+    /// Fails if the resulting Trust Anchor ID exceeds 32 bytes.
+    pub fn landmark_id(&self, log_number: u64, landmark_number: u64) -> Result<Self, TaiError> {
+        let mut bytes = Vec::with_capacity(self.bytes.len() + 16);
+        bytes.extend_from_slice(&self.bytes);
+        // landmarks(1)
+        bytes.push(0x01);
+        encode_base128_u128(u128::from(log_number), &mut bytes);
+        encode_base128_u128(u128::from(landmark_number), &mut bytes);
+        Self::from_bytes(&bytes)
+    }
+
+    /// Builds the landmark-relative single-log group pattern `{caID}.2.{N}.{L-}` (`PLANTS-09` §8.2.1).
+    ///
+    /// # Errors
+    /// Fails if the resulting pattern exceeds 255 bytes.
+    pub fn landmark_group_pattern(
+        &self,
+        log_number: u64,
+        landmark_number: u64,
+    ) -> Result<TrustAnchorIdPattern, TaiError> {
+        let mut log_enc = Vec::new();
+        encode_base128_u128(u128::from(log_number), &mut log_enc);
+        let mut lm_enc = Vec::new();
+        encode_base128_u128(u128::from(landmark_number), &mut lm_enc);
+        let mut bytes =
+            Vec::with_capacity(self.bytes.len() * 2 + log_enc.len() * 2 + lm_enc.len() + 3);
+        for comp in self.components() {
+            bytes.extend_from_slice(comp);
+            bytes.extend_from_slice(comp);
+        }
+        // landmarkGroups(2)
+        bytes.push(0x02);
+        bytes.push(0x02);
+        // exact log number N
+        bytes.extend_from_slice(&log_enc);
+        bytes.extend_from_slice(&log_enc);
+        // landmark range {L-}
+        bytes.extend_from_slice(&lm_enc);
+        bytes.push(INFINITY_BYTE);
+        TrustAnchorIdPattern::from_bytes(&bytes)
+    }
+
     /// Extracts the issuing CA Trust Anchor ID from a PEM certificate's `issuer` DN
     /// (`id-rdna-trustAnchorID`, `TAI-08` §4.1), falling back to `AKI.keyIdentifier`
     /// when valid.
@@ -329,6 +374,24 @@ impl CertificatePropertyList {
     pub fn for_standalone_mtc(ca_id: &TrustAnchorId) -> Result<Self, TaiError> {
         let pattern = ca_id.standalone_group_pattern()?;
         Self::from_id_and_groups(ca_id, &[pattern])
+    }
+
+    /// Builds a `CertificatePropertyList` for a landmark-relative MTC issued by `ca_id`
+    /// in log `log_number` covered by landmark `landmark_number` (`PLANTS-09` §§8.2, 8.2.1, 9.2):
+    /// - `type = 0` (`trust_anchor_id`): `{ca_id}.1.{N}.{L}` (raw binary, no inner length prefix).
+    /// - `type = 1` (`trust_anchor_groups`): `[{ca_id}.2.{N}.{L-}]`.
+    /// - Never emits reserved `type = 2`.
+    ///
+    /// # Errors
+    /// Fails if Trust Anchor ID or pattern encoding exceeds `TAI-08` length bounds.
+    pub fn for_landmark_mtc(
+        ca_id: &TrustAnchorId,
+        log_number: u64,
+        landmark_number: u64,
+    ) -> Result<Self, TaiError> {
+        let lm_id = ca_id.landmark_id(log_number, landmark_number)?;
+        let pattern = ca_id.landmark_group_pattern(log_number, landmark_number)?;
+        Self::from_id_and_groups(&lm_id, &[pattern])
     }
 
     /// Builds a `CertificatePropertyList` with `trust_anchor_id` (0) and
@@ -891,5 +954,68 @@ mod tests {
                 "Accept: {value}"
             );
         }
+    }
+
+    #[test]
+    fn builds_landmark_mtc_properties_matching_plants09_section_8_2() -> Result<(), String> {
+        // PLANTS-09 §8.2 & §8.2.1 example: CA 32473.100, log 8, landmark 42
+        // -> trust_anchor_id = 32473.100.1.8.42
+        // -> trust_anchor_groups = [32473.100.2.8.{42-}]
+        let ca_id = TrustAnchorId::from_dotted("32473.100").map_err(|e| e.to_string())?;
+        let expected_id =
+            TrustAnchorId::from_dotted("32473.100.1.8.42").map_err(|e| e.to_string())?;
+        let props =
+            CertificatePropertyList::for_landmark_mtc(&ca_id, 8, 42).map_err(|e| e.to_string())?;
+        assert_eq!(props.properties.len(), 2);
+        assert_eq!(props.properties[0].prop_type, PROP_TRUST_ANCHOR_ID);
+        assert_eq!(props.properties[0].data, expected_id.as_bytes());
+        assert_eq!(props.properties[1].prop_type, PROP_TRUST_ANCHOR_GROUPS);
+        assert!(
+            props
+                .properties
+                .iter()
+                .all(|p| p.prop_type != PROP_RESERVED_2)
+        );
+
+        let pat = ca_id
+            .landmark_group_pattern(8, 42)
+            .map_err(|e| e.to_string())?;
+        let expected_pat =
+            TrustAnchorIdPattern::from_text("32473.100.2.8.{42-}").map_err(|e| e.to_string())?;
+        assert_eq!(pat, expected_pat);
+
+        assert!(
+            pat.contains(
+                TrustAnchorId::from_dotted("32473.100.2.8.42")
+                    .map_err(|e| e.to_string())?
+                    .as_bytes()
+            )
+        );
+        assert!(
+            pat.contains(
+                TrustAnchorId::from_dotted("32473.100.2.8.99")
+                    .map_err(|e| e.to_string())?
+                    .as_bytes()
+            )
+        );
+        assert!(
+            !pat.contains(
+                TrustAnchorId::from_dotted("32473.100.2.8.41")
+                    .map_err(|e| e.to_string())?
+                    .as_bytes()
+            )
+        );
+        assert!(
+            !pat.contains(
+                TrustAnchorId::from_dotted("32473.100.2.9.42")
+                    .map_err(|e| e.to_string())?
+                    .as_bytes()
+            )
+        );
+
+        let wire = props.encode().map_err(|e| e.to_string())?;
+        let decoded = CertificatePropertyList::decode(&wire).map_err(|e| e.to_string())?;
+        assert_eq!(decoded, props);
+        Ok(())
     }
 }

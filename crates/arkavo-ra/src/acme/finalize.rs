@@ -335,11 +335,14 @@ fn issued(
     app.store
         .set_valid(
             order_id,
-            &pem,
-            &status.serial,
-            status.not_before,
-            status.not_after,
-            ari_id.as_ref(),
+            crate::store::IssuedOrderCert {
+                pem: &pem,
+                landmark_pem: status.landmark_certificate_pem.as_deref(),
+                serial: &status.serial,
+                not_before: status.not_before,
+                not_after: status.not_after,
+                ari_id: ari_id.as_ref(),
+            },
         )
         .map_err(auth::store_problem)?;
     let order = reload(app, order_id)?;

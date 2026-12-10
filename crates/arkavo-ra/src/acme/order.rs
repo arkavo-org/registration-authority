@@ -2,21 +2,24 @@
 
 use std::collections::BTreeSet;
 
+use arkavo_ca_api::{IssuanceState, StatusRequest};
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
-use http::StatusCode;
+use http::{HeaderValue, StatusCode};
 use serde_json::Value;
 
 use crate::ari::AriCertId;
+use crate::ca;
 use crate::names::normalize_dns;
-use crate::serve::App;
+use crate::serve::{App, MAX_LANDMARK_RETRY_AFTER};
 use crate::store::{AccountRow, InsertOrder, OrderRow};
 use crate::tai::{self, CertificatePropertyList, TrustAnchorId};
+use crate::util::try_unix_now_i64;
 
 use super::auth::{self, PostMode};
 use super::finalize;
 use super::json;
-use super::problem::{self, AcmeProblem};
+use super::problem::{self, AcmeProblem, MALFORMED, SERVER_INTERNAL};
 
 pub(crate) async fn new_order(State(app): State<App>, request: Request) -> Response {
     problem::into_response(create_order(app, request).await)
@@ -36,6 +39,14 @@ pub(crate) async fn certificate(
     request: Request,
 ) -> Response {
     problem::into_response(read_certificate(app, id, request).await)
+}
+
+pub(crate) async fn landmark_certificate(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    problem::into_response(read_landmark_certificate(app, id, request).await)
 }
 
 pub(crate) fn owned_order(
@@ -134,19 +145,186 @@ async fn read_certificate(app: App, id: String, request: Request) -> Result<Resp
         .account
         .ok_or_else(|| AcmeProblem::unauthorized("account"))?;
     let order = owned_order(&app, &account, &id)?;
-    let Some(pem) = order.certificate_pem.filter(|_| order.status == "valid") else {
+    let Some(pem) = order
+        .certificate_pem
+        .as_deref()
+        .filter(|_| order.status == "valid")
+    else {
         return Err(AcmeProblem::order_not_ready());
+    };
+    let now = try_unix_now_i64();
+    let optional_alternate = if app.enable_landmark_alternate
+        && (order.landmark_certificate_pem.is_some() || cert_unexpired(&order, now))
+    {
+        Some(app.url(&format!("/acme/cert/{id}/landmark")))
+    } else {
+        None
     };
     if wants_props {
         let ca_id =
-            TrustAnchorId::from_cert_pem(&pem).unwrap_or_else(|| app.ca_trust_anchor_id.clone());
+            TrustAnchorId::from_cert_pem(pem).unwrap_or_else(|| app.ca_trust_anchor_id.clone());
         let props = CertificatePropertyList::for_standalone_mtc(&ca_id)
             .map_err(|_| AcmeProblem::internal())?;
-        let combined = tai::encode_pem_chain_with_properties(&props, &pem)
+        let combined = tai::encode_pem_chain_with_properties(&props, pem)
             .map_err(|_| AcmeProblem::internal())?;
-        Ok(problem::pem_chain_with_properties(&combined))
+        Ok(problem::pem_chain_with_properties(
+            &combined,
+            optional_alternate.as_deref(),
+        ))
     } else {
-        Ok(problem::pem_chain(&pem))
+        Ok(problem::pem_chain(pem, optional_alternate.as_deref()))
+    }
+}
+
+async fn read_landmark_certificate(
+    app: App,
+    id: String,
+    request: Request,
+) -> Result<Response, AcmeProblem> {
+    if !app.enable_landmark_alternate {
+        return Ok(problem::problem_with_status(
+            StatusCode::NOT_FOUND,
+            MALFORMED,
+            "landmark alternate not enabled",
+            None,
+        ));
+    }
+    let url = app.url(&format!("/acme/cert/{id}/landmark"));
+    let wants_props = tai::accepts_certificate_properties(request.headers());
+    let body = auth::read_jose(request).await?;
+    let post = auth::verify_post(&app, &body, &url, PostMode::Kid)?;
+    if !post.payload.is_empty() {
+        return Err(AcmeProblem::malformed("payload"));
+    }
+    let account = post
+        .account
+        .ok_or_else(|| AcmeProblem::unauthorized("account"))?;
+    let order = owned_order(&app, &account, &id)?;
+    if order.status != "valid" || order.certificate_pem.is_none() {
+        return Err(AcmeProblem::order_not_ready());
+    }
+    if let Some(lm_pem) = order.landmark_certificate_pem.as_deref() {
+        return landmark_pem_response(lm_pem, wants_props);
+    }
+    let now = try_unix_now_i64().ok_or_else(AcmeProblem::internal)?;
+    if !cert_unexpired(&order, Some(now)) {
+        return Ok(problem::problem_with_status(
+            StatusCode::GONE,
+            MALFORMED,
+            "landmark certificate unavailable for expired certificate",
+            None,
+        ));
+    }
+    let Some(issuance_id) = order.issuance_id.as_deref() else {
+        return Ok(problem::problem_with_status(
+            StatusCode::NOT_FOUND,
+            MALFORMED,
+            "landmark certificate unavailable",
+            None,
+        ));
+    };
+
+    let status_req = StatusRequest {
+        issuance_id: issuance_id.to_owned(),
+    };
+    let req_json = serde_json::to_value(&status_req)
+        .map_err(|_| AcmeProblem::new(SERVER_INTERNAL, "CA request"))?;
+    let sha =
+        ca::body_sha256(&req_json).map_err(|_| AcmeProblem::new(SERVER_INTERNAL, "CA request"))?;
+
+    match app.ca.status(status_req).await {
+        Ok(status) => {
+            let _ = app
+                .store
+                .record_ca_call(&order.id, &sha, Some(issuance_id), 200);
+            if let Some(lm_pem) = status.landmark_certificate_pem.as_deref() {
+                app.store
+                    .set_landmark_cert(&order.id, lm_pem)
+                    .map_err(auth::store_problem)?;
+                tracing::info!(
+                    target: "arkavo_ra",
+                    order_id = %order.id,
+                    issuance_id = %issuance_id,
+                    "landmark.available"
+                );
+                return landmark_pem_response(lm_pem, wants_props);
+            }
+            if status.state == IssuanceState::Rejected {
+                return Ok(problem::problem_with_status(
+                    StatusCode::GONE,
+                    MALFORMED,
+                    "landmark certificate unavailable",
+                    None,
+                ));
+            }
+            let effective_not_after = status
+                .not_after
+                .and_then(|v| i64::try_from(v).ok())
+                .or(order.not_after)
+                .unwrap_or(order.expires);
+            if now >= effective_not_after {
+                return Ok(problem::problem_with_status(
+                    StatusCode::GONE,
+                    MALFORMED,
+                    "landmark certificate unavailable for expired certificate",
+                    None,
+                ));
+            }
+            let remaining = u64::try_from(effective_not_after - now).unwrap_or(1).max(1);
+            let retry_after = app
+                .landmark_retry_after
+                .min(remaining)
+                .clamp(1, MAX_LANDMARK_RETRY_AFTER);
+            let retry_text = retry_after.to_string();
+            Ok(problem::empty(StatusCode::ACCEPTED, Some(&retry_text)))
+        }
+        Err(err) => {
+            let _ = app.store.record_ca_call(
+                &order.id,
+                &sha,
+                Some(issuance_id),
+                i64::from(err.http_status),
+            );
+            if matches!(err.http_status, 404 | 410) {
+                return Ok(problem::problem_with_status(
+                    StatusCode::GONE,
+                    MALFORMED,
+                    "landmark certificate unavailable",
+                    None,
+                ));
+            }
+            let mut resp = problem::problem_with_status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                SERVER_INTERNAL,
+                "CA unavailable",
+                None,
+            );
+            if let Ok(val) = HeaderValue::from_str(&app.landmark_retry_after.to_string()) {
+                resp.headers_mut().insert(http::header::RETRY_AFTER, val);
+            }
+            Ok(resp)
+        }
+    }
+}
+
+fn cert_unexpired(order: &OrderRow, now: Option<i64>) -> bool {
+    let Some(now) = now else {
+        return false;
+    };
+    let expiry = order.not_after.unwrap_or(order.expires);
+    now < expiry
+}
+
+fn landmark_pem_response(pem: &str, wants_props: bool) -> Result<Response, AcmeProblem> {
+    if wants_props {
+        // Without a CA-reported landmark ordinal, emit an empty CertificatePropertyList
+        // (`AAA=`) rather than misrepresenting standalone `trust_anchor_id` metadata.
+        let props = CertificatePropertyList::empty();
+        let combined = tai::encode_pem_chain_with_properties(&props, pem)
+            .map_err(|_| AcmeProblem::internal())?;
+        Ok(problem::pem_chain_with_properties(&combined, None))
+    } else {
+        Ok(problem::pem_chain(pem, None))
     }
 }
 

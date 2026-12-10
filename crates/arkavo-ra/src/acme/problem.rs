@@ -197,25 +197,40 @@ pub(crate) fn empty(status: StatusCode, retry_after: Option<&str>) -> Response {
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
-pub(crate) fn pem_chain(pem: &str) -> Response {
-    let builder = Response::builder()
+pub(crate) fn pem_chain(pem: &str, optional_alternate_url: Option<&str>) -> Response {
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(http::header::CONTENT_TYPE, crate::tai::MEDIA_PEM_CHAIN)
         .header(http::header::VARY, "Accept");
+    if let Some(alt_url) = optional_alternate_url {
+        builder = builder.header(
+            http::header::LINK,
+            format!("<{alt_url}>;rel=\"acme-optional-alternate\""),
+        );
+    }
     match builder.body(Body::from(pem.to_string())) {
         Ok(response) => response,
         Err(_) => Response::new(Body::from(pem.to_string())),
     }
 }
 
-pub(crate) fn pem_chain_with_properties(pem: &str) -> Response {
-    let builder = Response::builder()
+pub(crate) fn pem_chain_with_properties(
+    pem: &str,
+    optional_alternate_url: Option<&str>,
+) -> Response {
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(
             http::header::CONTENT_TYPE,
             crate::tai::MEDIA_PEM_CHAIN_WITH_PROPERTIES,
         )
         .header(http::header::VARY, "Accept");
+    if let Some(alt_url) = optional_alternate_url {
+        builder = builder.header(
+            http::header::LINK,
+            format!("<{alt_url}>;rel=\"acme-optional-alternate\""),
+        );
+    }
     match builder.body(Body::from(pem.to_string())) {
         Ok(response) => response,
         Err(_) => Response::new(Body::from(pem.to_string())),

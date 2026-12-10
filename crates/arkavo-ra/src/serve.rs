@@ -32,6 +32,11 @@ const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP1_MAX_HEADERS: usize = 32;
 const HTTP1_MAX_BUF_SIZE: usize = 32 * 1024;
 
+/// Default `Retry-After` seconds for `202 Accepted` landmark alternate polling.
+pub(crate) const DEFAULT_LANDMARK_RETRY_AFTER: u64 = 60;
+/// Maximum `Retry-After` seconds allowed for landmark alternate polling.
+pub(crate) const MAX_LANDMARK_RETRY_AFTER: u64 = 3600;
+
 /// Shared handler state.
 #[derive(Clone)]
 pub struct App {
@@ -45,6 +50,8 @@ pub struct App {
     pub(crate) require_pq_account_jws: bool,
     pub(crate) ca_trust_anchor_id: TrustAnchorId,
     pub(crate) ari_policy: AriPolicy,
+    pub(crate) enable_landmark_alternate: bool,
+    pub(crate) landmark_retry_after: u64,
 }
 
 impl App {
@@ -66,6 +73,8 @@ impl App {
             require_pq_account_jws: false,
             ca_trust_anchor_id: TrustAnchorId::arkavo_default(),
             ari_policy: AriPolicy::default(),
+            enable_landmark_alternate: false,
+            landmark_retry_after: DEFAULT_LANDMARK_RETRY_AFTER,
         }
     }
 
@@ -109,6 +118,22 @@ impl App {
     #[must_use]
     pub fn with_ari_policy(mut self, policy: AriPolicy) -> Self {
         self.ari_policy = policy;
+        self
+    }
+
+    /// Enables or disables `Link: rel="acme-optional-alternate"` advertisement
+    /// and `POST /acme/cert/{id}/landmark` (`PLANTS-09` §9.1).
+    #[must_use]
+    pub fn with_landmark_alternate(mut self, enabled: bool) -> Self {
+        self.enable_landmark_alternate = enabled;
+        self
+    }
+
+    /// Configures the bounded `Retry-After` seconds (`1..=3600`) returned on
+    /// `202 Accepted` while awaiting landmark allocation.
+    #[must_use]
+    pub fn with_landmark_retry_after(mut self, secs: u64) -> Self {
+        self.landmark_retry_after = secs.clamp(1, MAX_LANDMARK_RETRY_AFTER);
         self
     }
 

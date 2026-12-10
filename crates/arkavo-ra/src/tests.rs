@@ -3459,4 +3459,290 @@ mod protocol_tests {
         let (status, _, _) = post_jose(&pq_router, "/acme/key-change", body).await;
         assert_eq!(status, StatusCode::OK);
     }
+
+    struct LandmarkCa {
+        standalone_pem: String,
+        landmark_pem: Mutex<Option<String>>,
+        not_after: Mutex<Option<u64>>,
+        status_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LandmarkCa {
+        fn new(standalone_pem: String, not_after: u64) -> Self {
+            Self {
+                standalone_pem,
+                landmark_pem: Mutex::new(None),
+                not_after: Mutex::new(Some(not_after)),
+                status_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn set_landmark_pem(&self, pem: Option<String>) {
+            *self.landmark_pem.lock().expect("lm lock") = pem;
+        }
+
+        fn set_not_after(&self, not_after: Option<u64>) {
+            *self.not_after.lock().expect("na lock") = not_after;
+        }
+
+        fn status_call_count(&self) -> usize {
+            self.status_calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl CaClient for LandmarkCa {
+        fn issue<'a>(
+            &'a self,
+            request: IssueRequest,
+        ) -> CaFuture<'a, Result<IssueResponse, CaError>> {
+            Box::pin(async move {
+                Ok(IssueResponse {
+                    issuance_id: format!("iss-{}", request.request_id),
+                    state: IssuanceState::Logged,
+                    serial: "0x1000000000007".to_string(),
+                    log_number: Some(1),
+                    index: Some(7),
+                    retry_after: 1,
+                })
+            })
+        }
+
+        fn status<'a>(
+            &'a self,
+            _request: StatusRequest,
+        ) -> CaFuture<'a, Result<StatusResponse, CaError>> {
+            Box::pin(async move {
+                self.status_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let lm = self.landmark_pem.lock().expect("lm lock").clone();
+                let na = *self.not_after.lock().expect("na lock");
+                Ok(StatusResponse {
+                    state: IssuanceState::Issued,
+                    serial: "0x1000000000007".to_string(),
+                    certificate_pem: Some(self.standalone_pem.clone()),
+                    landmark_certificate_pem: lm,
+                    not_before: Some(1_700_000_000),
+                    not_after: na,
+                    detail: None,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn landmark_optional_alternate_lifecycle_and_fail_closed_rules() {
+        let ca_aki = vec![0x81, 0xfd, 0x59, 0x87, 0x69];
+        let now_u64 = crate::util::try_unix_now().unwrap_or(1_797_000_000);
+        let future_na = now_u64 + 7 * 24 * 3600;
+        let standalone_pem =
+            build_x509_with_aki_and_serial(&ca_aki, (1u64 << 48) | 7, "lm1.example.test");
+        let landmark_pem =
+            build_x509_with_aki_and_serial(&ca_aki, (1u64 << 48) | 8, "lm1.example.test");
+        assert_ne!(standalone_pem, landmark_pem);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(&dir.path().join("ra.db")).expect("store");
+        let ca = Arc::new(LandmarkCa::new(standalone_pem.clone(), future_na));
+        let mock_http01 = Arc::new(MockHttp01::new());
+
+        // 1. Disabled by default: NO rel="acme-optional-alternate" Link, and /landmark -> 404.
+        let disabled_router = crate::acme::router(App::new(
+            BASE.into(),
+            store.clone(),
+            ca.clone() as Arc<dyn CaClient>,
+            mock_http01.clone() as Arc<dyn Http01Client>,
+        ));
+        let key1 = TestKey::mldsa(MlDsaLevel::L65);
+        let key2 = TestKey::mldsa(MlDsaLevel::L65);
+        let kid1 = create_account(&disabled_router, &key1).await;
+        let kid2 = create_account(&disabled_router, &key2).await;
+
+        let (_ord_url, ord_json) =
+            create_order(&disabled_router, &key1, &kid1, "lm1.example.test").await;
+        pass_single_http01(&disabled_router, &mock_http01, &key1, &kid1, &ord_json).await;
+        let fin_url = ord_json["finalize"].as_str().expect("fin");
+        let csr = build_csr("lm1.example.test");
+        let nonce = get_nonce(&disabled_router).await;
+        let fin_body = key1.sign_jws_kid(
+            &kid1,
+            fin_url,
+            Some(&nonce),
+            Some(&json!({ "csr": URL_SAFE_NO_PAD.encode(&csr) })),
+        );
+        let (status, _, bytes) = post_jose(&disabled_router, path_of(fin_url), fin_body).await;
+        assert_eq!(status, StatusCode::OK);
+        let fin: Value = serde_json::from_slice(&bytes).expect("fin");
+        let cert_url = fin["certificate"].as_str().expect("cert url").to_string();
+        let landmark_url = format!("{cert_url}/landmark");
+
+        let nonce = get_nonce(&disabled_router).await;
+        let body = key1.sign_jws_kid(&kid1, &cert_url, Some(&nonce), None);
+        let (status, headers, _) = post_jose(&disabled_router, path_of(&cert_url), body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            headers
+                .get_all(http::header::LINK)
+                .iter()
+                .all(|v| !v.to_str().unwrap_or("").contains("acme-optional-alternate"))
+        );
+
+        let nonce = get_nonce(&disabled_router).await;
+        let body = key1.sign_jws_kid(&kid1, &landmark_url, Some(&nonce), None);
+        let (status, headers, _) = post_jose(&disabled_router, path_of(&landmark_url), body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            headers
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/problem+json")
+        );
+
+        // 2. Enabled mode: Link advertised, 401 non-owner, 202 + Retry-After before landmark,
+        //    200 + cached PEM after landmark, and CertificatePropertyList Accept negotiation.
+        let enabled_router = crate::acme::router(
+            App::new(
+                BASE.into(),
+                store.clone(),
+                ca.clone() as Arc<dyn CaClient>,
+                mock_http01.clone() as Arc<dyn Http01Client>,
+            )
+            .with_landmark_alternate(true)
+            .with_landmark_retry_after(45),
+        );
+
+        let nonce = get_nonce(&enabled_router).await;
+        let body = key1.sign_jws_kid(&kid1, &cert_url, Some(&nonce), None);
+        let (status, headers, _) = post_jose(&enabled_router, path_of(&cert_url), body).await;
+        assert_eq!(status, StatusCode::OK);
+        let expected_link = format!("<{landmark_url}>;rel=\"acme-optional-alternate\"");
+        assert!(
+            headers
+                .get_all(http::header::LINK)
+                .iter()
+                .any(|v| v.to_str().ok() == Some(expected_link.as_str())),
+            "expected Link header {expected_link}"
+        );
+
+        // Non-owning account receives 401 unauthorized.
+        let nonce = get_nonce(&enabled_router).await;
+        let body = key2.sign_jws_kid(&kid2, &landmark_url, Some(&nonce), None);
+        let (status, _, bytes) = post_jose(&enabled_router, path_of(&landmark_url), body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let err: Value = serde_json::from_slice(&bytes).expect("err");
+        assert_eq!(err["type"], "urn:ietf:params:acme:error:unauthorized");
+
+        // Before landmark allocation -> 202 Accepted, empty body, bounded Retry-After.
+        let nonce = get_nonce(&enabled_router).await;
+        let body = key1.sign_jws_kid(&kid1, &landmark_url, Some(&nonce), None);
+        let (status, headers, bytes) =
+            post_jose(&enabled_router, path_of(&landmark_url), body).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(bytes.is_empty());
+        assert_eq!(
+            headers
+                .get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("45")
+        );
+        assert!(headers.contains_key("replay-nonce"));
+
+        // After landmark allocation -> 200 OK with landmark PEM, persisted locally.
+        ca.set_landmark_pem(Some(landmark_pem.clone()));
+        let calls_before = ca.status_call_count();
+        let nonce = get_nonce(&enabled_router).await;
+        let body = key1.sign_jws_kid(&kid1, &landmark_url, Some(&nonce), None);
+        let (status, headers, bytes) =
+            post_jose(&enabled_router, path_of(&landmark_url), body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ca.status_call_count(), calls_before + 1);
+        assert_eq!(
+            headers
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/pem-certificate-chain")
+        );
+        assert_eq!(
+            headers
+                .get(http::header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Accept")
+        );
+        assert_eq!(std::str::from_utf8(&bytes).expect("utf8"), landmark_pem);
+
+        // Subsequent download with Accept: application/pem-certificate-chain-with-properties
+        // serves from SQLite cache (no extra CA call) with empty CertificatePropertyList first.
+        let nonce = get_nonce(&enabled_router).await;
+        let body = key1.sign_jws_kid(&kid1, &landmark_url, Some(&nonce), None);
+        let (status, headers, bytes) = post_jose_with_accept(
+            &enabled_router,
+            path_of(&landmark_url),
+            body,
+            Some("application/pem-certificate-chain-with-properties"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            ca.status_call_count(),
+            calls_before + 1,
+            "cached landmark cert must not re-query CA"
+        );
+        assert_eq!(
+            headers
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/pem-certificate-chain-with-properties")
+        );
+        let text = std::str::from_utf8(&bytes).expect("utf8");
+        assert!(text.starts_with("-----BEGIN CERTIFICATE PROPERTIES-----\nAAA=\n-----END CERTIFICATE PROPERTIES-----\n-----BEGIN CERTIFICATE-----\n"));
+
+        // 3. Expired certificate whose landmark was never allocated returns 410 Gone (never loops 202)
+        //    and stops advertising Link: rel="acme-optional-alternate".
+        ca.set_landmark_pem(None);
+        let (ord2_url, ord2_json) =
+            create_order(&enabled_router, &key1, &kid1, "lm-exp.example.test").await;
+        pass_single_http01(&enabled_router, &mock_http01, &key1, &kid1, &ord2_json).await;
+        let fin2_url = ord2_json["finalize"].as_str().expect("fin2");
+        let csr2 = build_csr("lm-exp.example.test");
+        let nonce = get_nonce(&enabled_router).await;
+        let fin2_body = key1.sign_jws_kid(
+            &kid1,
+            fin2_url,
+            Some(&nonce),
+            Some(&json!({ "csr": URL_SAFE_NO_PAD.encode(&csr2) })),
+        );
+        let (status, _, bytes) = post_jose(&enabled_router, path_of(fin2_url), fin2_body).await;
+        assert_eq!(status, StatusCode::OK);
+        let fin2: Value = serde_json::from_slice(&bytes).expect("fin2");
+        let cert2_url = fin2["certificate"].as_str().expect("cert2 url").to_string();
+        let landmark2_url = format!("{cert2_url}/landmark");
+
+        // Force expiry of the issued cert.
+        store
+            .set_order_not_after_for_test(id_of(&ord2_url), 1)
+            .expect("expire cert2");
+        ca.set_not_after(Some(1));
+
+        let nonce = get_nonce(&enabled_router).await;
+        let body = key1.sign_jws_kid(&kid1, &landmark2_url, Some(&nonce), None);
+        let (status, headers, _) = post_jose(&enabled_router, path_of(&landmark2_url), body).await;
+        assert_eq!(status, StatusCode::GONE);
+        assert_eq!(
+            headers
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/problem+json")
+        );
+
+        let nonce = get_nonce(&enabled_router).await;
+        let body = key1.sign_jws_kid(&kid1, &cert2_url, Some(&nonce), None);
+        let (status, headers, _) = post_jose(&enabled_router, path_of(&cert2_url), body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            headers
+                .get_all(http::header::LINK)
+                .iter()
+                .all(|v| !v.to_str().unwrap_or("").contains("acme-optional-alternate")),
+            "expired cert without landmark must not advertise optional alternate"
+        );
+    }
 }
