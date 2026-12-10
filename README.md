@@ -49,7 +49,7 @@ ACME registration authority (`RFC 8555`, `RFC 9773` ARI, `TAI-08` / `PLANTS-09` 
 ## Hardening Controls
 
 - **Listener & HTTP/1.1 limits:** HTTP/1.1-only, concurrent TLS connection cap (`128`), 10 s TLS handshake timeout, 10 s HTTP header read timeout, max 32 headers, 32 KiB header buffer, 256 KiB body cap, 64 concurrent in-flight ACME requests with load shedding, 30 s per-request timeout, and `X-Content-Type-Options: nosniff` + `Cache-Control: no-store` on every response.
-- **SSRF & slow-drip protection:** `SystemResolver` runs via `tokio::task::spawn_blocking` with a timeout and rejects loopback, RFC 1918 private, CGNAT (`100.64.0.0/10`), link-local / cloud metadata (`169.254.0.0/16`), IPv6 ULA (`fc00::/7`), IPv6 link-local (`fe80::/10`), multicast, unspecified, and IPv4-mapped non-global addresses for both `http-01` and `tls-alpn-01`. Explicit `--resolve HOST=IP` overrides remain allowed for local testbeds.
+- **SSRF & slow-drip protection:** `SystemResolver` runs via `tokio::task::spawn_blocking` with a timeout and rejects loopback, RFC 1918 private, CGNAT (`100.64.0.0/10`), Azure WireServer (`168.63.129.16/32`), link-local / cloud metadata (`169.254.0.0/16`), IETF protocol assignments / OCI metadata (`192.0.0.0/24`, including `192.0.0.192`), IPv6 ULA (`fc00::/7`), IPv6 link-local (`fe80::/10`), multicast, unspecified, IPv4-mapped non-global addresses, and any operator-configured `--block-cidr` / `blocked_cidrs` prefixes for both `http-01` and `tls-alpn-01`. Explicit `--resolve HOST=IP` overrides remain allowed for local testbeds.
 - **MPIC fail-closed quorum:** Remote vantage points (`POST /v1/corroborate`) are queried concurrently over PQ mTLS; any quorum shortfall, timeout, disagreement, or malformed/oversized response fails closed without logging challenge tokens or digests. Non-`.test` domains fail closed unless MPIC is configured with quorum `>= 2`.
 - **CA client hardening:** Validates `--ca-base`, `--external-base`, and `--mpic-vantage` are clean `https://` URLs with no embedded credentials, query, or fragment; fails closed if the system clock is unavailable; caps CA HTTP responses at 1 MiB.
 - **Storage hygiene:** Rejects symlinks on the SQLite database, WAL/SHM sidecars, and parent directory; creates new parent directories with mode `0700`; enforces mode `0600` on database files and propagates permission errors; caps active rows in `nonces`.
@@ -88,10 +88,12 @@ arkavo-ra [--config <PATH>] [OPTIONS]
 | `--mpic-root <PATH>` / `mpic_root` | *(`--ca-server-root`)* | Optional PEM trust root for MPIC vantage-point PQ mTLS. |
 | `--enable-landmark-alternate` / `enable_landmark_alternate` | `false` | Advertise `Link: rel="acme-optional-alternate"` on `POST /acme/cert/{id}` and enable `POST /acme/cert/{id}/landmark` (`PLANTS-09` §9.1). Enable only when `arkavo-ca` has landmark allocation active. |
 | `--landmark-retry-after <SECS>` / `landmark_retry_after` | `60` | Bounded `Retry-After` seconds (`1..=3600`) returned on `202 Accepted` while awaiting landmark allocation. |
-| `--admin-listen <ADDR>` / `admin_listen` | *(disabled)* | Optional plain HTTP/1.1 loopback/admin listener exposing `GET /healthz`, `GET /readyz` (SQLite + CA PQ mTLS reachability), and `GET /metrics` (Prometheus text format). |
+| `--admin-listen <ADDR>` / `admin_listen` | *(disabled)* | Optional plain HTTP/1.1 loopback/admin listener exposing `GET /healthz`, `GET /readyz` (SQLite health plus `ca_reachable` status; returns `200` during transient CA outages unless `--readyz-require-ca` is set), and `GET /metrics` (Prometheus text format including `ra_ca_reachable`). |
+| `--readyz-require-ca` / `readyz_require_ca` | `false` | When set, `GET /readyz` returns `503` if `arkavo-ca` is unreachable. By default `/readyz` stays `200` on transient CA blips while reporting `"ca_reachable": false` and `ra_ca_reachable 0`. |
+| `--block-cidr <CIDR>` / `blocked_cidrs` | *(none)* | Repeatable IPv4/IPv6 CIDR to block for `http-01` and `tls-alpn-01` DCV connections (e.g. cluster/service/node CIDRs). Combined (unioned) with TOML `blocked_cidrs`. |
 | `--shutdown-timeout <SECS>` / `shutdown_timeout` | `30` | Bounded graceful drain timeout (`1..=300` s; defaults above the 20 s CA/vantage timeouts) on `SIGTERM` / `SIGINT` before aborting remaining connections and checkpointing SQLite WAL. |
 
-> **Configuration notes:** TOML config files must not be group- or world-writable (`mode & 0o022 == 0` on Unix). Relative paths in TOML resolve against the process working directory. Repeatable CLI flags (`--resolve`, `--dns-resolver`, `--mpic-vantage`) replace the corresponding TOML list when provided on the CLI.
+> **Configuration notes:** TOML config files must not be group- or world-writable (`mode & 0o022 == 0` on Unix). Relative paths in TOML resolve against the process working directory. Repeatable CLI flags (`--resolve`, `--dns-resolver`, `--mpic-vantage`) replace the corresponding TOML list when provided on the CLI; `--block-cidr` is unioned with TOML `blocked_cidrs` so CLI additions never weaken TOML SSRF blocks.
 
 ## Stateless MPIC Vantage Server (`arkavo-mpic-vantage`)
 
@@ -107,6 +109,7 @@ arkavo-ra [--config <PATH>] [OPTIONS]
 | `--dns-resolver <ADDR>` / `dns_resolver` | *(`/etc/resolv.conf`)* | Repeatable upstream DNS resolver socket address for `dns-01` TXT queries. |
 | `--require-dnssec-ad` / `require_dnssec_ad` | `false` | Require the DNSSEC Authenticated Data (`AD`) flag on `dns-01` TXT responses. |
 | `--resolve <HOST=IP>` / `resolve` | *(repeatable)* | Explicit `http-01` and `tls-alpn-01` host-to-IP override restricted to `.test` domains for local testbeds. |
+| `--block-cidr <CIDR>` / `blocked_cidrs` | *(none)* | Repeatable IPv4/IPv6 CIDR to block for `http-01` and `tls-alpn-01` DCV connections. Unioned with TOML `blocked_cidrs`. |
 | `--admin-listen <ADDR>` / `admin_listen` | *(disabled)* | Optional plain HTTP/1.1 loopback/admin listener exposing `GET /healthz`, `GET /readyz`, and `GET /metrics`. |
 | `--shutdown-timeout <SECS>` / `shutdown_timeout` | `30` | Bounded graceful drain timeout (`1..=300` s) on `SIGTERM` / `SIGINT`. |
 

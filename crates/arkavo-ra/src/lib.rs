@@ -42,7 +42,7 @@ pub use cli::{Cli, ConfigFile, ResolvedConfig};
 pub use dns01::{Dns01Error, Dns01Resolver, MapDns01Resolver, UdpTcpDnsResolver};
 pub use error::RaError;
 pub use http01::{
-    Http01Client, Http01Error, Http01Outcome, MapResolver, OverrideResolver, ResolveName,
+    Http01Client, Http01Error, Http01Outcome, IpCidr, MapResolver, OverrideResolver, ResolveName,
     SystemResolver, TcpHttp01,
 };
 pub use metrics::{CaCallOutcome, CaOp, OrderOutcome, RaMetrics, VantageMetrics, VantageOutcome};
@@ -126,8 +126,14 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
         cfg.ca_audience,
     )?);
     let store = Store::open(&cfg.sqlite)?;
-    let http01 = Arc::new(TcpHttp01::new(OverrideResolver::new(resolves.clone())));
-    let tls_alpn01 = Arc::new(TcpTlsAlpn01::new(OverrideResolver::new(resolves)));
+    let http01 = Arc::new(TcpHttp01::new(OverrideResolver::with_blocked_cidrs(
+        resolves.clone(),
+        cfg.blocked_cidrs.clone(),
+    )));
+    let tls_alpn01 = Arc::new(TcpTlsAlpn01::new(OverrideResolver::with_blocked_cidrs(
+        resolves,
+        cfg.blocked_cidrs,
+    )));
     let dns01 = Arc::new(if cfg.dns_resolver.is_empty() {
         UdpTcpDnsResolver::from_system_resolv_conf(cfg.require_dnssec_ad)
     } else {
@@ -179,19 +185,43 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
             );
         }
         let admin_listener = std::net::TcpListener::bind(admin_addr)?;
+        let prober_ca = Arc::clone(&ca) as Arc<dyn CaClient>;
+        let prober_metrics = Arc::clone(&metrics);
+        let mut prober_shutdown = admin_shutdown_rx.clone();
         let admin_router = admin::ra_admin_router(
             store.clone(),
             ca as Arc<dyn CaClient>,
             metrics,
             Arc::clone(&draining),
+            cfg.readyz_require_ca,
         );
         Some(tokio::spawn(async move {
+            let prober = tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(15));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = prober_shutdown.changed() => break,
+                        _ = ticker.tick() => {
+                            let started = std::time::Instant::now();
+                            let reachable = tokio::select! {
+                                biased;
+                                _ = prober_shutdown.changed() => break,
+                                res = prober_ca.check_ready() => res.is_ok(),
+                            };
+                            prober_metrics.set_ca_reachable_at(started, reachable);
+                        }
+                    }
+                }
+            });
             if let Err(err) =
                 admin::serve_admin(admin_listener, admin_router, admin_shutdown_rx, drain_timeout)
                     .await
             {
                 tracing::warn!(target: "arkavo_ra", error = %err, "admin.listener_failed");
             }
+            let _ = prober.await;
         }))
     } else {
         None

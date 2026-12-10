@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 
 use crate::ca::{DEFAULT_CLIENT_KID, derive_ca_audience, validate_ca_audience, validate_client_kid};
 use crate::error::RaError;
+use crate::http01::IpCidr;
 use crate::serve::{DEFAULT_LANDMARK_RETRY_AFTER, MAX_LANDMARK_RETRY_AFTER};
 
 /// Default ACME listener bind address.
@@ -107,6 +108,12 @@ pub struct Cli {
     /// Optional loopback/admin HTTP listener exposing /healthz, /readyz, and /metrics (default: disabled).
     #[arg(long)]
     pub admin_listen: Option<SocketAddr>,
+    /// Require the CA to be reachable for GET /readyz to return 200 OK (default: false; CA reachability is reported via ca_reachable and ra_ca_reachable).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub readyz_require_ca: Option<bool>,
+    /// Additional IPv4/IPv6 CIDR to block for http-01 and tls-alpn-01 DCV connections (e.g. cluster/service/node CIDRs). Repeatable; combined with TOML `blocked_cidrs`.
+    #[arg(long = "block-cidr", value_name = "CIDR")]
+    pub block_cidr: Vec<String>,
     /// Bounded graceful shutdown drain timeout in seconds (1..=300, default: 30).
     #[arg(long)]
     pub shutdown_timeout: Option<u64>,
@@ -143,6 +150,9 @@ pub struct ConfigFile {
     pub enable_landmark_alternate: Option<bool>,
     pub landmark_retry_after: Option<u64>,
     pub admin_listen: Option<SocketAddr>,
+    pub readyz_require_ca: Option<bool>,
+    #[serde(default)]
+    pub blocked_cidrs: Vec<String>,
     pub shutdown_timeout: Option<u64>,
 }
 
@@ -173,6 +183,8 @@ pub struct ResolvedConfig {
     pub enable_landmark_alternate: bool,
     pub landmark_retry_after: u64,
     pub admin_listen: Option<SocketAddr>,
+    pub readyz_require_ca: bool,
+    pub blocked_cidrs: Vec<IpCidr>,
     pub shutdown_timeout: u64,
 }
 
@@ -265,6 +277,11 @@ impl ResolvedConfig {
         }
 
         let admin_listen = cli.admin_listen.or(file.admin_listen);
+        let readyz_require_ca = cli
+            .readyz_require_ca
+            .or(file.readyz_require_ca)
+            .unwrap_or(false);
+        let blocked_cidrs = parse_blocked_cidrs(&file.blocked_cidrs, &cli.block_cidr)?;
         let shutdown_timeout = cli
             .shutdown_timeout
             .or(file.shutdown_timeout)
@@ -300,9 +317,39 @@ impl ResolvedConfig {
             enable_landmark_alternate,
             landmark_retry_after,
             admin_listen,
+            readyz_require_ca,
+            blocked_cidrs,
             shutdown_timeout,
         })
     }
+}
+
+const MAX_BLOCKED_CIDRS: usize = 1024;
+
+/// Parses and combines TOML `blocked_cidrs` and CLI `--block-cidr` entries
+/// (union semantics so CLI flags never drop TOML SSRF blocks).
+pub(crate) fn parse_blocked_cidrs(
+    from_file: &[String],
+    from_cli: &[String],
+) -> Result<Vec<IpCidr>, RaError> {
+    let mut parsed = Vec::with_capacity(from_file.len().saturating_add(from_cli.len()));
+    for (source, raw) in from_file
+        .iter()
+        .map(|s| ("blocked_cidrs", s))
+        .chain(from_cli.iter().map(|s| ("--block-cidr", s)))
+    {
+        let cidr = IpCidr::parse(raw)
+            .map_err(|reason| RaError::Config(format!("invalid {source} `{raw}`: {reason}")))?;
+        if !parsed.contains(&cidr) {
+            if parsed.len() >= MAX_BLOCKED_CIDRS {
+                return Err(RaError::Config(format!(
+                    "blocked_cidrs exceeds maximum of {MAX_BLOCKED_CIDRS} entries"
+                )));
+            }
+            parsed.push(cidr);
+        }
+    }
+    Ok(parsed)
 }
 
 pub(crate) fn require_opt<T>(value: Option<T>, field: &str) -> Result<T, RaError> {

@@ -7,7 +7,11 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const CA_STATE_UNKNOWN: u64 = 0;
+const CA_STATE_UNREACHABLE: u64 = 1;
+const CA_STATE_REACHABLE: u64 = 2;
 
 const BUCKET_BOUNDS_SECS: [f64; 12] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0,
@@ -167,6 +171,11 @@ pub struct RaMetrics {
     acme_req_5xx: AtomicU64,
 
     active_connections: Arc<AtomicU64>,
+    /// Epoch for monotonic CA-reachability observation timestamps.
+    started_at: Instant,
+    /// Packed `(observed_millis << 2) | state` where state is 0=unknown, 1=down, 2=up.
+    /// Monotonic CAS ensures an older slow call never overwrites a newer observation.
+    ca_reachable_packed: AtomicU64,
 }
 
 impl Default for RaMetrics {
@@ -209,6 +218,49 @@ impl RaMetrics {
             acme_req_4xx: AtomicU64::new(0),
             acme_req_5xx: AtomicU64::new(0),
             active_connections: Arc::new(AtomicU64::new(0)),
+            started_at: Instant::now(),
+            ca_reachable_packed: AtomicU64::new(CA_STATE_UNKNOWN),
+        }
+    }
+
+    /// Updates the `ra_ca_reachable` gauge using the current monotonic timestamp.
+    pub fn set_ca_reachable(&self, reachable: bool) {
+        self.set_ca_reachable_at(Instant::now(), reachable);
+    }
+
+    /// Updates the `ra_ca_reachable` gauge only if `observed_at` is at least as
+    /// recent as the previously recorded observation, preventing a slow older
+    /// CA call from overwriting a newer probe result.
+    pub fn set_ca_reachable_at(&self, observed_at: Instant, reachable: bool) {
+        let elapsed_ms = u64::try_from(
+            observed_at
+                .saturating_duration_since(self.started_at)
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX >> 2)
+        .min(u64::MAX >> 2);
+        let state = if reachable {
+            CA_STATE_REACHABLE
+        } else {
+            CA_STATE_UNREACHABLE
+        };
+        let next = (elapsed_ms << 2) | state;
+        let mut cur = self.ca_reachable_packed.load(Ordering::Acquire);
+        loop {
+            let cur_state = cur & 0b11;
+            let cur_ms = cur >> 2;
+            if cur_state != CA_STATE_UNKNOWN && elapsed_ms < cur_ms {
+                return;
+            }
+            match self.ca_reachable_packed.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
         }
     }
 
@@ -519,6 +571,18 @@ impl RaMetrics {
             "arkavo_ra_active_connections {}",
             self.active_connections.load(Ordering::Relaxed)
         );
+
+        let packed = self.ca_reachable_packed.load(Ordering::Acquire);
+        let ca_state = packed & 0b11;
+        if ca_state != CA_STATE_UNKNOWN {
+            let reachable = u64::from(ca_state == CA_STATE_REACHABLE);
+            let _ = writeln!(
+                out,
+                "# HELP ra_ca_reachable Whether arkavo-ca was reachable on the latest health probe or CA call (1 = reachable, 0 = unreachable)."
+            );
+            let _ = writeln!(out, "# TYPE ra_ca_reachable gauge");
+            let _ = writeln!(out, "ra_ca_reachable {reachable}");
+        }
 
         out
     }
