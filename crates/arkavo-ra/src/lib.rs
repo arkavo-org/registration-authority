@@ -185,6 +185,12 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
             );
         }
         let admin_listener = std::net::TcpListener::bind(admin_addr)?;
+        let startup_ca = Arc::clone(&ca) as Arc<dyn CaClient>;
+        let startup_metrics = Arc::clone(&metrics);
+        tokio::spawn(async move {
+            let reachable = startup_ca.check_ready().await.is_ok();
+            startup_metrics.set_ca_reachable(reachable);
+        });
         let admin_router = admin::ra_admin_router(
             store.clone(),
             ca as Arc<dyn CaClient>,

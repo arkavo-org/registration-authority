@@ -1056,6 +1056,12 @@ async fn admin_healthz_readyz_and_metrics_endpoints() -> Result<(), String> {
     assert_eq!(body, r#"{"status":"ok"}"#);
     assert!(headers.to_ascii_lowercase().contains("cache-control: no-store"));
 
+    // Before any CA observation or /readyz probe, ra_ca_reachable is omitted
+    // so fresh/idle RAs do not trigger false unreachable alerts.
+    let (status, _, initial_metrics) = http_get_plain(addr, "/metrics").await?;
+    assert_eq!(status, 200);
+    assert!(!initial_metrics.contains("ra_ca_reachable"));
+
     let (status, _, body) = http_get_plain(addr, "/readyz").await?;
     assert_eq!(status, 200);
     assert!(body.contains(r#""status":"ready""#));
@@ -1081,12 +1087,14 @@ async fn admin_healthz_readyz_and_metrics_endpoints() -> Result<(), String> {
     let (_, _, m_body) = http_get_plain(addr, "/metrics").await?;
     assert!(m_body.contains("ra_ca_reachable 0"));
 
-    // When draining begins, /readyz immediately returns 503 with draining=true.
+    // When draining begins, /readyz immediately returns 503 with draining=true
+    // and ca_reachable=null because the CA check is skipped.
     ca_ready.store(true, Ordering::Release);
     draining.store(true, Ordering::Release);
     let (status, _, body) = http_get_plain(addr, "/readyz").await?;
     assert_eq!(status, 503);
     assert!(body.contains(r#""draining":true"#));
+    assert!(body.contains(r#""ca_reachable":null"#));
 
     let (status, headers, body) = http_get_plain(addr, "/metrics").await?;
     assert_eq!(status, 200);

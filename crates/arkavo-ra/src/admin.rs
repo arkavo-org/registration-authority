@@ -72,7 +72,7 @@ pub fn ra_admin_router(
                 if draining.load(Ordering::Acquire) {
                     return (
                         StatusCode::SERVICE_UNAVAILABLE,
-                        r#"{"status":"not_ready","draining":true,"sqlite":"skipped","ca":"skipped","ca_reachable":false}"#
+                        r#"{"status":"not_ready","draining":true,"sqlite":"skipped","ca":"skipped","ca_reachable":null}"#
                             .to_owned(),
                     );
                 }
