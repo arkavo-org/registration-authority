@@ -24,8 +24,8 @@ use super::auth::{self, PostMode};
 use super::json;
 use super::order::owned_order;
 use super::problem::{
-    self, AcmeProblem, ORDER_NOT_READY, PROFILE_UNAVAILABLE, REJECTED_IDENTIFIER, SERVER_INTERNAL,
-    UNAUTHORIZED,
+    self, AcmeProblem, BAD_CSR, ORDER_NOT_READY, PROFILE_UNAVAILABLE, REJECTED_IDENTIFIER,
+    SERVER_INTERNAL, UNAUTHORIZED,
 };
 
 pub(crate) async fn finalize(
@@ -63,24 +63,61 @@ impl Drop for ActiveFinalizeGuard {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IssueCaller {
+    /// Direct client `POST /acme/order/{id}/finalize` call.
+    DirectFinalize,
+    /// Recovery from `POST /acme/order/{id}` (`refresh`) or startup/periodic sweep.
+    Recovery,
+}
+
 pub(crate) async fn refresh(app: &App, order: &OrderRow) -> Result<Response, AcmeProblem> {
     let Some(issuance_id) = order.issuance_id.clone() else {
         // If another task is already submitting this order to the CA, ask the client to retry.
-        // If no task is driving it (e.g. interrupted by restart or drain abort), re-drive it
-        // idempotently with the saved CSR.
-        if let Some(csr) = order.csr_der.as_deref()
-            && let Some(guard) = ActiveFinalizeGuard::try_acquire(&app.active_finalizes, &order.id)
-        {
+        // If no task is driving it (e.g. interrupted by restart or drain abort), acquire the
+        // in-memory finalize lock FIRST and then reload the order from SQLite so a concurrent
+        // task that just finished cannot be overwritten by stale state.
+        if let Some(guard) = ActiveFinalizeGuard::try_acquire(&app.active_finalizes, &order.id) {
             let oid = order.id.clone();
-            let validated = app
+            let fresh = app
                 .store
-                .blocking(move |s| s.validated_names(&oid))
+                .blocking(move |s| s.order(&oid))
                 .await
-                .map_err(auth::store_problem)?;
-            if let Ok(request) = build_issue(order, csr, &validated) {
-                return spawn_issue_and_finish(app.clone(), order.id.clone(), request, guard).await;
+                .map_err(auth::store_problem)?
+                .ok_or_else(AcmeProblem::internal)?;
+            if fresh.status != "processing" {
+                drop(guard);
+                return json::order_response(app, &fresh, StatusCode::OK, false);
+            }
+            if let Some(fresh_issuance_id) = fresh.issuance_id {
+                drop(guard);
+                return poll_status(app, &fresh.id, &fresh_issuance_id).await;
+            }
+            if let Some(csr) = fresh.csr_der.as_deref() {
+                let oid_v = fresh.id.clone();
+                let validated = app
+                    .store
+                    .blocking(move |s| s.validated_names(&oid_v))
+                    .await
+                    .map_err(auth::store_problem)?;
+                if let Ok(request) = build_issue(&fresh, csr, &validated) {
+                    return spawn_issue_and_finish(
+                        app.clone(),
+                        fresh.id.clone(),
+                        request,
+                        guard,
+                        IssueCaller::Recovery,
+                    )
+                    .await;
+                }
             }
             drop(guard);
+            let mut response = json::order_response(app, &fresh, StatusCode::OK, false)?;
+            response.headers_mut().insert(
+                http::header::RETRY_AFTER,
+                http::HeaderValue::from_static("1"),
+            );
+            return Ok(response);
         }
         let mut response = json::order_response(app, order, StatusCode::OK, false)?;
         response.headers_mut().insert(
@@ -103,30 +140,42 @@ pub(crate) async fn recover_stuck_orders(app: &App) {
         return;
     };
     for order in orders {
-        let Some(csr) = order.csr_der.as_deref() else {
-            continue;
-        };
         let Some(guard) = ActiveFinalizeGuard::try_acquire(&app.active_finalizes, &order.id) else {
             continue;
         };
+        // Reload from SQLite after acquiring the guard to avoid acting on stale rows
+        // if a live finalize task finished right before we acquired the guard.
         let oid = order.id.clone();
+        let Ok(Some(fresh)) = app.store.blocking(move |s| s.order(&oid)).await else {
+            drop(guard);
+            continue;
+        };
+        if fresh.status != "processing" || fresh.issuance_id.is_some() {
+            drop(guard);
+            continue;
+        }
+        let Some(csr) = fresh.csr_der.as_deref() else {
+            drop(guard);
+            continue;
+        };
+        let oid_v = fresh.id.clone();
         let Ok(validated) = app
             .store
-            .blocking(move |s| s.validated_names(&oid))
+            .blocking(move |s| s.validated_names(&oid_v))
             .await
         else {
             drop(guard);
             continue;
         };
-        let Ok(request) = build_issue(&order, csr, &validated) else {
+        let Ok(request) = build_issue(&fresh, csr, &validated) else {
             drop(guard);
             continue;
         };
         let app_clone = app.clone();
-        let order_id = order.id.clone();
+        let order_id = fresh.id.clone();
         tokio::spawn(async move {
             let _guard = guard;
-            let _ = issue_and_finish(&app_clone, &order_id, request).await;
+            let _ = issue_and_finish(&app_clone, &order_id, request, IssueCaller::Recovery).await;
         });
     }
 }
@@ -171,6 +220,12 @@ async fn finalize_ready(
             .set_invalid(&order.id, PROFILE_UNAVAILABLE, "profile unavailable");
         return Err(AcmeProblem::profile_unavailable());
     }
+    // Acquire the in-memory active-finalize guard BEFORE transitioning the DB row
+    // ready -> processing so a concurrent retry or recovery task can never leave
+    // the order stranded in `processing` without a driving task.
+    let Some(guard) = ActiveFinalizeGuard::try_acquire(&app.active_finalizes, &order.id) else {
+        return Err(AcmeProblem::order_not_ready());
+    };
     // Atomically transition ready -> processing and persist CSR so concurrent
     // duplicate finalize requests cannot overwrite CSR bytes or double-call CA.
     let order_id_claim = order.id.clone();
@@ -183,6 +238,7 @@ async fn finalize_ready(
     {
         ClaimFinalize::Claimed(validated) => validated,
         ClaimFinalize::Expired => {
+            drop(guard);
             let fresh = reload(app, &order.id)?;
             return Ok(stored_problem(&fresh));
         }
@@ -196,10 +252,14 @@ async fn finalize_ready(
             return Err(problem);
         }
     };
-    let Some(guard) = ActiveFinalizeGuard::try_acquire(&app.active_finalizes, &order.id) else {
-        return Err(AcmeProblem::order_not_ready());
-    };
-    spawn_issue_and_finish(app.clone(), order.id.clone(), request, guard).await
+    spawn_issue_and_finish(
+        app.clone(),
+        order.id.clone(),
+        request,
+        guard,
+        IssueCaller::DirectFinalize,
+    )
+    .await
 }
 
 async fn spawn_issue_and_finish(
@@ -207,11 +267,14 @@ async fn spawn_issue_and_finish(
     order_id: String,
     request: IssueRequest,
     guard: ActiveFinalizeGuard,
+    caller: IssueCaller,
 ) -> Result<Response, AcmeProblem> {
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
-        let _guard = guard;
-        let result = issue_and_finish(&app, &order_id, request).await;
+        let result = issue_and_finish(&app, &order_id, request, caller).await;
+        // Release the active-finalize guard BEFORE waking the HTTP caller so an
+        // immediate retry after a transient failure cannot race with guard drop.
+        drop(guard);
         let _ = tx.send(result);
     });
     rx.await.unwrap_or_else(|_| Err(AcmeProblem::internal()))
@@ -286,18 +349,23 @@ async fn issue_and_finish(
     app: &App,
     order_id: &str,
     request: IssueRequest,
+    caller: IssueCaller,
 ) -> Result<Response, AcmeProblem> {
     let body = match ca::issue_signing_body(&request) {
         Ok(body) => body,
         Err(_) => {
-            let _ = app.store.revert_ready(order_id);
+            if caller == IssueCaller::DirectFinalize {
+                let _ = app.store.revert_ready(order_id);
+            }
             return Err(AcmeProblem::new(SERVER_INTERNAL, "CA request"));
         }
     };
     let sha = match ca::body_sha256(&body) {
         Ok(sha) => sha,
         Err(_) => {
-            let _ = app.store.revert_ready(order_id);
+            if caller == IssueCaller::DirectFinalize {
+                let _ = app.store.revert_ready(order_id);
+            }
             return Err(AcmeProblem::new(SERVER_INTERNAL, "CA request"));
         }
     };
@@ -317,7 +385,7 @@ async fn issue_and_finish(
                 CaCallOutcome::from_http_status(err.http_status),
                 started.elapsed(),
             );
-            Ok(on_issue_error(app, order_id, &sha, &err))
+            on_issue_error(app, order_id, &sha, &err, caller)
         }
     }
 }
@@ -342,10 +410,16 @@ async fn on_issue(
     poll_status(app, order_id, &response.issuance_id).await
 }
 
-fn on_issue_error(app: &App, order_id: &str, sha: &str, err: &CaError) -> Response {
+fn on_issue_error(
+    app: &App,
+    order_id: &str,
+    sha: &str,
+    err: &CaError,
+    caller: IssueCaller,
+) -> Result<Response, AcmeProblem> {
     record(app, order_id, sha, None, err.http_status);
     log_problem("issue", sha, &err.problem_type);
-    match classify(err) {
+    let response = match classify(err) {
         CaClass::BadCsr => {
             let _ = app.store.revert_ready(order_id);
             AcmeProblem::bad_csr().into_response()
@@ -374,17 +448,31 @@ fn on_issue_error(app: &App, order_id: &str, sha: &str, err: &CaError) -> Respon
                 .set_invalid(order_id, UNAUTHORIZED, "validation stale");
             AcmeProblem::unauthorized("validation stale").into_response()
         }
-        CaClass::Transport => {
-            // Preserve `csr_der` so a client retry must resend the identical CSR
-            // (matching the CA's `(kid, request_id, body_hash)` idempotency key).
-            let _ = app.store.revert_ready_keeping_csr(order_id);
-            problem::problem_response(SERVER_INTERNAL, "CA unreachable")
-        }
-        CaClass::Internal => {
+        CaClass::Transport => match caller {
+            IssueCaller::DirectFinalize => {
+                // Preserve `csr_der` so a client retry must resend the identical CSR
+                // (matching the CA's `(kid, request_id, body_hash)` idempotency key).
+                let _ = app.store.revert_ready_keeping_csr(order_id);
+                problem::problem_response(SERVER_INTERNAL, "CA unreachable")
+            }
+            IssueCaller::Recovery => {
+                // Keep `status = processing` so subsequent `recover_stuck_orders` ticks
+                // and client `refresh()` polls continue retrying once the CA recovers.
+                let order = reload(app, order_id)?;
+                let mut resp = json::order_response(app, &order, StatusCode::OK, false)?;
+                resp.headers_mut().insert(
+                    http::header::RETRY_AFTER,
+                    http::HeaderValue::from_static("1"),
+                );
+                resp
+            }
+        },
+        CaClass::NotFound | CaClass::Internal => {
             let _ = app.store.set_invalid(order_id, SERVER_INTERNAL, "CA error");
             problem::problem_response(SERVER_INTERNAL, "CA error")
         }
-    }
+    };
+    Ok(response)
 }
 
 async fn poll_status(
@@ -503,7 +591,9 @@ fn apply_status_error(
     log_problem("issue-status", sha, &err.problem_type);
     let response = match classify(err) {
         CaClass::BadCsr => {
-            let _ = app.store.revert_ready(order_id);
+            // `apply_status_error` only runs when `issuance_id IS NOT NULL`, so
+            // `revert_ready` would be a no-op; mark the order terminal `invalid`.
+            let _ = app.store.set_invalid(order_id, BAD_CSR, "bad CSR");
             AcmeProblem::bad_csr().into_response()
         }
         CaClass::Rejected => {
@@ -530,10 +620,16 @@ fn apply_status_error(
                 .set_invalid(order_id, UNAUTHORIZED, "validation stale");
             AcmeProblem::unauthorized("validation stale").into_response()
         }
-        CaClass::Transport => {
+        CaClass::NotFound => {
+            // Explicit CA signal (404/410/not-found) that the issuance does not exist.
+            let _ = app.store.set_invalid(order_id, SERVER_INTERNAL, "CA error");
+            problem::problem_response(SERVER_INTERNAL, "CA error")
+        }
+        CaClass::Transport | CaClass::Internal => {
             // Never permanently invalidate an order that already has a CA `issuance_id`
-            // on transient CA status errors (0, 408, 429, 5xx); keep `processing` so
-            // the client can poll again and retrieve the logged certificate.
+            // on transient (0, 408, 429, 5xx) or ambiguous unclassified status errors
+            // (e.g. a temporary 401/403 credential or proxy glitch); keep `processing`
+            // so the client can poll again and retrieve the logged certificate.
             let order = reload(app, order_id)?;
             let mut resp = json::order_response(app, &order, StatusCode::OK, false)?;
             resp.headers_mut().insert(
@@ -541,10 +637,6 @@ fn apply_status_error(
                 http::HeaderValue::from_static("1"),
             );
             return Ok(resp);
-        }
-        CaClass::Internal => {
-            let _ = app.store.set_invalid(order_id, SERVER_INTERNAL, "CA error");
-            problem::problem_response(SERVER_INTERNAL, "CA error")
         }
     };
     Ok(response)
@@ -578,6 +670,7 @@ enum CaClass {
     Profile,
     Conflict,
     ValidationStale,
+    NotFound,
     Transport,
     Internal,
 }
@@ -592,6 +685,8 @@ fn classify(err: &CaError) -> CaClass {
         || (500..=599).contains(&err.http_status)
     {
         CaClass::Transport
+    } else if err.http_status == 404 || err.http_status == 410 || kind.contains("not-found") {
+        CaClass::NotFound
     } else if kind.contains("profile-unavailable") || detail == "profile" {
         CaClass::Profile
     } else if err.http_status == 409 || kind.contains("conflict") || detail == "conflict" {
@@ -692,5 +787,19 @@ mod class_tests {
                 "status {transient_status} must be retryable"
             );
         }
+        for gone_status in [404, 410] {
+            let err = CaError {
+                http_status: gone_status,
+                problem_type: "urn:arkavo:ca:error:not-found".into(),
+                detail: "missing".into(),
+            };
+            assert_eq!(classify(&err), CaClass::NotFound);
+        }
+        let unmapped_401 = CaError {
+            http_status: 401,
+            problem_type: "urn:arkavo:ca:error:auth".into(),
+            detail: "temporary credential mismatch".into(),
+        };
+        assert_eq!(classify(&unmapped_401), CaClass::Internal);
     }
 }

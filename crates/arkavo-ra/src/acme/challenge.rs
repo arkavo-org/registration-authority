@@ -190,7 +190,17 @@ async fn respond_challenge(
         .map_err(auth::store_problem)?;
     guard.disarm();
     if !applied {
-        return Err(AcmeProblem::malformed("authorization expired"));
+        let fresh_id = id.clone();
+        let detail = match app.store.blocking(move |s| s.challenge(&fresh_id)).await {
+            Ok(Some(c))
+                if c.authz_status != "pending"
+                    && try_unix_now_i64().is_some_and(|now| c.authz_expires > now && c.order_expires > now) =>
+            {
+                "challenge is not pending"
+            }
+            _ => "authorization expired",
+        };
+        return Err(AcmeProblem::malformed(detail));
     }
     let fresh_id = id.clone();
     let fresh = app
@@ -229,7 +239,15 @@ impl ChallengeProcessingGuard {
 impl Drop for ChallengeProcessingGuard {
     fn drop(&mut self) {
         if self.active {
-            let _ = self.store.revert_challenge_pending(&self.challenge_id);
+            let store = self.store.clone();
+            let challenge_id = self.challenge_id.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = store.revert_challenge_pending(&challenge_id);
+                });
+            } else {
+                let _ = store.revert_challenge_pending(&challenge_id);
+            }
         }
     }
 }

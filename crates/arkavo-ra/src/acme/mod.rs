@@ -210,12 +210,24 @@ async fn profile_doc(axum::extract::Path(name): axum::extract::Path<String>) -> 
 }
 
 async fn acme_headers(State(app): State<App>, request: Request, next: Next) -> Response {
-    let needs_nonce = request.uri().path() == "/acme/new-nonce" || request.method() == Method::POST;
+    let is_new_nonce = request.uri().path() == "/acme/new-nonce";
+    let is_post = request.method() == Method::POST;
     let mut response = next.run(request).await;
-    app.metrics
-        .record_acme_response(response.status().as_u16());
-    if needs_nonce
-        && response.status() != StatusCode::NOT_FOUND
+    let status = response.status();
+    app.metrics.record_acme_response(status.as_u16());
+    let attach_nonce = if is_new_nonce {
+        status.is_success()
+    } else {
+        is_post
+            && !matches!(
+                status,
+                StatusCode::NOT_FOUND
+                    | StatusCode::METHOD_NOT_ALLOWED
+                    | StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::REQUEST_TIMEOUT
+            )
+    };
+    if attach_nonce
         && let Ok(nonce) = app.store.issue_nonce()
         && let Ok(value) = HeaderValue::from_str(&nonce)
     {

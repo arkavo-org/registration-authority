@@ -4228,6 +4228,15 @@ mod protocol_tests {
                             detail: "bad gateway".into(),
                         });
                     }
+                    if n == 1 {
+                        // Ambiguous unclassified 401 (e.g. temporary CA auth glitch) must also
+                        // preserve `processing` rather than destroying a logged issuance.
+                        return Err(CaError {
+                            http_status: 401,
+                            problem_type: "urn:arkavo:ca:error:auth".into(),
+                            detail: "temporary credential error".into(),
+                        });
+                    }
                     Ok(StatusResponse {
                         state: IssuanceState::Issued,
                         serial: "0x42".into(),
@@ -4298,6 +4307,16 @@ mod protocol_tests {
         let proc_ord: Value = serde_json::from_slice(&bytes).expect("proc");
         assert_eq!(proc_ord["status"], "processing");
 
+        // Poll 2 hits ambiguous unmapped 401 -> still stays `processing` with Retry-After!
+        let nonce = get_nonce(&ca_router).await;
+        let poll_ord_401 = key.sign_jws_kid(&kid, &ord2_url, Some(&nonce), None);
+        let (status, headers, bytes) = post_jose(&ca_router, path_of(&ord2_url), poll_ord_401).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.contains_key(http::header::RETRY_AFTER));
+        let proc_ord_2: Value = serde_json::from_slice(&bytes).expect("proc2");
+        assert_eq!(proc_ord_2["status"], "processing");
+
+        // Poll 3 succeeds and delivers the logged certificate (`valid`).
         let nonce = get_nonce(&ca_router).await;
         let poll_ord = key.sign_jws_kid(&kid, &ord2_url, Some(&nonce), None);
         let (status, _, bytes) = post_jose(&ca_router, path_of(&ord2_url), poll_ord).await;
@@ -4340,7 +4359,7 @@ mod protocol_tests {
         }
         let perm_router = crate::acme::router(App::new(
             BASE.into(),
-            store,
+            store.clone(),
             Arc::new(PermanentStatusErrorCa),
             mock_http01.clone() as Arc<dyn Http01Client>,
         ));
@@ -4363,5 +4382,94 @@ mod protocol_tests {
         assert_eq!(status, StatusCode::OK);
         let ord3_final: Value = serde_json::from_slice(&bytes).expect("ord3");
         assert_eq!(ord3_final["status"], "invalid");
+
+        // POST to GET-only route returns 405 Method Not Allowed WITHOUT minting Replay-Nonce.
+        let (status, headers, _) = post_jose(&perm_router, "/acme/directory", Vec::new()).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert!(
+            !headers.contains_key("replay-nonce"),
+            "405 response must not mint a Replay-Nonce"
+        );
+
+        // Background `recover_stuck_orders` keeps `processing` on transient CA 503 and
+        // completes issuance on a subsequent tick once the CA recovers.
+        struct RecoveringCa {
+            fail_once: std::sync::atomic::AtomicBool,
+            pem: String,
+        }
+        impl CaClient for RecoveringCa {
+            fn issue<'a>(
+                &'a self,
+                request: IssueRequest,
+            ) -> CaFuture<'a, Result<IssueResponse, CaError>> {
+                let should_fail = self.fail_once.swap(false, Ordering::SeqCst);
+                Box::pin(async move {
+                    if should_fail {
+                        return Err(CaError {
+                            http_status: 503,
+                            problem_type: "urn:arkavo:ca:error:overloaded".into(),
+                            detail: "starting up".into(),
+                        });
+                    }
+                    Ok(IssueResponse {
+                        issuance_id: format!("iss-rec-{}", request.request_id),
+                        state: IssuanceState::Logged,
+                        serial: "0x44".into(),
+                        log_number: Some(1),
+                        index: Some(0),
+                        retry_after: 0,
+                    })
+                })
+            }
+
+            fn status<'a>(
+                &'a self,
+                _request: StatusRequest,
+            ) -> CaFuture<'a, Result<StatusResponse, CaError>> {
+                let pem = self.pem.clone();
+                Box::pin(async move {
+                    Ok(StatusResponse {
+                        state: IssuanceState::Issued,
+                        serial: "0x44".into(),
+                        certificate_pem: Some(pem),
+                        landmark_certificate_pem: None,
+                        not_before: Some(1_700_000_000),
+                        not_after: Some(1_700_600_000),
+                        detail: None,
+                    })
+                })
+            }
+        }
+        let rec_ca = Arc::new(RecoveringCa {
+            fail_once: std::sync::atomic::AtomicBool::new(true),
+            pem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".into(),
+        });
+        let rec_app = App::new(
+            BASE.into(),
+            store.clone(),
+            rec_ca,
+            mock_http01.clone() as Arc<dyn Http01Client>,
+        );
+        let rec_router = crate::acme::router(rec_app.clone());
+        let (ord4_url, ord4_json) = create_order(&rec_router, &key, &kid, "recover.example.test").await;
+        pass_single_http01(&rec_router, &mock_http01, &key, &kid, &ord4_json).await;
+        let csr4 = build_csr("recover.example.test");
+        let ord4_id = id_of(&ord4_url);
+        // Simulate an interrupted finalize: order claimed in `processing` with `issuance_id = NULL`.
+        assert!(matches!(
+            store.claim_finalize(ord4_id, &csr4).expect("claim"),
+            crate::store::ClaimFinalize::Claimed(_)
+        ));
+        // First recovery sweep hits CA 503 -> must remain `processing` (not reverted to `ready`).
+        crate::acme::recover_stuck_orders(&rec_app).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mid = store.order(ord4_id).expect("order").expect("row");
+        assert_eq!(mid.status, "processing");
+        assert!(mid.issuance_id.is_none());
+        // Second recovery sweep succeeds and marks order `valid`.
+        crate::acme::recover_stuck_orders(&rec_app).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let recovered = store.order(ord4_id).expect("order").expect("row");
+        assert_eq!(recovered.status, "valid");
     }
 }

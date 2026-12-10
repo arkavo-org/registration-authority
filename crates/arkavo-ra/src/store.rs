@@ -705,16 +705,17 @@ impl Store {
             if guard.active.spent.contains_key(&id) {
                 return Ok(false);
             }
-            if guard.active.spent.len() >= guard.max_spent {
-                guard.active.spent.retain(|_, exp| *exp > now);
-            }
             guard.active.spent.insert(id, expires);
             guard.active.max_expires = guard.active.max_expires.max(expires);
             if guard.active.spent.len() >= guard.max_spent {
-                let retired = std::mem::replace(&mut guard.active, NonceGeneration::new()?);
-                guard.retired.push_back(retired);
-                while guard.retired.len() > MAX_RETIRED_NONCE_GENS {
-                    guard.retired.pop_front();
+                // Prune expired entries before deciding whether to retire the active key.
+                guard.active.spent.retain(|_, exp| *exp > now);
+                if guard.active.spent.len() >= guard.max_spent {
+                    let retired = std::mem::replace(&mut guard.active, NonceGeneration::new()?);
+                    guard.retired.push_back(retired);
+                    while guard.retired.len() > MAX_RETIRED_NONCE_GENS {
+                        guard.retired.pop_front();
+                    }
                 }
             }
             return Ok(true);
@@ -1095,14 +1096,15 @@ impl Store {
             tx.commit()?;
             return Ok(ClaimChallenge::AlreadyValid(current));
         }
+        if current.authz_status != "pending" || current.order_status != "pending" {
+            tx.commit()?;
+            return Ok(ClaimChallenge::NotPending);
+        }
         if current.challenge_status == "processing" {
             tx.commit()?;
             return Ok(ClaimChallenge::AlreadyProcessing(current));
         }
-        if current.challenge_status != "pending"
-            || current.authz_status != "pending"
-            || current.order_status != "pending"
-        {
+        if current.challenge_status != "pending" {
             tx.commit()?;
             return Ok(ClaimChallenge::NotPending);
         }
@@ -1172,6 +1174,14 @@ impl Store {
             || current.authz_status != "pending"
             || current.order_status != "pending"
         {
+            // Release a `processing` challenge if a sibling challenge or authz
+            // deactivation completed first so it never stays stranded in `processing`.
+            if current.challenge_status == "processing" {
+                tx.execute(
+                    "UPDATE challenges SET status = 'pending' WHERE id = ?1 AND status = 'processing'",
+                    params![view.challenge_id],
+                )?;
+            }
             tx.commit()?;
             return Ok(false);
         }
@@ -1230,6 +1240,10 @@ impl Store {
             params![authz_id, now],
         )?;
         if updated == 1 {
+            tx.execute(
+                "UPDATE challenges SET status = 'pending' WHERE authz_id = ?1 AND status = 'processing'",
+                params![authz_id],
+            )?;
             tx.execute(
                 "UPDATE orders SET status = 'invalid', error_type = ?1, error_detail = 'deactivated' WHERE id = ?2 AND status IN ('pending', 'ready')",
                 params!["urn:ietf:params:acme:error:unauthorized", order_id],
