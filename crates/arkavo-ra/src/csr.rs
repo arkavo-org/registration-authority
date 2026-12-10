@@ -186,13 +186,13 @@ mod tests {
         BasicConstraints as RcBasicConstraints, CertificateParams, DistinguishedName, IsCa,
         KeyPair, KeyUsagePurpose, PKCS_ML_DSA_65,
     };
-    use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
     use x509_cert::attr::{Attribute, Attributes};
     use x509_cert::ext::Extension;
     use x509_cert::ext::pkix::name::GeneralName;
     use x509_cert::ext::pkix::{BasicConstraints, KeyUsage, KeyUsages, SubjectAltName};
     use x509_cert::name::Name;
     use x509_cert::request::{CertReq, CertReqInfo, ExtensionReq, Version};
+    use x509_cert::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
 
     use super::{CsrError, check_csr};
 

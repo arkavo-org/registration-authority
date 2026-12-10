@@ -1,20 +1,17 @@
 //! ACME TLS listener with connection, handshake, and HTTP/1.1 header limits.
 //! Client authentication is not required on this socket.
 
-use std::future::Future;
 use std::io;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arkavo_ca_api::pqtls;
-use axum_server::accept::Accept;
-use axum_server::tls_rustls::RustlsConfig;
+use axum::Router;
 use rustls::{ClientConfig, ServerConfig};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tokio_rustls::TlsAcceptor;
 
 use crate::acme;
 use crate::ca::CaClient;
@@ -76,117 +73,6 @@ pub(crate) fn ca_client_config_from(
     Ok(pqtls::client_config(store, Some((cert, key)))?)
 }
 
-/// Stream wrapper that holds a connection semaphore permit until dropped.
-pub struct PermittedStream<S> {
-    inner: S,
-    _permit: OwnedSemaphorePermit,
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for PermittedStream<S> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for PermittedStream<S> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
-    }
-}
-
-/// Acceptor wrapper enforcing a hard concurrent-connection cap and TLS
-/// handshake timeout so connection floods or Slowloris handshakes cannot
-/// exhaust file descriptors.
-#[derive(Clone)]
-pub struct BoundedAcceptor<A> {
-    inner: A,
-    permits: Arc<Semaphore>,
-    handshake_timeout: Duration,
-}
-
-impl<A> BoundedAcceptor<A> {
-    /// Wraps `inner` with a maximum concurrent connection count and default handshake timeout.
-    pub fn new(inner: A, max_connections: usize) -> Self {
-        Self {
-            inner,
-            permits: Arc::new(Semaphore::new(max_connections)),
-            handshake_timeout: TLS_HANDSHAKE_TIMEOUT,
-        }
-    }
-}
-
-impl<I, S, A> Accept<I, S> for BoundedAcceptor<A>
-where
-    A: Accept<I, S> + Clone + Send + Sync + 'static,
-    A::Stream: Send + Unpin + 'static,
-    A::Service: Send + 'static,
-    A::Future: Send + 'static,
-    I: Send + 'static,
-    S: Send + 'static,
-{
-    type Stream = PermittedStream<A::Stream>;
-    type Service = A::Service;
-    type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>>;
-
-    fn accept(&self, stream: I, service: S) -> Self::Future {
-        let inner = self.inner.clone();
-        let permits = Arc::clone(&self.permits);
-        let timeout = self.handshake_timeout;
-        Box::pin(async move {
-            let Ok(permit) = permits.try_acquire_owned() else {
-                return Err(io::Error::other("connection limit exceeded"));
-            };
-            match tokio::time::timeout(timeout, inner.accept(stream, service)).await {
-                Ok(Ok((tls_stream, svc))) => Ok((
-                    PermittedStream {
-                        inner: tls_stream,
-                        _permit: permit,
-                    },
-                    svc,
-                )),
-                Ok(Err(err)) => Err(err),
-                Err(_) => Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "tls handshake timed out",
-                )),
-            }
-        })
-    }
-}
-
-/// Applies HTTP/1.1-only enforcement and header/buffer limits after acceptor wrapping
-/// (because `axum_server::Server::map` resets `http_version`).
-fn configure_http1_server<A: axum_server::Address, Acc>(
-    server: axum_server::Server<A, Acc>,
-) -> axum_server::Server<A, Acc> {
-    let mut server = server.http1_only();
-    server
-        .http_builder()
-        .http1()
-        .timer(hyper_util::rt::TokioTimer::new())
-        .header_read_timeout(HTTP1_HEADER_READ_TIMEOUT)
-        .keep_alive(true)
-        .max_headers(HTTP1_MAX_HEADERS)
-        .max_buf_size(HTTP1_MAX_BUF_SIZE);
-    server
-}
-
 /// Serves ACME on `listener` until the task stops.
 ///
 /// # Errors
@@ -196,12 +82,68 @@ pub async fn serve(
     tls: Arc<ServerConfig>,
     app: App,
 ) -> std::io::Result<()> {
+    serve_router(listener, tls, acme::router(app)).await
+}
+
+pub(crate) async fn serve_router(
+    listener: std::net::TcpListener,
+    tls: Arc<ServerConfig>,
+    router: Router,
+) -> io::Result<()> {
     listener.set_nonblocking(true)?;
-    let config = RustlsConfig::from_config(tls);
-    let router = acme::router(app);
-    let server = axum_server::from_tcp_rustls(listener, config)?
-        .map(|acceptor| BoundedAcceptor::new(acceptor, MAX_ACME_CONNECTIONS));
-    configure_http1_server(server)
-        .serve(router.into_make_service())
-        .await
+    let listener = TcpListener::from_std(listener)?;
+    let acceptor = TlsAcceptor::from(tls);
+    let permits = Arc::new(Semaphore::new(MAX_ACME_CONNECTIONS));
+    loop {
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(err) if is_transient_accept_error(&err) => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let acceptor = acceptor.clone();
+        let router = router.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let Ok(Ok(tls_stream)) =
+                tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
+            else {
+                return;
+            };
+            let io = hyper_util::rt::TokioIo::new(tls_stream);
+            let service = hyper_util::service::TowerToHyperService::new(router);
+            let mut builder = hyper::server::conn::http1::Builder::new();
+            builder
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(HTTP1_HEADER_READ_TIMEOUT)
+                .keep_alive(true)
+                .max_headers(HTTP1_MAX_HEADERS)
+                .max_buf_size(HTTP1_MAX_BUF_SIZE);
+            let _ = builder.serve_connection(io, service).await;
+        });
+    }
+}
+
+fn is_transient_accept_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+        return true;
+    }
+    false
 }

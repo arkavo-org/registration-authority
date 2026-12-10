@@ -23,8 +23,10 @@ use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use clap::CommandFactory;
-use http::Response;
+use http::{Method, Request, Response, Uri};
 use http_body::Body;
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, BodyWrapper, BytesResponse, ChallengeType,
     Error, HttpClient, Identifier, NewAccount, NewOrder, Order, OrderStatus, RetryPolicy,
@@ -36,7 +38,7 @@ use rcgen::{
 };
 use rcgen::{PKCS_ML_DSA_65, PKCS_ML_DSA_87};
 use rustls::RootCertStore;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -76,8 +78,16 @@ async fn full_order_omitted_and_mtc_profile() {
     )
     .await;
     assert_eq!(downloaded.status(), 200);
-    assert!(downloaded.headers().get_all(http::header::LINK).iter().all(|value|
-        !value.to_str().expect("Link header").contains("acme-optional-alternate")));
+    assert!(
+        downloaded
+            .headers()
+            .get_all(http::header::LINK)
+            .iter()
+            .all(|value| !value
+                .to_str()
+                .expect("Link header")
+                .contains("acme-optional-alternate"))
+    );
 }
 
 #[tokio::test]
@@ -142,12 +152,12 @@ async fn directory_and_revocation_are_mtc_only() {
     let harness = Harness::start(true).await;
     let response = harness
         .http
-        .get(format!("{}/acme/directory", harness.base))
-        .send()
+        .get(&format!("{}/acme/directory", harness.base))
         .await
         .expect("directory");
     assert_eq!(response.status(), 200);
-    let directory: serde_json::Value = response.json().await.expect("directory json");
+    let directory: serde_json::Value =
+        serde_json::from_slice(response.body()).expect("directory json");
     assert!(directory["revokeCert"].is_null());
     assert!(directory["meta"]["profiles"].get("mtc").is_some());
     assert!(directory["meta"]["profiles"].get("x509").is_none());
@@ -167,8 +177,12 @@ async fn directory_and_revocation_are_mtc_only() {
     );
     let revoke_status = harness
         .http
-        .post(format!("{}/acme/revoke-cert", harness.base))
-        .send()
+        .send(
+            Method::POST,
+            &format!("{}/acme/revoke-cert", harness.base),
+            &[],
+            Vec::new(),
+        )
         .await
         .expect("revoke route")
         .status();
@@ -336,7 +350,7 @@ struct Harness {
     server: tokio::task::JoinHandle<()>,
     http01: Option<tokio::task::JoinHandle<()>>,
     fake: Arc<FakeCa>,
-    http: reqwest::Client,
+    http: PqHttpsClient,
     routes: Arc<Routes>,
     _dir: tempfile::TempDir,
 }
@@ -369,13 +383,9 @@ impl Harness {
         let server = tokio::spawn(async move {
             let _ = serve(listener, server_config, app).await;
         });
-        let http = reqwest::Client::builder()
-            .tls_backend_preconfigured(client_config)
-            .redirect(reqwest::redirect::Policy::none())
-            .http1_only()
-            .timeout(Duration::from_secs(20))
-            .build()
-            .expect("http");
+        let http = PqHttpsClient {
+            tls: Arc::new(client_config),
+        };
         let routes = Arc::new(Routes::default());
         let http01 = if http01 {
             Some(spawn_http01(Arc::clone(&routes)).await)
@@ -436,7 +446,7 @@ fn test_tls() -> (Arc<ServerConfig>, ClientConfig) {
 async fn wait_ready(harness: &Harness) {
     let url = format!("{}/acme/directory", harness.base);
     for _ in 0..100 {
-        if let Ok(response) = harness.http.get(&url).send().await
+        if let Ok(response) = harness.http.get(&url).await
             && response.status().is_success()
         {
             return;
@@ -589,16 +599,16 @@ fn order_id(url: &str) -> &str {
 }
 
 async fn signed_empty(
-    http: &reqwest::Client,
+    http: &PqHttpsClient,
     account: &Account,
     creds: &AccountCredentials,
     url: &str,
-) -> reqwest::Response {
+) -> Response<Vec<u8>> {
     let nonce_url = format!(
         "{}/acme/new-nonce",
         url.split("/acme/").next().unwrap_or("")
     );
-    let nonce_response = http.head(&nonce_url).send().await.expect("nonce");
+    let nonce_response = http.head(&nonce_url).await.expect("nonce");
     assert_eq!(nonce_response.status(), 200);
     let nonce = nonce_response
         .headers()
@@ -622,12 +632,13 @@ async fn signed_empty(
         "payload": "",
         "signature": URL_SAFE_NO_PAD.encode(signature.as_ref()),
     });
-    http.post(url)
-        .header(http::header::CONTENT_TYPE, "application/jose+json")
-        .body(serde_json::to_vec(&body).expect("body"))
-        .send()
-        .await
-        .expect("post")
+    http.post(
+        url,
+        "application/jose+json",
+        serde_json::to_vec(&body).expect("body"),
+    )
+    .await
+    .expect("post")
 }
 
 #[derive(Clone)]
@@ -745,8 +756,115 @@ fn http_bytes(status: u16, extra: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
     bytes
 }
 
+#[derive(Clone)]
+struct PqHttpsClient {
+    tls: Arc<ClientConfig>,
+}
+
+impl PqHttpsClient {
+    async fn send(
+        &self,
+        method: Method,
+        url: &str,
+        extra_headers: &[(http::HeaderName, http::HeaderValue)],
+        body: Vec<u8>,
+    ) -> Result<Response<Vec<u8>>, String> {
+        let uri: Uri = url.parse().map_err(|err| format!("uri {url}: {err}"))?;
+        if uri.scheme_str() != Some("https") {
+            return Err(format!("non-https url: {url}"));
+        }
+        let authority = uri
+            .authority()
+            .ok_or_else(|| format!("missing authority: {url}"))?;
+        let raw_host = authority.host();
+        let connect_host = raw_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(raw_host)
+            .to_owned();
+        let port = authority.port_u16().unwrap_or(443);
+        let path_and_query = uri
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str);
+
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path_and_query)
+            .header(http::header::HOST, authority.as_str())
+            .header(http::header::CONNECTION, "close");
+        if !body.is_empty() {
+            builder = builder.header(http::header::CONTENT_LENGTH, body.len());
+        }
+        for (name, value) in extra_headers {
+            builder = builder.header(name.clone(), value.clone());
+        }
+        let request = builder
+            .body(Full::new(bytes::Bytes::from(body)))
+            .map_err(|err| err.to_string())?;
+        let tls = Arc::clone(&self.tls);
+
+        tokio::time::timeout(Duration::from_secs(20), async move {
+            let tcp = TcpStream::connect((connect_host.as_str(), port))
+                .await
+                .map_err(|err| err.to_string())?;
+            let server_name = ServerName::try_from(connect_host).map_err(|err| err.to_string())?;
+            let tls_stream = tokio_rustls::TlsConnector::from(tls)
+                .connect(server_name, tcp)
+                .await
+                .map_err(|err| err.to_string())?;
+            let (mut sender, conn) =
+                hyper::client::conn::http1::handshake(TokioIo::new(tls_stream))
+                    .await
+                    .map_err(|err| err.to_string())?;
+            let conn_task = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let response = match sender.send_request(request).await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    conn_task.abort();
+                    return Err(err.to_string());
+                }
+            };
+            let (parts, body) = response.into_parts();
+            let collected = match body.collect().await {
+                Ok(collected) => collected.to_bytes().to_vec(),
+                Err(err) => {
+                    conn_task.abort();
+                    return Err(err.to_string());
+                }
+            };
+            conn_task.abort();
+            Ok(Response::from_parts(parts, collected))
+        })
+        .await
+        .map_err(|_| format!("timeout: {url}"))?
+    }
+
+    async fn get(&self, url: &str) -> Result<Response<Vec<u8>>, String> {
+        self.send(Method::GET, url, &[], Vec::new()).await
+    }
+
+    async fn head(&self, url: &str) -> Result<Response<Vec<u8>>, String> {
+        self.send(Method::HEAD, url, &[], Vec::new()).await
+    }
+
+    async fn post(
+        &self,
+        url: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> Result<Response<Vec<u8>>, String> {
+        let headers = [(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_str(content_type).map_err(|err| err.to_string())?,
+        )];
+        self.send(Method::POST, url, &headers, body).await
+    }
+}
+
 struct PqHttp {
-    client: reqwest::Client,
+    client: PqHttpsClient,
 }
 
 impl HttpClient for PqHttp {
@@ -763,40 +881,27 @@ impl HttpClient for PqHttp {
                 Poll::Ready(Some(Ok(frame))) => frame.into_data().unwrap_or_default(),
                 _ => bytes::Bytes::new(),
             };
-            let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
-                .map_err(|err| Error::Other(Box::new(err)))?;
-            let mut builder = client.request(method, parts.uri.to_string());
+            let mut extra = Vec::new();
             for (name, value) in &parts.headers {
                 if name == http::header::HOST
                     || name == http::header::CONTENT_LENGTH
                     || name == http::header::TRANSFER_ENCODING
+                    || name == http::header::CONNECTION
                 {
                     continue;
                 }
-                if let Ok(header) = http::HeaderValue::from_bytes(value.as_bytes()) {
-                    builder = builder.header(name.clone(), header);
-                }
+                extra.push((name.clone(), value.clone()));
             }
-            let response = builder
-                .body(bytes.to_vec())
-                .send()
+            let response = client
+                .send(parts.method, &parts.uri.to_string(), &extra, bytes.to_vec())
                 .await
-                .map_err(|err| Error::Other(Box::new(err)))?;
-            let status = response.status();
-            let headers = response.headers().clone();
-            let payload = response
-                .bytes()
-                .await
-                .map_err(|err| Error::Other(Box::new(err)))?;
-            let mut out = Response::builder().status(status.as_u16());
-            for (name, value) in headers.iter() {
-                if let Ok(header) = http::HeaderValue::from_bytes(value.as_bytes()) {
-                    out = out.header(name.clone(), header);
-                }
+                .map_err(|err| Error::Other(Box::new(std::io::Error::other(err))))?;
+            let (resp_parts, payload) = response.into_parts();
+            let mut out = Response::builder().status(resp_parts.status);
+            for (name, value) in &resp_parts.headers {
+                out = out.header(name.clone(), value.clone());
             }
-            let response = out
-                .body(BodyWrapper::from(payload.to_vec()))
-                .map_err(Error::Http)?;
+            let response = out.body(BodyWrapper::from(payload)).map_err(Error::Http)?;
             Ok(BytesResponse::from(response))
         })
     }
@@ -904,6 +1009,7 @@ mod protocol_tests {
         IssuanceState, IssueRequest, IssueResponse, MlDsaKey, MlDsaLevel, StatusRequest,
         StatusResponse,
     };
+    use aws_lc_rs::digest::{SHA256, digest};
     use aws_lc_rs::rand::SystemRandom;
     use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
     use axum::Router;
@@ -915,7 +1021,6 @@ mod protocol_tests {
         PKCS_ML_DSA_65,
     };
     use serde_json::{Value, json};
-    use sha2::{Digest, Sha256};
     use tower::ServiceExt;
 
     use super::test_tls;
@@ -984,7 +1089,7 @@ mod protocol_tests {
                     )
                 }
             };
-            URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.as_bytes()))
+            URL_SAFE_NO_PAD.encode(digest(&SHA256, canonical.as_bytes()).as_ref())
         }
 
         fn sign(&self, input: &[u8]) -> Vec<u8> {
@@ -1009,7 +1114,13 @@ mod protocol_tests {
             self.encode_jws(Value::Object(hdr), payload)
         }
 
-        fn sign_jws_kid(&self, kid: &str, url: &str, nonce: Option<&str>, payload: Option<&Value>) -> Vec<u8> {
+        fn sign_jws_kid(
+            &self,
+            kid: &str,
+            url: &str,
+            nonce: Option<&str>,
+            payload: Option<&Value>,
+        ) -> Vec<u8> {
             let mut hdr = serde_json::Map::new();
             hdr.insert("alg".into(), json!(self.alg()));
             hdr.insert("kid".into(), json!(kid));
@@ -1115,7 +1226,11 @@ mod protocol_tests {
             .to_string()
     }
 
-    async fn post_jose(router: &Router, path: &str, body: Vec<u8>) -> (StatusCode, http::HeaderMap, Vec<u8>) {
+    async fn post_jose(
+        router: &Router,
+        path: &str,
+        body: Vec<u8>,
+    ) -> (StatusCode, http::HeaderMap, Vec<u8>) {
         let resp = router
             .clone()
             .oneshot(
@@ -1165,7 +1280,12 @@ mod protocol_tests {
             .to_string()
     }
 
-    async fn create_order(router: &Router, key: &TestKey, kid: &str, domain: &str) -> (String, Value) {
+    async fn create_order(
+        router: &Router,
+        key: &TestKey,
+        kid: &str,
+        domain: &str,
+    ) -> (String, Value) {
         let nonce = get_nonce(router).await;
         let body = key.sign_jws_kid(
             kid,
@@ -1242,8 +1362,7 @@ mod protocol_tests {
 
         let key1 = TestKey::mldsa(MlDsaLevel::L65);
         let kid = create_account(&router, &key1).await;
-        let (order_url, order_json) =
-            create_order(&router, &key1, &kid, "akp.example.test").await;
+        let (order_url, order_json) = create_order(&router, &key1, &kid, "akp.example.test").await;
         pass_single_http01(&router, &mock_http01, &key1, &kid, &order_json).await;
 
         // Rotate account key from ML-DSA-65 AKP to ML-DSA-87 AKP per RFC 8555 §7.3.5.
@@ -1437,7 +1556,12 @@ mod protocol_tests {
 
         // Deactivate account.
         let nonce = get_nonce(&router).await;
-        let body = key.sign_jws_kid(&kid, &kid, Some(&nonce), Some(&json!({ "status": "deactivated" })));
+        let body = key.sign_jws_kid(
+            &kid,
+            &kid,
+            Some(&nonce),
+            Some(&json!({ "status": "deactivated" })),
+        );
         let (status, _, bytes) = post_jose(&router, path_of(&kid), body).await;
         assert_eq!(status, StatusCode::OK);
         let acct: Value = serde_json::from_slice(&bytes).expect("acct");
@@ -1539,7 +1663,8 @@ mod protocol_tests {
 
         // 3. Valid authz whose expiry passes before finalize rejects finalize.
         let (_ord3_url, ord3_json) = create_order(&router, &key, &kid, "exp3.example.test").await;
-        let (authz3_url, _) = pass_single_http01(&router, &mock_http01, &key, &kid, &ord3_json).await;
+        let (authz3_url, _) =
+            pass_single_http01(&router, &mock_http01, &key, &kid, &ord3_json).await;
         store
             .set_authz_expires_for_test(id_of(&authz3_url), 1)
             .expect("expire authz3");
@@ -1875,7 +2000,10 @@ mod protocol_tests {
         fn new() -> Self {
             Self {
                 calls: AtomicUsize::new(0),
-                pem: arkavo_ca_api::keys::pem_encode("CERTIFICATE", &[0x30, 0x03, 0x02, 0x01, 0x01]),
+                pem: arkavo_ca_api::keys::pem_encode(
+                    "CERTIFICATE",
+                    &[0x30, 0x03, 0x02, 0x01, 0x01],
+                ),
             }
         }
     }
@@ -1986,7 +2114,6 @@ mod protocol_tests {
         std_listener.set_nonblocking(true).expect("nonblock");
         let port = std_listener.local_addr().expect("addr").port();
         let (server_tls, client_tls) = test_tls();
-        let tls_cfg = axum_server::tls_rustls::RustlsConfig::from_config(server_tls);
         let big_router = axum::Router::new().route(
             "/v1/issue/status",
             axum::routing::post(|| async {
@@ -1995,11 +2122,7 @@ mod protocol_tests {
             }),
         );
         let srv = tokio::spawn(async move {
-            let _ = axum_server::from_tcp_rustls(std_listener, tls_cfg)
-                .expect("tls")
-                .http1_only()
-                .serve(big_router.into_make_service())
-                .await;
+            let _ = crate::serve::serve_router(std_listener, server_tls, big_router).await;
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
 

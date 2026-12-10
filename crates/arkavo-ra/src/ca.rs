@@ -7,6 +7,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
 use std::time::Duration;
@@ -16,11 +17,19 @@ use arkavo_ca_api::{
     COSE_SIGN1_MEDIA_TYPE, IssueRequest, IssueResponse, MlDsaKey, MlDsaLevel, Operation, Problem,
     StatusRequest, StatusResponse,
 };
+use bytes::Bytes;
+use http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST};
+use http::{Method, Request};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
 use rustls::ClientConfig;
+use rustls_pki_types::ServerName;
 use serde::de::DeserializeOwned;
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 
 use crate::error::RaError;
-use crate::util::{sha256_hex, try_unix_now, validate_https_base_url};
+use crate::util::{ValidatedHttpsUrl, parse_https_base_url, sha256_hex, try_unix_now};
 
 /// Boxed send future used by [`CaClient`] so the trait is object-safe.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -28,6 +37,8 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 const ISS: &str = "ra-1";
 const AUD: &str = "oid/1.3.6.1.4.1.32473.1001";
 const MAX_CA_RESPONSE_BYTES: usize = 1024 * 1024;
+const CA_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const HTTP1_CLIENT_MAX_BUF_SIZE: usize = 64 * 1024;
 
 /// A CA call failed.
 #[derive(Clone, Debug)]
@@ -103,32 +114,29 @@ pub fn body_sha256(body: &serde_json::Value) -> Result<String, CaError> {
     Ok(sha256_hex(&bytes))
 }
 
-/// HTTPS client for the CA restricted API.
+/// HTTPS HTTP/1.1 client for the CA restricted API.
 pub struct HttpCa {
-    base: String,
+    base: ValidatedHttpsUrl,
     key: MlDsaKey,
-    http: reqwest::Client,
+    tls: Arc<ClientConfig>,
 }
 
 impl HttpCa {
     /// Builds a client that presents `tls` and signs with `key`.
     ///
     /// # Errors
-    /// Returns an error when `base` is not a clean `https://` URL, `key` is not
-    /// ML-DSA-87, or the HTTP client cannot be built.
+    /// Returns an error when `base` is not a clean `https://` URL or `key` is not
+    /// ML-DSA-87.
     pub fn new(base: String, key: MlDsaKey, tls: ClientConfig) -> Result<Self, RaError> {
-        let base = validate_https_base_url(&base, "ca_base")?;
+        let base = parse_https_base_url(&base, "ca_base")?;
         if key.level() != MlDsaLevel::L87 {
             return Err(RaError::Config("RA COSE key must be ML-DSA-87".into()));
         }
-        let http = reqwest::Client::builder()
-            .tls_backend_preconfigured(tls)
-            .redirect(reqwest::redirect::Policy::none())
-            .http1_only()
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|err| RaError::Http(err.to_string()))?;
-        Ok(Self { base, key, http })
+        Ok(Self {
+            base,
+            key,
+            tls: Arc::new(tls),
+        })
     }
 
     async fn post_value<T: DeserializeOwned>(
@@ -140,17 +148,77 @@ impl HttpCa {
         let now = try_unix_now().ok_or_else(|| CaError::transport("system clock unavailable"))?;
         let cose = sign_request(&self.key, ISS, AUD, op, body, now)
             .map_err(|err| CaError::transport(err.to_string()))?;
-        let url = format!("{}{path}", self.base);
-        let mut response = self
-            .http
-            .post(url)
-            .header(reqwest::header::CONTENT_TYPE, COSE_SIGN1_MEDIA_TYPE)
-            .body(cose)
-            .send()
-            .await
+        let target = format!("{}{path}", self.base.base_path);
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(&target)
+            .header(HOST, &self.base.host_header)
+            .header(CONNECTION, "close")
+            .header(CONTENT_TYPE, COSE_SIGN1_MEDIA_TYPE)
+            .header(CONTENT_LENGTH, cose.len())
+            .body(Full::new(Bytes::from(cose)))
             .map_err(|err| CaError::transport(err.to_string()))?;
-        let status = response.status().as_u16();
-        let bytes = read_capped_body(&mut response, MAX_CA_RESPONSE_BYTES).await?;
+
+        let (status, bytes) = tokio::time::timeout(CA_REQUEST_TIMEOUT, async {
+            let tcp = TcpStream::connect((self.base.connect_host.as_str(), self.base.port))
+                .await
+                .map_err(|err| CaError::transport(err.to_string()))?;
+            let server_name = ServerName::try_from(self.base.connect_host.clone())
+                .map_err(|err| CaError::transport(err.to_string()))?;
+            let tls_stream = TlsConnector::from(Arc::clone(&self.tls))
+                .connect(server_name, tcp)
+                .await
+                .map_err(|err| CaError::transport(err.to_string()))?;
+            let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
+                .max_buf_size(HTTP1_CLIENT_MAX_BUF_SIZE)
+                .handshake(TokioIo::new(tls_stream))
+                .await
+                .map_err(|err| CaError::transport(err.to_string()))?;
+            let conn_task = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let response = match sender.send_request(request).await {
+                Ok(response) => response,
+                Err(err) => {
+                    conn_task.abort();
+                    return Err(CaError::transport(err.to_string()));
+                }
+            };
+            let status = response.status().as_u16();
+            if let Some(len) = response
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                && len > MAX_CA_RESPONSE_BYTES as u64
+            {
+                conn_task.abort();
+                return Err(CaError::transport("CA response too large"));
+            }
+            let mut body = response.into_body();
+            let mut bytes = Vec::new();
+            while let Some(frame) = body.frame().await {
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        conn_task.abort();
+                        return Err(CaError::transport(err.to_string()));
+                    }
+                };
+                if let Ok(data) = frame.into_data() {
+                    if bytes.len().saturating_add(data.len()) > MAX_CA_RESPONSE_BYTES {
+                        conn_task.abort();
+                        return Err(CaError::transport("CA response too large"));
+                    }
+                    bytes.extend_from_slice(&data);
+                }
+            }
+            conn_task.abort();
+            Ok((status, bytes))
+        })
+        .await
+        .map_err(|_| CaError::transport("CA request timed out"))??;
+
         if status >= 400 {
             if let Ok(problem) = serde_json::from_slice::<Problem>(&bytes) {
                 return Err(CaError::from_problem(status, &problem));
@@ -163,30 +231,6 @@ impl HttpCa {
         }
         serde_json::from_slice(&bytes).map_err(|_| CaError::transport("CA response"))
     }
-}
-
-async fn read_capped_body(
-    response: &mut reqwest::Response,
-    limit: usize,
-) -> Result<Vec<u8>, CaError> {
-    if response
-        .content_length()
-        .is_some_and(|len| len > limit as u64)
-    {
-        return Err(CaError::transport("CA response too large"));
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|err| CaError::transport(err.to_string()))?
-    {
-        if bytes.len().saturating_add(chunk.len()) > limit {
-            return Err(CaError::transport("CA response too large"));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
 }
 
 impl CaClient for HttpCa {

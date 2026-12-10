@@ -1156,13 +1156,22 @@ fn random_token() -> Result<String, StoreError> {
 }
 
 fn new_id() -> Result<String, StoreError> {
+    use std::fmt::Write as _;
+
     let mut bytes = [0u8; 16];
     SystemRandom::new()
         .fill(&mut bytes)
         .map_err(|_| StoreError::Rng)?;
-    Ok(uuid::Builder::from_random_bytes(bytes)
-        .into_uuid()
-        .to_string())
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut out = String::with_capacity(36);
+    for (idx, byte) in bytes.iter().enumerate() {
+        if matches!(idx, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        let _ = write!(out, "{byte:02x}");
+    }
+    Ok(out)
 }
 
 fn opt_i64(value: Option<u64>) -> Option<i64> {
