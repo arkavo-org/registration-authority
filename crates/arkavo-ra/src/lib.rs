@@ -1,33 +1,48 @@
-//! ACME registration authority (RFC 8555, `http-01` only).
+//! ACME registration authority (`RFC 8555`, `RFC 9773`, `RFC 8737`, `PLANTS-09` §9.2).
 //!
 //! The RA holds accounts, orders, authorizations, and its own ML-DSA-87 COSE
 //! service key. It never loads a CA cosigner, issuer, log-operator, or mirror key.
 
 mod acme;
+mod ari;
 mod ca;
 mod cli;
 mod csr;
+mod dns01;
 mod error;
 mod http01;
 mod jws;
+mod mpic;
 mod names;
 mod serve;
 mod store;
+mod tai;
+mod tls_alpn01;
 mod util;
 
 use arkavo_ca_api::{MlDsaKey, MlDsaLevel, MlDsaPublicKey, pqtls};
 use der::{Decode, Encode};
 use rustls_pki_types::CertificateDer;
 
+pub use ari::{AriCertId, AriNotice, AriPolicy};
 pub use ca::{CaClient, CaError, HttpCa};
 pub use cli::Cli;
+pub use dns01::{Dns01Error, Dns01Resolver, MapDns01Resolver, UdpTcpDnsResolver};
 pub use error::RaError;
 pub use http01::{
     Http01Client, Http01Error, MapResolver, OverrideResolver, ResolveName, SystemResolver,
     TcpHttp01,
 };
+pub use mpic::{
+    CorroborationOutcome, CorroborationRequest, Corroborator, MIN_PUBLIC_MPIC_QUORUM,
+    PqMtlsCorroborator,
+};
 pub use serve::{App, MAX_ACME_CONNECTIONS, serve};
-pub use store::{Store, StoreError};
+pub use store::{ChallengeSummary, IssuedCertRow, Store, StoreError};
+pub use tai::{
+    CertificateProperty, CertificatePropertyList, TaiError, TrustAnchorId, TrustAnchorIdPattern,
+};
+pub use tls_alpn01::{TcpTlsAlpn01, TlsAlpn01Client, TlsAlpn01Error};
 
 #[cfg(test)]
 mod tests;
@@ -67,14 +82,49 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
     let server_key = pqtls::load_private_key(&cli.server_key)?;
     let client_key = pqtls::load_private_key(&cli.client_key)?;
     let server_tls = serve::server_config_from(server_chain, server_key)?;
-    let ca_tls = serve::ca_client_config_from(&ca_server_roots, client_chain, client_key)?;
+    let ca_tls = serve::ca_client_config_from(
+        &ca_server_roots,
+        client_chain.clone(),
+        client_key.clone_key(),
+    )?;
 
+    let ca_trust_anchor_id = TrustAnchorId::from_dotted(&cli.ca_trust_anchor_id)
+        .map_err(|_| RaError::Config("invalid ca_trust_anchor_id".into()))?;
+    let ari_policy = match &cli.ari_notices {
+        Some(path) => AriPolicy::from_json_file(path)?,
+        None => AriPolicy::default(),
+    };
+    let resolves = parse_resolves(&cli.resolve)?;
     let ca = std::sync::Arc::new(HttpCa::new(ca_base, cose, ca_tls)?);
     let store = Store::open(&cli.sqlite)?;
-    let http01 = std::sync::Arc::new(TcpHttp01::new(OverrideResolver::new(parse_resolves(
-        &cli.resolve,
-    )?)));
-    let app = App::new(external_base, store, ca, http01);
+    let http01 = std::sync::Arc::new(TcpHttp01::new(OverrideResolver::new(resolves.clone())));
+    let tls_alpn01 = std::sync::Arc::new(TcpTlsAlpn01::new(OverrideResolver::new(resolves)));
+    let dns01 = std::sync::Arc::new(if cli.dns_resolver.is_empty() {
+        UdpTcpDnsResolver::from_system_resolv_conf(cli.require_dnssec_ad)
+    } else {
+        UdpTcpDnsResolver::new(cli.dns_resolver, cli.require_dnssec_ad)
+    });
+    let mut app = App::new(external_base, store, ca, http01)
+        .with_dns01(dns01)
+        .with_tls_alpn01(tls_alpn01)
+        .with_require_pq_account_jws(cli.require_pq_account_jws)
+        .with_ca_trust_anchor_id(ca_trust_anchor_id)
+        .with_ari_policy(ari_policy);
+
+    if !cli.mpic_vantage.is_empty() {
+        let quorum = cli.mpic_quorum.unwrap_or(cli.mpic_vantage.len());
+        let mpic_roots = match &cli.mpic_root {
+            Some(path) => pqtls::load_certs(path)?,
+            None => ca_server_roots,
+        };
+        let mpic_tls = serve::ca_client_config_from(&mpic_roots, client_chain, client_key)?;
+        let corroborator = PqMtlsCorroborator::new(&cli.mpic_vantage, quorum, mpic_tls)?;
+        app = app.with_corroborator(std::sync::Arc::new(corroborator));
+    } else if cli.mpic_quorum.is_some() {
+        return Err(RaError::Config(
+            "mpic_quorum requires at least one --mpic-vantage".into(),
+        ));
+    }
     let listener = std::net::TcpListener::bind(cli.listen)?;
     tokio::select! {
         result = serve(listener, server_tls, app) => result?,

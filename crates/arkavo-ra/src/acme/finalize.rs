@@ -37,9 +37,10 @@ pub(crate) async fn refresh(app: &App, order: &OrderRow) -> Result<Response, Acm
     let Some(issuance_id) = order.issuance_id.clone() else {
         // A finalize call has claimed this order and is currently submitting to the CA.
         let mut response = json::order_response(app, order, StatusCode::OK, false)?;
-        response
-            .headers_mut()
-            .insert(http::header::RETRY_AFTER, http::HeaderValue::from_static("1"));
+        response.headers_mut().insert(
+            http::header::RETRY_AFTER,
+            http::HeaderValue::from_static("1"),
+        );
         return Ok(response);
     };
     poll_status(app, &order.id, &issuance_id).await
@@ -156,7 +157,7 @@ fn build_issue(
             kind: "dns".to_string(),
             value: name.value.clone(),
             validation: Validation {
-                method: "http-01".to_string(),
+                method: name.method.clone(),
                 validated_at: u64::try_from(name.validated_at).unwrap_or(0),
             },
         });
@@ -329,6 +330,8 @@ fn issued(
     let Some(pem) = status.certificate_pem else {
         return Ok(None);
     };
+    let ari_id =
+        crate::ari::extract_cert_ari_id(&pem, app.ca_trust_anchor_id.as_bytes(), &status.serial);
     app.store
         .set_valid(
             order_id,
@@ -336,6 +339,7 @@ fn issued(
             &status.serial,
             status.not_before,
             status.not_after,
+            ari_id.as_ref(),
         )
         .map_err(auth::store_problem)?;
     let order = reload(app, order_id)?;
@@ -440,9 +444,7 @@ fn classify(err: &CaError) -> CaClass {
         CaClass::Conflict
     } else if blob.contains("validation-stale") {
         CaClass::ValidationStale
-    } else if blob.contains("pop-failed")
-        || blob.contains("lint")
-        || blob.contains("forbidden-key")
+    } else if blob.contains("pop-failed") || blob.contains("lint") || blob.contains("forbidden-key")
     {
         CaClass::BadCsr
     } else if blob.contains("caa-unsupported")

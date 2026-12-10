@@ -220,7 +220,10 @@ async fn router_directory_is_mtc_only_without_revoke_or_x509() {
     let directory: serde_json::Value = serde_json::from_slice(&bytes).expect("dir json");
     assert!(directory["revokeCert"].is_null());
     assert!(directory["newAuthz"].is_null());
-    assert!(directory["renewalInfo"].is_null());
+    assert_eq!(
+        directory["renewalInfo"],
+        "https://ra.example.test/acme/renewal-info"
+    );
     assert_eq!(
         directory["meta"]["profiles"],
         serde_json::json!({ "mtc": "https://ra.example.test/acme/profile/mtc" })
@@ -1776,6 +1779,11 @@ mod protocol_tests {
             err["type"],
             "urn:ietf:params:acme:error:badSignatureAlgorithm"
         );
+        // RFC 8555 §6.2: the problem lists the accepted algorithms.
+        assert_eq!(
+            err["algorithms"],
+            json!(["ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "ES256"])
+        );
 
         // Private JWK member ("d") rejected with badPublicKey.
         let nonce = get_nonce(&router).await;
@@ -2141,5 +2149,1314 @@ mod protocol_tests {
             "expected too large, got: {}",
             err.detail
         );
+    }
+
+    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = content.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else if len <= 0xff {
+            out.push(0x81);
+            out.push(len as u8);
+        } else {
+            out.push(0x82);
+            out.push((len >> 8) as u8);
+            out.push((len & 0xff) as u8);
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    /// Builds a minimal valid X.509 v3 certificate carrying an MTC-style
+    /// `id-rdna-trustAnchorID` issuer DN, non-critical `AuthorityKeyIdentifier`,
+    /// and caller-supplied positive `serial_u64` (encoded as minimal DER INTEGER).
+    fn build_x509_with_aki_and_serial(ca_id_bytes: &[u8], serial_u64: u64, domain: &str) -> String {
+        use der::asn1::{Any, BitString, Ia5String, OctetString, Uint};
+        use der::oid::{AssociatedOid, ObjectIdentifier};
+        use der::{Decode, Encode, Tag};
+        use x509_cert::attr::AttributeTypeAndValue;
+        use x509_cert::ext::Extension;
+        use x509_cert::ext::pkix::name::GeneralName;
+        use x509_cert::ext::pkix::{AuthorityKeyIdentifier, SubjectAltName};
+        use x509_cert::name::{Name, RdnSequence, RelativeDistinguishedName};
+        use x509_cert::time::{Time, Validity};
+
+        let key = MlDsaKey::generate(MlDsaLevel::L65).expect("sub key");
+        let spki_der = key.public_key().spki_der();
+        let sig_alg_der = MlDsaLevel::L65.algorithm_identifier_der();
+
+        let mut rdn = RelativeDistinguishedName::default();
+        rdn.insert(AttributeTypeAndValue {
+            oid: ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.25.3"),
+            value: Any::new(Tag::RelativeOid, ca_id_bytes.to_vec()).expect("rel oid"),
+        })
+        .expect("rdn insert");
+        let mut rdns = RdnSequence::default();
+        rdns.push(rdn);
+        let issuer_der = rdns.to_der().expect("issuer der");
+
+        let serial_be = serial_u64.to_be_bytes();
+        let first = serial_be.iter().position(|&b| b != 0).unwrap_or(7);
+        let serial_der = Uint::new(&serial_be[first..])
+            .expect("serial uint")
+            .to_der()
+            .expect("uint der");
+
+        let san = SubjectAltName(vec![GeneralName::DnsName(
+            Ia5String::new(domain).expect("ia5"),
+        )]);
+        let aki = AuthorityKeyIdentifier {
+            key_identifier: Some(OctetString::new(ca_id_bytes).expect("aki octets")),
+            authority_cert_issuer: None,
+            authority_cert_serial_number: None,
+        };
+        let exts = vec![
+            Extension {
+                extn_id: SubjectAltName::OID,
+                critical: true,
+                extn_value: OctetString::new(san.to_der().expect("san der")).expect("san oct"),
+            },
+            Extension {
+                extn_id: AuthorityKeyIdentifier::OID,
+                critical: false,
+                extn_value: OctetString::new(aki.to_der().expect("aki der")).expect("aki oct"),
+            },
+        ];
+        let mut exts_body = Vec::new();
+        for ext in &exts {
+            exts_body.extend_from_slice(&ext.to_der().expect("ext der"));
+        }
+        let exts_seq = der_tlv(0x30, &exts_body);
+
+        let nb = der::DateTime::from_unix_duration(Duration::from_secs(1_797_000_000)).expect("nb");
+        let na = der::DateTime::from_unix_duration(Duration::from_secs(1_797_000_000 + 604_799))
+            .expect("na");
+        let validity_der =
+            Validity::<x509_cert::certificate::Rfc5280>::new(Time::from(nb), Time::from(na))
+                .to_der()
+                .expect("validity der");
+        let subject_der = Name::default().to_der().expect("subject der");
+
+        let mut tbs_body = Vec::new();
+        // version [0] EXPLICIT INTEGER 2 (v3)
+        tbs_body.extend_from_slice(&[0xa0, 0x03, 0x02, 0x01, 0x02]);
+        tbs_body.extend_from_slice(&serial_der);
+        tbs_body.extend_from_slice(&sig_alg_der);
+        tbs_body.extend_from_slice(&issuer_der);
+        tbs_body.extend_from_slice(&validity_der);
+        tbs_body.extend_from_slice(&subject_der);
+        tbs_body.extend_from_slice(&spki_der);
+        // extensions [3] EXPLICIT SEQUENCE OF Extension
+        tbs_body.extend_from_slice(&der_tlv(0xa3, &exts_seq));
+        let tbs_der = der_tlv(0x30, &tbs_body);
+
+        let sig = key.sign(&tbs_der).expect("sign");
+        let sig_bitstring = BitString::from_bytes(&sig)
+            .expect("bitstring")
+            .to_der()
+            .expect("sig der");
+        let mut cert_body = Vec::new();
+        cert_body.extend_from_slice(&tbs_der);
+        cert_body.extend_from_slice(&sig_alg_der);
+        cert_body.extend_from_slice(&sig_bitstring);
+        let cert_der = der_tlv(0x30, &cert_body);
+        // Sanity check that x509_cert parses our synthetic certificate cleanly.
+        assert!(x509_cert::Certificate::from_der(&cert_der).is_ok());
+        arkavo_ca_api::keys::pem_encode("CERTIFICATE", &cert_der)
+    }
+
+    struct DynamicCa {
+        entries: Mutex<HashMap<String, (u64, String)>>,
+        next_serials: Mutex<Vec<u64>>,
+        ca_id_bytes: Vec<u8>,
+    }
+
+    impl DynamicCa {
+        fn new(ca_id_bytes: Vec<u8>, serials: Vec<u64>) -> Self {
+            Self {
+                entries: Mutex::new(HashMap::new()),
+                next_serials: Mutex::new(serials),
+                ca_id_bytes,
+            }
+        }
+    }
+
+    impl CaClient for DynamicCa {
+        fn issue<'a>(
+            &'a self,
+            request: IssueRequest,
+        ) -> CaFuture<'a, Result<IssueResponse, CaError>> {
+            let serial = self.next_serials.lock().expect("lock").remove(0);
+            let domain = request
+                .identifiers
+                .first()
+                .map_or("mtc.example.test", |i| i.value.as_str())
+                .to_owned();
+            let pem = build_x509_with_aki_and_serial(&self.ca_id_bytes, serial, &domain);
+            let issuance_id = format!("iss-{}", request.request_id);
+            self.entries
+                .lock()
+                .expect("lock")
+                .insert(issuance_id.clone(), (serial, pem));
+            Box::pin(async move {
+                Ok(IssueResponse {
+                    issuance_id,
+                    state: IssuanceState::Logged,
+                    serial: arkavo_ca_api::format_serial(serial),
+                    log_number: Some(1),
+                    index: Some(0),
+                    retry_after: 0,
+                })
+            })
+        }
+
+        fn status<'a>(
+            &'a self,
+            request: StatusRequest,
+        ) -> CaFuture<'a, Result<StatusResponse, CaError>> {
+            let (serial, pem) = self
+                .entries
+                .lock()
+                .expect("lock")
+                .get(&request.issuance_id)
+                .cloned()
+                .expect("issuance");
+            Box::pin(async move {
+                Ok(StatusResponse {
+                    state: IssuanceState::Issued,
+                    serial: arkavo_ca_api::format_serial(serial),
+                    certificate_pem: Some(pem),
+                    landmark_certificate_pem: None,
+                    not_before: Some(1_797_000_000),
+                    not_after: Some(1_797_000_000 + 604_799),
+                    detail: None,
+                })
+            })
+        }
+    }
+
+    async fn get_unauth(router: &Router, path: &str) -> (StatusCode, http::HeaderMap, Vec<u8>) {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(path)
+                    .body(axum::body::Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body")
+            .to_vec();
+        (status, headers, bytes)
+    }
+
+    async fn post_jose_with_accept(
+        router: &Router,
+        path: &str,
+        body: Vec<u8>,
+        accept: Option<&str>,
+    ) -> (StatusCode, http::HeaderMap, Vec<u8>) {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header(http::header::CONTENT_TYPE, "application/jose+json");
+        if let Some(accept) = accept {
+            builder = builder.header(http::header::ACCEPT, accept);
+        }
+        let resp = router
+            .clone()
+            .oneshot(builder.body(axum::body::Body::from(body)).expect("req"))
+            .await
+            .expect("resp");
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body")
+            .to_vec();
+        (status, headers, bytes)
+    }
+
+    #[tokio::test]
+    async fn ari_renewal_info_and_replaces_workflow() {
+        let ca_aki = vec![0x81, 0xfd, 0x59, 0x87, 0x69];
+        let serial_log1: u64 = (1u64 << 48) | 42;
+        let serial_high: u64 = (32_768u64 << 48) | 9; // MSB=1 -> 0x00 prefixed DER INTEGER
+        let serial_replacement: u64 = (1u64 << 48) | 43;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(&dir.path().join("ra.db")).expect("store");
+        let ca = Arc::new(DynamicCa::new(
+            ca_aki.clone(),
+            vec![serial_log1, serial_high, serial_replacement],
+        ));
+        let mock_http01 = Arc::new(MockHttp01::new());
+        let ari_policy = crate::AriPolicy {
+            notices: vec![crate::AriNotice {
+                serial_start: u128::from(serial_high),
+                serial_end: u128::from(serial_high) + 1,
+                issuer_aki: Some(ca_aki.clone()),
+                explanation_url: Some("https://ca.example.test/incidents/high-bit".into()),
+            }],
+            ..crate::AriPolicy::default()
+        };
+        let app = App::new(
+            BASE.into(),
+            store.clone(),
+            ca as Arc<dyn CaClient>,
+            mock_http01.clone() as Arc<dyn Http01Client>,
+        )
+        .with_ari_policy(ari_policy);
+        let router = crate::acme::router(app);
+
+        let key1 = TestKey::es256();
+        let kid1 = create_account(&router, &key1).await;
+        let key2 = TestKey::es256();
+        let kid2 = create_account(&router, &key2).await;
+
+        // Issue cert 1 (7-byte log-1 serial) and cert 2 (9-byte 0x00-prefixed high-bit serial).
+        for domain in ["ari1.example.test", "ari2.example.test"] {
+            let (_ord_url, ord_json) = create_order(&router, &key1, &kid1, domain).await;
+            pass_single_http01(&router, &mock_http01, &key1, &kid1, &ord_json).await;
+            let fin_url = ord_json["finalize"].as_str().expect("fin");
+            let csr = build_csr(domain);
+            let nonce = get_nonce(&router).await;
+            let body = key1.sign_jws_kid(
+                &kid1,
+                fin_url,
+                Some(&nonce),
+                Some(&json!({ "csr": URL_SAFE_NO_PAD.encode(&csr) })),
+            );
+            let (status, _, bytes) = post_jose(&router, path_of(fin_url), body).await;
+            assert_eq!(status, StatusCode::OK);
+            let fin: Value = serde_json::from_slice(&bytes).expect("fin");
+            assert_eq!(fin["status"], "valid");
+        }
+
+        // Cert 1: 7-byte DER serial value octets (MSB = 0).
+        let cert_id_1 = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(&ca_aki),
+            URL_SAFE_NO_PAD.encode([0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2a])
+        );
+        let (status, headers, bytes) =
+            get_unauth(&router, &format!("/acme/renewal-info/{cert_id_1}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert!(headers.get(http::header::RETRY_AFTER).is_some());
+        assert_eq!(
+            headers
+                .get(http::header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        let ari1: Value = serde_json::from_slice(&bytes).expect("ari1");
+        let start1 = ari1["suggestedWindow"]["start"].as_str().expect("start1");
+        let end1 = ari1["suggestedWindow"]["end"].as_str().expect("end1");
+        assert!(start1 < end1, "start={start1} end={end1}");
+        assert!(ari1.get("explanationURL").is_none());
+
+        // Cert 2: 9-byte 0x00-prefixed DER serial covered by incident notice -> immediate renewal!
+        let cert_id_2 = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(&ca_aki),
+            URL_SAFE_NO_PAD.encode([0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09])
+        );
+        let (status, headers, bytes) =
+            get_unauth(&router, &format!("/acme/renewal-info/{cert_id_2}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers
+                .get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("300")
+        );
+        let ari2: Value = serde_json::from_slice(&bytes).expect("ari2");
+        let start2 = ari2["suggestedWindow"]["start"].as_str().expect("start2");
+        let end2 = ari2["suggestedWindow"]["end"].as_str().expect("end2");
+        assert!(start2 < end2, "start={start2} end={end2}");
+        assert_eq!(
+            ari2["explanationURL"].as_str(),
+            Some("https://ca.example.test/incidents/high-bit")
+        );
+
+        // Malformed certIDs -> 400 application/problem+json.
+        for bad in [
+            "missingdot",
+            "a.b.c",
+            &format!("{cert_id_1}="),
+            &format!(
+                "{}.{}",
+                URL_SAFE_NO_PAD.encode(&ca_aki),
+                URL_SAFE_NO_PAD.encode([0x00, 0x01])
+            ),
+            &format!(
+                "{}.{}",
+                URL_SAFE_NO_PAD.encode(&ca_aki),
+                URL_SAFE_NO_PAD.encode([0x80, 0x01])
+            ),
+        ] {
+            let (status, headers, _) =
+                get_unauth(&router, &format!("/acme/renewal-info/{bad}")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "bad={bad}");
+            assert_eq!(
+                headers
+                    .get(http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/problem+json")
+            );
+        }
+
+        // Well-formed unknown AKI or unknown serial -> 404 application/problem+json.
+        let wrong_aki = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode([0x81, 0xfd, 0x59, 0x87, 0x6a]),
+            URL_SAFE_NO_PAD.encode([0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2a])
+        );
+        let unknown_serial = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(&ca_aki),
+            URL_SAFE_NO_PAD.encode([0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x99])
+        );
+        for missing in [wrong_aki, unknown_serial] {
+            let (status, headers, _) =
+                get_unauth(&router, &format!("/acme/renewal-info/{missing}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "missing={missing}");
+            assert_eq!(
+                headers
+                    .get(http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/problem+json")
+            );
+        }
+
+        // RFC 9773 §5 `replaces`: non-owning account rejected with 401 unauthorized.
+        let nonce = get_nonce(&router).await;
+        let non_owner_body = key2.sign_jws_kid(
+            &kid2,
+            &format!("{BASE}/acme/new-order"),
+            Some(&nonce),
+            Some(&json!({
+                "identifiers": [{"type": "dns", "value": "ari1.example.test"}],
+                "replaces": cert_id_1,
+            })),
+        );
+        let (status, _, _) = post_jose(&router, "/acme/new-order", non_owner_body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Disjoint identifier rejected with 400 malformed.
+        let nonce = get_nonce(&router).await;
+        let disjoint_body = key1.sign_jws_kid(
+            &kid1,
+            &format!("{BASE}/acme/new-order"),
+            Some(&nonce),
+            Some(&json!({
+                "identifiers": [{"type": "dns", "value": "other.example.test"}],
+                "replaces": cert_id_1,
+            })),
+        );
+        let (status, _, _) = post_jose(&router, "/acme/new-order", disjoint_body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Valid `replaces` succeeds and reflects `replaces` in both create and GET responses.
+        let nonce = get_nonce(&router).await;
+        let rep_body = key1.sign_jws_kid(
+            &kid1,
+            &format!("{BASE}/acme/new-order"),
+            Some(&nonce),
+            Some(&json!({
+                "identifiers": [{"type": "dns", "value": "ari1.example.test"}],
+                "replaces": cert_id_1,
+            })),
+        );
+        let (status, headers, bytes) = post_jose(&router, "/acme/new-order", rep_body).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let rep_order_url = headers
+            .get(http::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .expect("loc")
+            .to_string();
+        let rep_json: Value = serde_json::from_slice(&bytes).expect("rep json");
+        assert_eq!(rep_json["replaces"].as_str(), Some(cert_id_1.as_str()));
+
+        let nonce = get_nonce(&router).await;
+        let get_rep = key1.sign_jws_kid(&kid1, &rep_order_url, Some(&nonce), None);
+        let (status, _, bytes) = post_jose(&router, path_of(&rep_order_url), get_rep).await;
+        assert_eq!(status, StatusCode::OK);
+        let rep_get: Value = serde_json::from_slice(&bytes).expect("rep get");
+        assert_eq!(rep_get["replaces"].as_str(), Some(cert_id_1.as_str()));
+
+        // Second `replaces` while first replacement order is still active -> 409 alreadyReplaced.
+        let nonce = get_nonce(&router).await;
+        let dup_rep = key1.sign_jws_kid(
+            &kid1,
+            &format!("{BASE}/acme/new-order"),
+            Some(&nonce),
+            Some(&json!({
+                "identifiers": [{"type": "dns", "value": "ari1.example.test"}],
+                "replaces": cert_id_1,
+            })),
+        );
+        let (status, _, bytes) = post_jose(&router, "/acme/new-order", dup_rep).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let err: Value = serde_json::from_slice(&bytes).expect("err");
+        assert_eq!(err["type"], "urn:ietf:params:acme:error:alreadyReplaced");
+
+        // Once the first replacement order expires/becomes invalid, a new replacement succeeds.
+        store
+            .set_order_expires_for_test(id_of(&rep_order_url), 1)
+            .expect("expire rep");
+        let nonce = get_nonce(&router).await;
+        let retry_rep = key1.sign_jws_kid(
+            &kid1,
+            &format!("{BASE}/acme/new-order"),
+            Some(&nonce),
+            Some(&json!({
+                "identifiers": [{"type": "dns", "value": "ari1.example.test"}],
+                "replaces": cert_id_1,
+            })),
+        );
+        let (status, _, _) = post_jose(&router, "/acme/new-order", retry_rep).await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn certificate_property_list_accept_negotiation() {
+        let ca_aki = vec![0x81, 0xfd, 0x59, 0x87, 0x69];
+        let serial: u64 = (1u64 << 48) | 100;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(&dir.path().join("ra.db")).expect("store");
+        let ca = Arc::new(DynamicCa::new(ca_aki.clone(), vec![serial]));
+        let mock_http01 = Arc::new(MockHttp01::new());
+        let app = App::new(
+            BASE.into(),
+            store,
+            ca as Arc<dyn CaClient>,
+            mock_http01.clone() as Arc<dyn Http01Client>,
+        );
+        let router = crate::acme::router(app);
+
+        let key = TestKey::es256();
+        let kid = create_account(&router, &key).await;
+        let (_ord_url, ord_json) = create_order(&router, &key, &kid, "props.example.test").await;
+        pass_single_http01(&router, &mock_http01, &key, &kid, &ord_json).await;
+
+        let fin_url = ord_json["finalize"].as_str().expect("fin");
+        let csr = build_csr("props.example.test");
+        let nonce = get_nonce(&router).await;
+        let fin_body = key.sign_jws_kid(
+            &kid,
+            fin_url,
+            Some(&nonce),
+            Some(&json!({ "csr": URL_SAFE_NO_PAD.encode(&csr) })),
+        );
+        let (status, _, bytes) = post_jose(&router, path_of(fin_url), fin_body).await;
+        assert_eq!(status, StatusCode::OK);
+        let fin: Value = serde_json::from_slice(&bytes).expect("fin");
+        let cert_url = fin["certificate"].as_str().expect("cert url");
+
+        // 1. Default / plain / wildcard / q=0 Accept returns application/pem-certificate-chain.
+        for accept in [
+            None,
+            Some("*/*"),
+            Some("application/pem-certificate-chain"),
+            Some("application/pem-certificate-chain-with-properties;q=0"),
+            Some(
+                "application/pem-certificate-chain;q=1.0, application/pem-certificate-chain-with-properties;q=0.5",
+            ),
+        ] {
+            let nonce = get_nonce(&router).await;
+            let body = key.sign_jws_kid(&kid, cert_url, Some(&nonce), None);
+            let (status, headers, bytes) =
+                post_jose_with_accept(&router, path_of(cert_url), body, accept).await;
+            assert_eq!(status, StatusCode::OK, "accept={accept:?}");
+            assert_eq!(
+                headers
+                    .get(http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/pem-certificate-chain"),
+                "accept={accept:?}"
+            );
+            assert_eq!(
+                headers
+                    .get(http::header::VARY)
+                    .and_then(|v| v.to_str().ok()),
+                Some("Accept")
+            );
+            assert!(
+                headers
+                    .get_all(http::header::LINK)
+                    .iter()
+                    .all(|v| !v.to_str().unwrap_or("").contains("acme-optional-alternate"))
+            );
+            let text = std::str::from_utf8(&bytes).expect("utf8");
+            assert!(text.starts_with("-----BEGIN CERTIFICATE-----\n"));
+            assert!(!text.contains("CERTIFICATE PROPERTIES"));
+        }
+
+        // 2. Explicit Accept: application/pem-certificate-chain-with-properties returns
+        //    CertificatePropertyList block FIRST followed immediately by CERTIFICATE block.
+        let nonce = get_nonce(&router).await;
+        let body = key.sign_jws_kid(&kid, cert_url, Some(&nonce), None);
+        let (status, headers, bytes) = post_jose_with_accept(
+            &router,
+            path_of(cert_url),
+            body,
+            Some("application/pem-certificate-chain-with-properties"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/pem-certificate-chain-with-properties")
+        );
+        assert_eq!(
+            headers
+                .get(http::header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Accept")
+        );
+        assert!(
+            headers
+                .get_all(http::header::LINK)
+                .iter()
+                .all(|v| !v.to_str().unwrap_or("").contains("acme-optional-alternate"))
+        );
+
+        let text = std::str::from_utf8(&bytes).expect("utf8");
+        assert!(text.starts_with("-----BEGIN CERTIFICATE PROPERTIES-----\n"));
+        let prop_end = text
+            .find("-----END CERTIFICATE PROPERTIES-----\n")
+            .expect("prop end");
+        let cert_start = text
+            .find("-----BEGIN CERTIFICATE-----\n")
+            .expect("cert start");
+        assert_eq!(
+            prop_end + "-----END CERTIFICATE PROPERTIES-----\n".len(),
+            cert_start,
+            "strict RFC 7468 PEM must have no explanatory text between blocks"
+        );
+        let prop_bytes =
+            arkavo_ca_api::keys::pem_decode(text, "CERTIFICATE PROPERTIES").expect("props pem");
+        let list = crate::CertificatePropertyList::decode(&prop_bytes).expect("decode props");
+        assert_eq!(list.properties.len(), 2);
+        assert_eq!(list.properties[0].prop_type, 0);
+        // Raw binary RELATIVE-OID contents with NO inner 1-byte length prefix!
+        assert_eq!(list.properties[0].data, ca_aki);
+        assert_eq!(list.properties[1].prop_type, 1);
+        assert!(list.properties.iter().all(|p| p.prop_type != 2));
+        // Leaf certificate block parses cleanly.
+        use der::Decode as _;
+        let cert_der = arkavo_ca_api::keys::pem_decode(text, "CERTIFICATE").expect("cert pem");
+        assert!(x509_cert::Certificate::from_der(&cert_der).is_ok());
+    }
+
+    struct FailingDns01;
+
+    impl crate::dns01::Dns01Resolver for FailingDns01 {
+        fn lookup_txt<'a>(
+            &'a self,
+            _fqdn: &'a str,
+        ) -> crate::dns01::BoxFuture<'a, Result<Vec<String>, crate::dns01::Dns01Error>> {
+            Box::pin(async { Err(crate::dns01::Dns01Error::Network) })
+        }
+    }
+
+    fn find_challenge<'a>(authz: &'a Value, chall_type: &str) -> (&'a str, &'a str) {
+        let chall = authz["challenges"]
+            .as_array()
+            .expect("challenges array")
+            .iter()
+            .find(|c| c["type"].as_str() == Some(chall_type))
+            .expect("challenge type present");
+        (
+            chall["url"].as_str().expect("chall url"),
+            chall["token"].as_str().expect("chall token"),
+        )
+    }
+
+    #[tokio::test]
+    async fn dns01_challenge_workflow_and_secret_redaction() {
+        super::install_trace();
+
+        // 1. Positive + wrong-TXT dns-01 flow via MapDns01Resolver.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(&dir.path().join("ra.db")).expect("store");
+        let fake_ca = Arc::new(FakeCa::new());
+        let dns_resolver = Arc::new(crate::dns01::MapDns01Resolver::new());
+        let app = App::new(
+            BASE.into(),
+            store,
+            fake_ca.clone() as Arc<dyn CaClient>,
+            Arc::new(MockHttp01::new()),
+        )
+        .with_dns01(dns_resolver.clone() as Arc<dyn crate::dns01::Dns01Resolver>);
+        let router = crate::acme::router(app);
+
+        let key = TestKey::mldsa(MlDsaLevel::L65);
+        let kid = create_account(&router, &key).await;
+
+        // 1a. Verify authz exposes http-01, dns-01, tls-alpn-01 with http-01 first.
+        let (_ord_bad_url, ord_bad) =
+            create_order(&router, &key, &kid, "bad-dns.example.test").await;
+        let authz_url = ord_bad["authorizations"][0].as_str().expect("authz");
+        let nonce = get_nonce(&router).await;
+        let body = key.sign_jws_kid(&kid, authz_url, Some(&nonce), None);
+        let (_, _, bytes) = post_jose(&router, path_of(authz_url), body).await;
+        let authz: Value = serde_json::from_slice(&bytes).expect("authz json");
+        let types: Vec<&str> = authz["challenges"]
+            .as_array()
+            .expect("challs")
+            .iter()
+            .filter_map(|c| c["type"].as_str())
+            .collect();
+        assert_eq!(types, vec!["http-01", "dns-01", "tls-alpn-01"]);
+
+        // Wrong TXT record -> invalid + incorrectResponse.
+        let (chall_url, bad_token) = find_challenge(&authz, "dns-01");
+        dns_resolver.set_txt("_acme-challenge.bad-dns.example.test", vec!["wrong".into()]);
+        let nonce = get_nonce(&router).await;
+        let body = key.sign_jws_kid(&kid, chall_url, Some(&nonce), Some(&json!({})));
+        let (status, _, bytes) = post_jose(&router, path_of(chall_url), body).await;
+        assert_eq!(status, StatusCode::OK);
+        let res: Value = serde_json::from_slice(&bytes).expect("chall res");
+        assert_eq!(res["status"], "invalid");
+        assert_eq!(
+            res["error"]["type"],
+            "urn:ietf:params:acme:error:incorrectResponse"
+        );
+        assert!(!bad_token.is_empty());
+
+        // 1b. Positive dns-01 validation + finalize forwards Validation.method == "dns-01".
+        super::clear_trace();
+        let (_ord_ok_url, ord_ok) = create_order(&router, &key, &kid, "ok-dns.example.test").await;
+        let authz_url = ord_ok["authorizations"][0].as_str().expect("authz");
+        let nonce = get_nonce(&router).await;
+        let body = key.sign_jws_kid(&kid, authz_url, Some(&nonce), None);
+        let (_, _, bytes) = post_jose(&router, path_of(authz_url), body).await;
+        let authz: Value = serde_json::from_slice(&bytes).expect("authz json");
+        let (chall_url, ok_token) = find_challenge(&authz, "dns-01");
+        let key_auth = format!("{ok_token}.{}", key.thumbprint());
+        let txt_val = crate::dns01::expected_txt_value(key_auth.as_bytes());
+        dns_resolver.set_txt("_acme-challenge.ok-dns.example.test", vec![txt_val.clone()]);
+
+        let nonce = get_nonce(&router).await;
+        let body = key.sign_jws_kid(&kid, chall_url, Some(&nonce), Some(&json!({})));
+        let (status, _, bytes) = post_jose(&router, path_of(chall_url), body).await;
+        assert_eq!(status, StatusCode::OK);
+        let res: Value = serde_json::from_slice(&bytes).expect("chall res");
+        assert_eq!(res["status"], "valid");
+
+        let fin_url = ord_ok["finalize"].as_str().expect("fin");
+        let csr = build_csr("ok-dns.example.test");
+        let nonce = get_nonce(&router).await;
+        let fin_body = key.sign_jws_kid(
+            &kid,
+            fin_url,
+            Some(&nonce),
+            Some(&json!({ "csr": URL_SAFE_NO_PAD.encode(&csr) })),
+        );
+        let (status, _, bytes) = post_jose(&router, path_of(fin_url), fin_body).await;
+        assert_eq!(status, StatusCode::OK);
+        let fin: Value = serde_json::from_slice(&bytes).expect("fin");
+        assert_eq!(fin["status"], "valid");
+
+        let issues = fake_ca.issues().expect("issues");
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].identifiers.len(), 1);
+        assert_eq!(issues[0].identifiers[0].validation.method, "dns-01");
+        assert_eq!(issues[0].identifiers[0].value, "ok-dns.example.test");
+
+        // Secret redaction invariant: token, key_auth, and TXT digest MUST NOT appear in tracing.
+        let logs = super::trace_text();
+        assert!(!logs.contains(ok_token), "token leaked to tracing");
+        assert!(!logs.contains(&key_auth), "key_auth leaked to tracing");
+        assert!(
+            !logs.contains(&txt_val),
+            "dns-01 txt digest leaked to tracing"
+        );
+
+        // 2. Resolver error maps cleanly to urn:ietf:params:acme:error:dns.
+        let dir2 = tempfile::tempdir().expect("tempdir2");
+        let store2 = Store::open(&dir2.path().join("ra.db")).expect("store2");
+        let app2 = App::new(
+            BASE.into(),
+            store2,
+            Arc::new(FakeCa::new()),
+            Arc::new(MockHttp01::new()),
+        )
+        .with_dns01(Arc::new(FailingDns01));
+        let router2 = crate::acme::router(app2);
+        let kid2 = create_account(&router2, &key).await;
+        let (_ord_err_url, ord_err) =
+            create_order(&router2, &key, &kid2, "err-dns.example.test").await;
+        let authz_url = ord_err["authorizations"][0].as_str().expect("authz");
+        let nonce = get_nonce(&router2).await;
+        let body = key.sign_jws_kid(&kid2, authz_url, Some(&nonce), None);
+        let (_, _, bytes) = post_jose(&router2, path_of(authz_url), body).await;
+        let authz: Value = serde_json::from_slice(&bytes).expect("authz json");
+        let (chall_url, _) = find_challenge(&authz, "dns-01");
+        let nonce = get_nonce(&router2).await;
+        let body = key.sign_jws_kid(&kid2, chall_url, Some(&nonce), Some(&json!({})));
+        let (status, _, bytes) = post_jose(&router2, path_of(chall_url), body).await;
+        assert_eq!(status, StatusCode::OK);
+        let res: Value = serde_json::from_slice(&bytes).expect("chall res");
+        assert_eq!(res["status"], "invalid");
+        assert_eq!(res["error"]["type"], "urn:ietf:params:acme:error:dns");
+    }
+
+    async fn spawn_tls_alpn01_test_server(
+        domain: &str,
+        digest_bytes: [u8; 32],
+        critical: bool,
+        alpn: &[u8],
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        use der::Encode as _;
+        use der::asn1::OctetString;
+        use rcgen::CustomExtension;
+        use rustls::ServerConfig;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use rustls::sign::{CertifiedKey, SingleCertAndKey};
+
+        let key = KeyPair::generate_for(&PKCS_ML_DSA_65).expect("mldsa key");
+        let mut params = CertificateParams::new(vec![domain.to_string()]).expect("params");
+        let octets = OctetString::new(digest_bytes.to_vec())
+            .expect("octets")
+            .to_der()
+            .expect("der");
+        let mut ext = CustomExtension::from_oid_content(&[1, 3, 6, 1, 5, 5, 7, 1, 31], octets);
+        ext.set_criticality(critical);
+        params.custom_extensions.push(ext);
+        let cert = params.self_signed(&key).expect("self signed");
+        let provider = arkavo_ca_api::pqtls::provider();
+        let signing_key = provider
+            .key_provider
+            .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                key.serialize_der(),
+            )))
+            .expect("load signing key");
+        let certified = CertifiedKey::new(
+            vec![CertificateDer::from(cert.der().as_ref().to_vec())],
+            signing_key,
+        );
+        let mut cfg = ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("tls13")
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
+        cfg.alpn_protocols = vec![alpn.to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = acceptor.accept(stream).await;
+                });
+            }
+        });
+        (port, task)
+    }
+
+    #[tokio::test]
+    async fn tls_alpn01_challenge_workflow_and_secret_redaction() {
+        super::install_trace();
+        let key = TestKey::mldsa(MlDsaLevel::L65);
+
+        // 1. Positive end-to-end tls-alpn-01 flow over real TLS 1.3 ALPN acme-tls/1.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(&dir.path().join("ra.db")).expect("store");
+        let fake_ca = Arc::new(FakeCa::new());
+        // Create order first to learn the token, then bind responder on an ephemeral port
+        // and wire TcpTlsAlpn01 pointing at that port (sharing the same SQLite store).
+        let setup_router = crate::acme::router(App::new(
+            BASE.into(),
+            store.clone(),
+            fake_ca.clone() as Arc<dyn CaClient>,
+            Arc::new(MockHttp01::new()),
+        ));
+        let kid = create_account(&setup_router, &key).await;
+        let (_ord_url, ord_json) =
+            create_order(&setup_router, &key, &kid, "alpn-ok.example.test").await;
+        let authz_url = ord_json["authorizations"][0].as_str().expect("authz");
+        let nonce = get_nonce(&setup_router).await;
+        let body = key.sign_jws_kid(&kid, authz_url, Some(&nonce), None);
+        let (_, _, bytes) = post_jose(&setup_router, path_of(authz_url), body).await;
+        let authz: Value = serde_json::from_slice(&bytes).expect("authz");
+        let (chall_url, token) = find_challenge(&authz, "tls-alpn-01");
+        let key_auth = format!("{token}.{}", key.thumbprint());
+        let expected_digest: [u8; 32] = digest(&SHA256, key_auth.as_bytes())
+            .as_ref()
+            .try_into()
+            .expect("sha256");
+
+        let (port, task) = spawn_tls_alpn01_test_server(
+            "alpn-ok.example.test",
+            expected_digest,
+            true,
+            b"acme-tls/1",
+        )
+        .await;
+        let alpn_client = Arc::new(
+            crate::tls_alpn01::TcpTlsAlpn01::new(crate::http01::MapResolver::new(
+                "alpn-ok.example.test",
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            ))
+            .with_port(port),
+        );
+        let router = crate::acme::router(
+            App::new(
+                BASE.into(),
+                store.clone(),
+                fake_ca.clone() as Arc<dyn CaClient>,
+                Arc::new(MockHttp01::new()),
+            )
+            .with_tls_alpn01(alpn_client),
+        );
+
+        super::clear_trace();
+        let nonce = get_nonce(&router).await;
+        let body = key.sign_jws_kid(&kid, chall_url, Some(&nonce), Some(&json!({})));
+        let (status, _, bytes) = post_jose(&router, path_of(chall_url), body).await;
+        task.abort();
+        assert_eq!(status, StatusCode::OK);
+        let res: Value = serde_json::from_slice(&bytes).expect("res");
+        assert_eq!(res["status"], "valid");
+
+        let fin_url = ord_json["finalize"].as_str().expect("fin");
+        let csr = build_csr("alpn-ok.example.test");
+        let nonce = get_nonce(&router).await;
+        let fin_body = key.sign_jws_kid(
+            &kid,
+            fin_url,
+            Some(&nonce),
+            Some(&json!({ "csr": URL_SAFE_NO_PAD.encode(&csr) })),
+        );
+        let (status, _, bytes) = post_jose(&router, path_of(fin_url), fin_body).await;
+        assert_eq!(status, StatusCode::OK);
+        let fin: Value = serde_json::from_slice(&bytes).expect("fin");
+        assert_eq!(fin["status"], "valid");
+
+        let issues = fake_ca.issues().expect("issues");
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].identifiers[0].validation.method, "tls-alpn-01");
+
+        let logs = super::trace_text();
+        let digest_hex = arkavo_ca_api::keys::hex_lower(&expected_digest);
+        assert!(!logs.contains(token), "token leaked to tracing");
+        assert!(!logs.contains(&key_auth), "key_auth leaked to tracing");
+        assert!(!logs.contains(&digest_hex), "digest leaked to tracing");
+
+        // 2. Wrong digest & non-critical extension -> incorrectResponse; wrong ALPN -> tls.
+        for (domain, digest_val, critical, alpn, expected_problem) in [
+            (
+                "alpn-wrong.example.test",
+                [0xAAu8; 32],
+                true,
+                &b"acme-tls/1"[..],
+                "urn:ietf:params:acme:error:incorrectResponse",
+            ),
+            (
+                "alpn-noncrit.example.test",
+                expected_digest,
+                false,
+                &b"acme-tls/1"[..],
+                "urn:ietf:params:acme:error:incorrectResponse",
+            ),
+            (
+                "alpn-badproto.example.test",
+                expected_digest,
+                true,
+                &b"http/1.1"[..],
+                "urn:ietf:params:acme:error:tls",
+            ),
+        ] {
+            let (port, task) =
+                spawn_tls_alpn01_test_server(domain, digest_val, critical, alpn).await;
+            let alpn_client = Arc::new(
+                crate::tls_alpn01::TcpTlsAlpn01::new(crate::http01::MapResolver::new(
+                    domain,
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                ))
+                .with_port(port),
+            );
+            let neg_router = crate::acme::router(
+                App::new(
+                    BASE.into(),
+                    store.clone(),
+                    fake_ca.clone() as Arc<dyn CaClient>,
+                    Arc::new(MockHttp01::new()),
+                )
+                .with_tls_alpn01(alpn_client),
+            );
+            let (_ord_url, ord_json) = create_order(&neg_router, &key, &kid, domain).await;
+            let authz_url = ord_json["authorizations"][0].as_str().expect("authz");
+            let nonce = get_nonce(&neg_router).await;
+            let body = key.sign_jws_kid(&kid, authz_url, Some(&nonce), None);
+            let (_, _, bytes) = post_jose(&neg_router, path_of(authz_url), body).await;
+            let authz: Value = serde_json::from_slice(&bytes).expect("authz");
+            let (chall_url, _) = find_challenge(&authz, "tls-alpn-01");
+            let nonce = get_nonce(&neg_router).await;
+            let body = key.sign_jws_kid(&kid, chall_url, Some(&nonce), Some(&json!({})));
+            let (status, _, bytes) = post_jose(&neg_router, path_of(chall_url), body).await;
+            task.abort();
+            assert_eq!(status, StatusCode::OK);
+            let res: Value = serde_json::from_slice(&bytes).expect("res");
+            assert_eq!(res["status"], "invalid", "domain={domain}");
+            assert_eq!(res["error"]["type"], expected_problem, "domain={domain}");
+        }
+    }
+
+    struct FixedCorroborator {
+        agreed: usize,
+        attempted: usize,
+        required: usize,
+    }
+
+    impl crate::mpic::Corroborator for FixedCorroborator {
+        fn corroborate<'a>(
+            &'a self,
+            _request: &'a crate::mpic::CorroborationRequest,
+        ) -> crate::mpic::BoxFuture<'a, crate::mpic::CorroborationOutcome> {
+            let outcome = crate::mpic::CorroborationOutcome {
+                corroborated: self.required > 0 && self.agreed >= self.required,
+                agreed: self.agreed,
+                attempted: self.attempted,
+                required: self.required,
+            };
+            Box::pin(async move { outcome })
+        }
+    }
+
+    #[tokio::test]
+    async fn mpic_corroboration_quorum_fail_closed_and_public_domain_policy() {
+        super::install_trace();
+        let key = TestKey::mldsa(MlDsaLevel::L65);
+
+        // 1. Public non-.test domain WITHOUT MPIC configured fails closed even if local http-01 passes.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(&dir.path().join("ra.db")).expect("store");
+        let fake_ca = Arc::new(FakeCa::new());
+        let mock_http01 = Arc::new(MockHttp01::new());
+        let no_mpic_router = crate::acme::router(App::new(
+            BASE.into(),
+            store.clone(),
+            fake_ca.clone() as Arc<dyn CaClient>,
+            mock_http01.clone() as Arc<dyn Http01Client>,
+        ));
+        let kid = create_account(&no_mpic_router, &key).await;
+        let (_ord_url, ord_json) =
+            create_order(&no_mpic_router, &key, &kid, "public.example.com").await;
+        let authz_url = ord_json["authorizations"][0].as_str().expect("authz");
+        let nonce = get_nonce(&no_mpic_router).await;
+        let body = key.sign_jws_kid(&kid, authz_url, Some(&nonce), None);
+        let (_, _, bytes) = post_jose(&no_mpic_router, path_of(authz_url), body).await;
+        let authz: Value = serde_json::from_slice(&bytes).expect("authz");
+        let (chall_url, token) = find_challenge(&authz, "http-01");
+        let key_auth = format!("{token}.{}", key.thumbprint());
+        mock_http01.set_body(token, key_auth.as_bytes().to_vec());
+
+        let nonce = get_nonce(&no_mpic_router).await;
+        let body = key.sign_jws_kid(&kid, chall_url, Some(&nonce), Some(&json!({})));
+        let (status, _, bytes) = post_jose(&no_mpic_router, path_of(chall_url), body).await;
+        assert_eq!(status, StatusCode::OK);
+        let res: Value = serde_json::from_slice(&bytes).expect("res");
+        assert_eq!(res["status"], "invalid");
+        assert_eq!(
+            res["error"]["type"],
+            "urn:ietf:params:acme:error:unauthorized"
+        );
+
+        // 2. Public non-.test domain with quorum=1 (< MIN_PUBLIC_MPIC_QUORUM=2) also fails closed.
+        let low_quorum_router = crate::acme::router(
+            App::new(
+                BASE.into(),
+                store.clone(),
+                fake_ca.clone() as Arc<dyn CaClient>,
+                mock_http01.clone() as Arc<dyn Http01Client>,
+            )
+            .with_corroborator(Arc::new(FixedCorroborator {
+                agreed: 1,
+                attempted: 1,
+                required: 1,
+            })),
+        );
+        let (_ord_url, ord_json) =
+            create_order(&low_quorum_router, &key, &kid, "lowq.example.com").await;
+        let authz_url = ord_json["authorizations"][0].as_str().expect("authz");
+        let nonce = get_nonce(&low_quorum_router).await;
+        let body = key.sign_jws_kid(&kid, authz_url, Some(&nonce), None);
+        let (_, _, bytes) = post_jose(&low_quorum_router, path_of(authz_url), body).await;
+        let authz: Value = serde_json::from_slice(&bytes).expect("authz");
+        let (chall_url, token) = find_challenge(&authz, "http-01");
+        mock_http01.set_body(token, format!("{token}.{}", key.thumbprint()).into_bytes());
+        let nonce = get_nonce(&low_quorum_router).await;
+        let body = key.sign_jws_kid(&kid, chall_url, Some(&nonce), Some(&json!({})));
+        let (status, _, bytes) = post_jose(&low_quorum_router, path_of(chall_url), body).await;
+        assert_eq!(status, StatusCode::OK);
+        let res: Value = serde_json::from_slice(&bytes).expect("res");
+        assert_eq!(res["status"], "invalid");
+        assert_eq!(
+            res["error"]["type"],
+            "urn:ietf:params:acme:error:unauthorized"
+        );
+
+        // 3. Quorum shortfall (1/2 agreeing) fails closed.
+        let disagree_router = crate::acme::router(
+            App::new(
+                BASE.into(),
+                store.clone(),
+                fake_ca.clone() as Arc<dyn CaClient>,
+                mock_http01.clone() as Arc<dyn Http01Client>,
+            )
+            .with_corroborator(Arc::new(FixedCorroborator {
+                agreed: 1,
+                attempted: 2,
+                required: 2,
+            })),
+        );
+        let (_ord_url, ord_json) =
+            create_order(&disagree_router, &key, &kid, "split.example.com").await;
+        let authz_url = ord_json["authorizations"][0].as_str().expect("authz");
+        let nonce = get_nonce(&disagree_router).await;
+        let body = key.sign_jws_kid(&kid, authz_url, Some(&nonce), None);
+        let (_, _, bytes) = post_jose(&disagree_router, path_of(authz_url), body).await;
+        let authz: Value = serde_json::from_slice(&bytes).expect("authz");
+        let (chall_url, token) = find_challenge(&authz, "http-01");
+        mock_http01.set_body(token, format!("{token}.{}", key.thumbprint()).into_bytes());
+        let nonce = get_nonce(&disagree_router).await;
+        let body = key.sign_jws_kid(&kid, chall_url, Some(&nonce), Some(&json!({})));
+        let (status, _, bytes) = post_jose(&disagree_router, path_of(chall_url), body).await;
+        assert_eq!(status, StatusCode::OK);
+        let res: Value = serde_json::from_slice(&bytes).expect("res");
+        assert_eq!(res["status"], "invalid");
+
+        // 4. Real PqMtlsCorroborator with 2 agreeing PQ mTLS vantage points succeeds for a public domain
+        //    and emits secret-free challenge.corroboration telemetry.
+        let (srv_tls, cli_tls) = test_tls();
+        let mut vantage_urls = Vec::new();
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind vantage");
+            let port = listener.local_addr().expect("addr").port();
+            let v_router = axum::Router::new().route(
+                "/v1/corroborate",
+                axum::routing::post(|| async {
+                    (
+                        StatusCode::OK,
+                        [(http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"corroborated":true}"#,
+                    )
+                }),
+            );
+            let tls = srv_tls.clone();
+            tasks.push(tokio::spawn(async move {
+                let _ = crate::serve::serve_router(listener, tls, v_router).await;
+            }));
+            vantage_urls.push(format!("https://127.0.0.1:{port}"));
+        }
+        let corroborator = Arc::new(
+            crate::mpic::PqMtlsCorroborator::new(&vantage_urls, 2, cli_tls).expect("mpic"),
+        );
+        let mpic_router = crate::acme::router(
+            App::new(
+                BASE.into(),
+                store,
+                fake_ca.clone() as Arc<dyn CaClient>,
+                mock_http01.clone() as Arc<dyn Http01Client>,
+            )
+            .with_corroborator(corroborator),
+        );
+
+        super::clear_trace();
+        let (_ord_url, ord_json) = create_order(&mpic_router, &key, &kid, "ok.example.com").await;
+        let authz_url = ord_json["authorizations"][0].as_str().expect("authz");
+        let nonce = get_nonce(&mpic_router).await;
+        let body = key.sign_jws_kid(&kid, authz_url, Some(&nonce), None);
+        let (_, _, bytes) = post_jose(&mpic_router, path_of(authz_url), body).await;
+        let authz: Value = serde_json::from_slice(&bytes).expect("authz");
+        let (chall_url, token) = find_challenge(&authz, "http-01");
+        let key_auth = format!("{token}.{}", key.thumbprint());
+        mock_http01.set_body(token, key_auth.as_bytes().to_vec());
+
+        let nonce = get_nonce(&mpic_router).await;
+        let body = key.sign_jws_kid(&kid, chall_url, Some(&nonce), Some(&json!({})));
+        let (status, _, bytes) = post_jose(&mpic_router, path_of(chall_url), body).await;
+        for t in tasks {
+            t.abort();
+        }
+        assert_eq!(status, StatusCode::OK);
+        let res: Value = serde_json::from_slice(&bytes).expect("res");
+        assert_eq!(res["status"], "valid");
+
+        let fin_url = ord_json["finalize"].as_str().expect("fin");
+        let csr = build_csr("ok.example.com");
+        let nonce = get_nonce(&mpic_router).await;
+        let fin_body = key.sign_jws_kid(
+            &kid,
+            fin_url,
+            Some(&nonce),
+            Some(&json!({ "csr": URL_SAFE_NO_PAD.encode(&csr) })),
+        );
+        let (status, _, bytes) = post_jose(&mpic_router, path_of(fin_url), fin_body).await;
+        assert_eq!(status, StatusCode::OK);
+        let fin: Value = serde_json::from_slice(&bytes).expect("fin");
+        assert_eq!(fin["status"], "valid");
+        assert_eq!(fake_ca.issues().expect("issues").len(), 1);
+
+        let logs = super::trace_text();
+        assert!(
+            logs.contains("challenge.corroboration"),
+            "missing challenge.corroboration trace: {logs}"
+        );
+        assert!(!logs.contains(token), "token leaked to tracing");
+        assert!(!logs.contains(&key_auth), "key_auth leaked to tracing");
+    }
+
+    #[tokio::test]
+    async fn require_pq_account_jws_policy_enforces_mldsa_and_rejects_es256() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(&dir.path().join("ra.db")).expect("store");
+        let fake_ca = Arc::new(FakeCa::new());
+        let mock_http01 = Arc::new(MockHttp01::new());
+
+        // Pre-create a legacy ES256 account while the policy is off.
+        let compat_router = crate::acme::router(App::new(
+            BASE.into(),
+            store.clone(),
+            fake_ca.clone() as Arc<dyn CaClient>,
+            mock_http01.clone() as Arc<dyn Http01Client>,
+        ));
+        let legacy_es256 = TestKey::es256();
+        let legacy_kid = create_account(&compat_router, &legacy_es256).await;
+
+        // Enable --require-pq-account-jws.
+        let pq_router = crate::acme::router(
+            App::new(
+                BASE.into(),
+                store,
+                fake_ca.clone() as Arc<dyn CaClient>,
+                mock_http01.clone() as Arc<dyn Http01Client>,
+            )
+            .with_require_pq_account_jws(true),
+        );
+
+        // 1. ES256 /acme/new-account rejected with HTTP 400 badSignatureAlgorithm.
+        let fresh_es256 = TestKey::es256();
+        let nonce = get_nonce(&pq_router).await;
+        let body = fresh_es256.sign_jws_jwk(
+            &format!("{BASE}/acme/new-account"),
+            Some(&nonce),
+            Some(&json!({ "termsOfServiceAgreed": true })),
+        );
+        let (status, _, bytes) = post_jose(&pq_router, "/acme/new-account", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let err: Value = serde_json::from_slice(&bytes).expect("err");
+        assert_eq!(
+            err["type"],
+            "urn:ietf:params:acme:error:badSignatureAlgorithm"
+        );
+        assert_eq!(
+            err["algorithms"],
+            json!(["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"])
+        );
+
+        // 2. Pre-existing ES256 account authenticated kid requests rejected with 400 badSignatureAlgorithm.
+        for (path, url, payload) in [
+            (
+                "/acme/new-order",
+                format!("{BASE}/acme/new-order"),
+                Some(json!({ "identifiers": [{"type": "dns", "value": "es256.example.test"}] })),
+            ),
+            (path_of(&legacy_kid), legacy_kid.clone(), None),
+        ] {
+            let nonce = get_nonce(&pq_router).await;
+            let body = legacy_es256.sign_jws_kid(&legacy_kid, &url, Some(&nonce), payload.as_ref());
+            let (status, _, bytes) = post_jose(&pq_router, path, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "path={path}");
+            let err: Value = serde_json::from_slice(&bytes).expect("err");
+            assert_eq!(
+                err["type"], "urn:ietf:params:acme:error:badSignatureAlgorithm",
+                "path={path}"
+            );
+        }
+
+        // 3. ML-DSA-44, ML-DSA-65, and ML-DSA-87 accounts succeed end-to-end under strict PQ policy.
+        for (level, domain) in [
+            (MlDsaLevel::L44, "pq44.example.test"),
+            (MlDsaLevel::L65, "pq65.example.test"),
+            (MlDsaLevel::L87, "pq87.example.test"),
+        ] {
+            let pq_key = TestKey::mldsa(level);
+            let pq_kid = create_account(&pq_router, &pq_key).await;
+            let (_ord_url, ord_json) = create_order(&pq_router, &pq_key, &pq_kid, domain).await;
+            pass_single_http01(&pq_router, &mock_http01, &pq_key, &pq_kid, &ord_json).await;
+
+            let fin_url = ord_json["finalize"].as_str().expect("fin");
+            let csr = build_csr(domain);
+            let nonce = get_nonce(&pq_router).await;
+            let fin_body = pq_key.sign_jws_kid(
+                &pq_kid,
+                fin_url,
+                Some(&nonce),
+                Some(&json!({ "csr": URL_SAFE_NO_PAD.encode(&csr) })),
+            );
+            let (status, _, bytes) = post_jose(&pq_router, path_of(fin_url), fin_body).await;
+            assert_eq!(status, StatusCode::OK, "domain={domain}");
+            let fin: Value = serde_json::from_slice(&bytes).expect("fin");
+            assert_eq!(fin["status"], "valid");
+        }
+
+        // 4. key-change: ML-DSA outer + ES256 inner rejected with 400 badSignatureAlgorithm;
+        //    ML-DSA-44 -> ML-DSA-87 succeeds.
+        let kc_url = format!("{BASE}/acme/key-change");
+        let pq_old = TestKey::mldsa(MlDsaLevel::L44);
+        let pq_kid = create_account(&pq_router, &pq_old).await;
+
+        let es256_inner: Value = serde_json::from_slice(&fresh_es256.sign_jws_jwk(
+            &kc_url,
+            None,
+            Some(&json!({ "account": pq_kid, "oldKey": pq_old.jwk() })),
+        ))
+        .expect("es256 inner");
+        let nonce = get_nonce(&pq_router).await;
+        let body = pq_old.sign_jws_kid(&pq_kid, &kc_url, Some(&nonce), Some(&es256_inner));
+        let (status, _, bytes) = post_jose(&pq_router, "/acme/key-change", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let err: Value = serde_json::from_slice(&bytes).expect("err");
+        assert_eq!(
+            err["type"],
+            "urn:ietf:params:acme:error:badSignatureAlgorithm"
+        );
+
+        let pq_new = TestKey::mldsa(MlDsaLevel::L87);
+        let pq_inner: Value = serde_json::from_slice(&pq_new.sign_jws_jwk(
+            &kc_url,
+            None,
+            Some(&json!({ "account": pq_kid, "oldKey": pq_old.jwk() })),
+        ))
+        .expect("pq inner");
+        let nonce = get_nonce(&pq_router).await;
+        let body = pq_old.sign_jws_kid(&pq_kid, &kc_url, Some(&nonce), Some(&pq_inner));
+        let (status, _, _) = post_jose(&pq_router, "/acme/key-change", body).await;
+        assert_eq!(status, StatusCode::OK);
     }
 }
