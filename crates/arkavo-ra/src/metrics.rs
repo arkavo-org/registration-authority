@@ -167,6 +167,7 @@ pub struct RaMetrics {
     acme_req_5xx: AtomicU64,
 
     active_connections: Arc<AtomicU64>,
+    ca_reachable: AtomicU64,
 }
 
 impl Default for RaMetrics {
@@ -209,7 +210,14 @@ impl RaMetrics {
             acme_req_4xx: AtomicU64::new(0),
             acme_req_5xx: AtomicU64::new(0),
             active_connections: Arc::new(AtomicU64::new(0)),
+            ca_reachable: AtomicU64::new(0),
         }
+    }
+
+    /// Updates the `ra_ca_reachable` gauge (`1` when reachable, `0` when unreachable).
+    pub fn set_ca_reachable(&self, reachable: bool) {
+        self.ca_reachable
+            .store(u64::from(reachable), Ordering::Relaxed);
     }
 
     pub(crate) fn active_connections_gauge(&self) -> Arc<AtomicU64> {
@@ -520,6 +528,17 @@ impl RaMetrics {
             self.active_connections.load(Ordering::Relaxed)
         );
 
+        let _ = writeln!(
+            out,
+            "# HELP ra_ca_reachable Whether arkavo-ca was reachable on the latest check (1 = reachable, 0 = unreachable)."
+        );
+        let _ = writeln!(out, "# TYPE ra_ca_reachable gauge");
+        let _ = writeln!(
+            out,
+            "ra_ca_reachable {}",
+            self.ca_reachable.load(Ordering::Relaxed)
+        );
+
         out
     }
 }
@@ -547,6 +566,7 @@ pub struct VantageMetrics {
     tls_alpn01_dur: LatencyHistogram,
 
     active_connections: Arc<AtomicU64>,
+    ca_reachable: AtomicU64,
 }
 
 impl Default for VantageMetrics {
@@ -571,7 +591,14 @@ impl VantageMetrics {
             dns01_dur: LatencyHistogram::default(),
             tls_alpn01_dur: LatencyHistogram::default(),
             active_connections: Arc::new(AtomicU64::new(0)),
+            ca_reachable: AtomicU64::new(0),
         }
+    }
+
+    /// Updates the `ra_ca_reachable` gauge (`1` when reachable, `0` when unreachable).
+    pub fn set_ca_reachable(&self, reachable: bool) {
+        self.ca_reachable
+            .store(u64::from(reachable), Ordering::Relaxed);
     }
 
     pub(crate) fn active_connections_gauge(&self) -> Arc<AtomicU64> {

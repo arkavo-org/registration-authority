@@ -42,7 +42,7 @@ pub use cli::{Cli, ConfigFile, ResolvedConfig};
 pub use dns01::{Dns01Error, Dns01Resolver, MapDns01Resolver, UdpTcpDnsResolver};
 pub use error::RaError;
 pub use http01::{
-    Http01Client, Http01Error, Http01Outcome, MapResolver, OverrideResolver, ResolveName,
+    Http01Client, Http01Error, Http01Outcome, IpCidr, MapResolver, OverrideResolver, ResolveName,
     SystemResolver, TcpHttp01,
 };
 pub use metrics::{CaCallOutcome, CaOp, OrderOutcome, RaMetrics, VantageMetrics, VantageOutcome};
@@ -126,8 +126,14 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
         cfg.ca_audience,
     )?);
     let store = Store::open(&cfg.sqlite)?;
-    let http01 = Arc::new(TcpHttp01::new(OverrideResolver::new(resolves.clone())));
-    let tls_alpn01 = Arc::new(TcpTlsAlpn01::new(OverrideResolver::new(resolves)));
+    let http01 = Arc::new(TcpHttp01::new(OverrideResolver::with_blocked_cidrs(
+        resolves.clone(),
+        cfg.blocked_cidrs.clone(),
+    )));
+    let tls_alpn01 = Arc::new(TcpTlsAlpn01::new(OverrideResolver::with_blocked_cidrs(
+        resolves,
+        cfg.blocked_cidrs,
+    )));
     let dns01 = Arc::new(if cfg.dns_resolver.is_empty() {
         UdpTcpDnsResolver::from_system_resolv_conf(cfg.require_dnssec_ad)
     } else {
@@ -184,6 +190,7 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
             ca as Arc<dyn CaClient>,
             metrics,
             Arc::clone(&draining),
+            cfg.readyz_require_ca,
         );
         Some(tokio::spawn(async move {
             if let Err(err) =

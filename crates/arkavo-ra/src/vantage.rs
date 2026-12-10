@@ -35,11 +35,14 @@ use tower::timeout::TimeoutLayer;
 
 use crate::admin::{serve_admin, vantage_admin_router};
 use crate::cli::{
-    DEFAULT_SHUTDOWN_TIMEOUT_SECS, MAX_SHUTDOWN_TIMEOUT_SECS, read_toml_file, require_opt,
+    DEFAULT_SHUTDOWN_TIMEOUT_SECS, MAX_SHUTDOWN_TIMEOUT_SECS, parse_blocked_cidrs, read_toml_file,
+    require_opt,
 };
 use crate::dns01::{self, Dns01Resolver, UdpTcpDnsResolver};
 use crate::error::RaError;
-use crate::http01::{Http01Client, Http01Outcome, OverrideResolver, SystemResolver, TcpHttp01};
+use crate::http01::{
+    Http01Client, Http01Outcome, IpCidr, OverrideResolver, SystemResolver, TcpHttp01,
+};
 use crate::metrics::{VantageMetrics, VantageOutcome};
 use crate::mpic::{CorroborationRequest, CorroborationResponse, is_test_domain};
 use crate::names::normalize_dns;
@@ -91,6 +94,9 @@ pub struct VantageCli {
     /// http-01 and tls-alpn-01 address override, host=ip. Repeatable. Restricted to `.test` domains.
     #[arg(long = "resolve", value_name = "HOST=IP")]
     pub resolve: Vec<String>,
+    /// Additional IPv4/IPv6 CIDR to block for http-01 and tls-alpn-01 DCV connections. Repeatable; combined with TOML `blocked_cidrs`.
+    #[arg(long = "block-cidr", value_name = "CIDR")]
+    pub block_cidr: Vec<String>,
     /// Optional loopback/admin HTTP listener exposing /healthz, /readyz, and /metrics (default: disabled).
     #[arg(long)]
     pub admin_listen: Option<SocketAddr>,
@@ -112,6 +118,8 @@ pub struct VantageConfigFile {
     pub require_dnssec_ad: Option<bool>,
     #[serde(default)]
     pub resolve: Vec<String>,
+    #[serde(default)]
+    pub blocked_cidrs: Vec<String>,
     pub admin_listen: Option<SocketAddr>,
     pub shutdown_timeout: Option<u64>,
 }
@@ -126,6 +134,7 @@ pub struct VantageConfig {
     pub dns_resolver: Vec<SocketAddr>,
     pub require_dnssec_ad: bool,
     pub resolve: Vec<String>,
+    pub blocked_cidrs: Vec<IpCidr>,
     pub admin_listen: Option<SocketAddr>,
     pub shutdown_timeout: u64,
 }
@@ -178,6 +187,7 @@ impl VantageConfig {
                 )));
             }
         }
+        let blocked_cidrs = parse_blocked_cidrs(&file.blocked_cidrs, &cli.block_cidr)?;
         let admin_listen = cli.admin_listen.or(file.admin_listen);
         let shutdown_timeout = cli
             .shutdown_timeout
@@ -197,6 +207,7 @@ impl VantageConfig {
             dns_resolver,
             require_dnssec_ad,
             resolve,
+            blocked_cidrs,
             admin_listen,
             shutdown_timeout,
         })
@@ -529,8 +540,14 @@ pub async fn run(cli: VantageCli) -> Result<(), RaError> {
     )?);
 
     let resolves = parse_resolves(&cfg.resolve)?;
-    let http01 = Arc::new(TcpHttp01::new(OverrideResolver::new(resolves.clone())));
-    let tls_alpn01 = Arc::new(TcpTlsAlpn01::new(OverrideResolver::new(resolves)));
+    let http01 = Arc::new(TcpHttp01::new(OverrideResolver::with_blocked_cidrs(
+        resolves.clone(),
+        cfg.blocked_cidrs.clone(),
+    )));
+    let tls_alpn01 = Arc::new(TcpTlsAlpn01::new(OverrideResolver::with_blocked_cidrs(
+        resolves,
+        cfg.blocked_cidrs,
+    )));
     let dns01 = Arc::new(if cfg.dns_resolver.is_empty() {
         UdpTcpDnsResolver::from_system_resolv_conf(cfg.require_dnssec_ad)
     } else {

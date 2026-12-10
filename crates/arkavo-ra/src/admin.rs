@@ -47,22 +47,32 @@ struct AdminState {
 }
 
 /// Builds the admin router for `arkavo-ra` (`GET /healthz`, `/readyz`, `/metrics`).
+///
+/// By default (`readyz_require_ca = false`), `/readyz` returns `200 OK` when
+/// the RA itself is healthy (not draining and SQLite reachable) even if the CA
+/// is transiently unreachable, reporting `"ca_reachable": false` in the JSON
+/// body and setting the `ra_ca_reachable` Prometheus gauge to `0`. Setting
+/// `readyz_require_ca = true` restores strict `503` behavior when the CA is
+/// unreachable.
 pub fn ra_admin_router(
     store: Store,
     ca: Arc<dyn CaClient>,
     metrics: Arc<RaMetrics>,
     draining: Arc<AtomicBool>,
+    readyz_require_ca: bool,
 ) -> Router {
+    let ready_metrics = Arc::clone(&metrics);
     let state = AdminState {
         ready: Arc::new(move || {
             let store = store.clone();
             let ca = Arc::clone(&ca);
+            let metrics = Arc::clone(&ready_metrics);
             let draining = Arc::clone(&draining);
             Box::pin(async move {
                 if draining.load(Ordering::Acquire) {
                     return (
                         StatusCode::SERVICE_UNAVAILABLE,
-                        r#"{"status":"not_ready","draining":true,"sqlite":"skipped","ca":"skipped"}"#
+                        r#"{"status":"not_ready","draining":true,"sqlite":"skipped","ca":"skipped","ca_reachable":false}"#
                             .to_owned(),
                     );
                 }
@@ -72,20 +82,22 @@ pub fn ra_admin_router(
                     Ok(Ok(()))
                 );
                 let ca_ok = ca.check_ready().await.is_ok();
+                metrics.set_ca_reachable(ca_ok);
                 let sqlite_str = if sqlite_ok { "ok" } else { "error" };
                 let ca_str = if ca_ok { "ok" } else { "error" };
-                if sqlite_ok && ca_ok {
+                let ready = sqlite_ok && (!readyz_require_ca || ca_ok);
+                if ready {
                     (
                         StatusCode::OK,
                         format!(
-                            r#"{{"status":"ready","draining":false,"sqlite":"{sqlite_str}","ca":"{ca_str}"}}"#
+                            r#"{{"status":"ready","draining":false,"sqlite":"{sqlite_str}","ca":"{ca_str}","ca_reachable":{ca_ok}}}"#
                         ),
                     )
                 } else {
                     (
                         StatusCode::SERVICE_UNAVAILABLE,
                         format!(
-                            r#"{{"status":"not_ready","draining":false,"sqlite":"{sqlite_str}","ca":"{ca_str}"}}"#
+                            r#"{{"status":"not_ready","draining":false,"sqlite":"{sqlite_str}","ca":"{ca_str}","ca_reachable":{ca_ok}}}"#
                         ),
                     )
                 }

@@ -923,6 +923,98 @@ shutdown_timeout = 20
             .map_err(|e| e.to_string())?;
     assert!(forward_compat.corroborated);
 
+    // Custom --block-cidr / blocked_cidrs union and validation + readyz_require_ca.
+    let cidr_toml = dir.path().join("ra-cidr.toml");
+    std::fs::write(
+        &cidr_toml,
+        r#"
+sqlite = "/var/lib/arkavo-ra/ra.db"
+ca_base = "https://ca.internal:8445"
+cose_key = "/etc/arkavo-ra/cose.key"
+server_cert = "/etc/arkavo-ra/server.crt"
+server_key = "/etc/arkavo-ra/server.key"
+ca_server_root = "/etc/arkavo-ra/ca-root.crt"
+client_cert = "/etc/arkavo-ra/client.crt"
+client_key = "/etc/arkavo-ra/client.key"
+blocked_cidrs = ["34.118.224.0/20"]
+readyz_require_ca = true
+"#,
+    )
+    .map_err(|e| e.to_string())?;
+    let cli_cidr = Cli::try_parse_from([
+        "arkavo-ra",
+        "--config",
+        cidr_toml.to_str().unwrap_or(""),
+        "--block-cidr",
+        "2606:2800:220::/48",
+        "--readyz-require-ca=false",
+    ])
+    .map_err(|e| e.to_string())?;
+    let cfg_cidr = ResolvedConfig::from_cli(cli_cidr).map_err(|e| e.to_string())?;
+    assert_eq!(cfg_cidr.blocked_cidrs.len(), 2);
+    assert!(
+        cfg_cidr
+            .blocked_cidrs
+            .contains(&arkavo_ra::IpCidr::parse("34.118.224.0/20").map_err(str::to_owned)?)
+    );
+    assert!(
+        cfg_cidr
+            .blocked_cidrs
+            .contains(&arkavo_ra::IpCidr::parse("2606:2800:220::/48").map_err(str::to_owned)?)
+    );
+    assert!(!cfg_cidr.readyz_require_ca);
+
+    let bad_cidr_cli = Cli::try_parse_from([
+        "arkavo-ra",
+        "--config",
+        cidr_toml.to_str().unwrap_or(""),
+        "--block-cidr",
+        "10.0.0.0/33",
+    ])
+    .map_err(|e| e.to_string())?;
+    assert!(ResolvedConfig::from_cli(bad_cidr_cli).is_err());
+
+    let v_cidr_cli = VantageCli::try_parse_from([
+        "arkavo-mpic-vantage",
+        "--config",
+        v_toml.to_str().unwrap_or(""),
+        "--block-cidr",
+        "34.118.224.0/20",
+    ])
+    .map_err(|e| e.to_string())?;
+    let v_cidr_cfg = VantageConfig::from_cli(v_cidr_cli).map_err(|e| e.to_string())?;
+    assert_eq!(v_cidr_cfg.blocked_cidrs.len(), 1);
+
+    // Verify TcpHttp01 and TcpTlsAlpn01 reject Azure WireServer, OCI metadata, and custom CIDRs.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let blocked_resolver = arkavo_ra::OverrideResolver::with_blocked_cidrs(
+        HashMap::new(),
+        cfg_cidr.blocked_cidrs.clone(),
+    );
+    let http_client = arkavo_ra::TcpHttp01::new(blocked_resolver);
+    for target in ["168.63.129.16", "192.0.0.192", "34.118.224.10"] {
+        assert_eq!(
+            rt.block_on(http_client.fetch(target, "tok")),
+            Err(Http01Error::Resolve),
+            "http-01 must block {target}"
+        );
+    }
+    let tls_resolver = arkavo_ra::OverrideResolver::with_blocked_cidrs(
+        HashMap::new(),
+        cfg_cidr.blocked_cidrs,
+    );
+    let tls_client = arkavo_ra::TcpTlsAlpn01::new(tls_resolver);
+    for target in ["168.63.129.16", "192.0.0.192", "34.118.224.10"] {
+        assert_eq!(
+            rt.block_on(tls_client.verify(target, [0u8; 32])),
+            Err(TlsAlpn01Error::Resolve),
+            "tls-alpn-01 must block {target}"
+        );
+    }
+
     Ok(())
 }
 
@@ -949,11 +1041,13 @@ async fn admin_healthz_readyz_and_metrics_endpoints() -> Result<(), String> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let (tx, rx) = watch::channel(false);
+    // Default mode (readyz_require_ca = false): decoupled from transient CA blips.
     let router = ra_admin_router(
-        store,
-        ca,
+        store.clone(),
+        Arc::clone(&ca) as Arc<dyn CaClient>,
         Arc::clone(&metrics),
         Arc::clone(&draining),
+        false,
     );
     let admin_task = tokio::spawn(serve_admin(listener, router, rx, Duration::from_secs(5)));
 
@@ -967,14 +1061,25 @@ async fn admin_healthz_readyz_and_metrics_endpoints() -> Result<(), String> {
     assert!(body.contains(r#""status":"ready""#));
     assert!(body.contains(r#""sqlite":"ok""#));
     assert!(body.contains(r#""ca":"ok""#));
+    assert!(body.contains(r#""ca_reachable":true"#));
 
-    // When CA becomes unreachable, /readyz returns 503 while /healthz stays 200.
+    let (status, _, m_body) = http_get_plain(addr, "/metrics").await?;
+    assert_eq!(status, 200);
+    assert!(m_body.contains("ra_ca_reachable 1"));
+
+    // When CA is transiently unreachable, default /readyz stays 200 OK while
+    // exposing ca_reachable=false and ra_ca_reachable 0.
     ca_ready.store(false, Ordering::Release);
     let (status, _, body) = http_get_plain(addr, "/readyz").await?;
-    assert_eq!(status, 503);
+    assert_eq!(status, 200);
+    assert!(body.contains(r#""status":"ready""#));
+    assert!(body.contains(r#""sqlite":"ok""#));
     assert!(body.contains(r#""ca":"error""#));
+    assert!(body.contains(r#""ca_reachable":false"#));
     let (h_status, _, _) = http_get_plain(addr, "/healthz").await?;
     assert_eq!(h_status, 200);
+    let (_, _, m_body) = http_get_plain(addr, "/metrics").await?;
+    assert!(m_body.contains("ra_ca_reachable 0"));
 
     // When draining begins, /readyz immediately returns 503 with draining=true.
     ca_ready.store(true, Ordering::Release);
@@ -993,6 +1098,37 @@ async fn admin_healthz_readyz_and_metrics_endpoints() -> Result<(), String> {
 
     let _ = tx.send(true);
     let _ = admin_task.await;
+
+    // Strict opt-in mode (--readyz-require-ca): /readyz returns 503 when CA is down.
+    draining.store(false, Ordering::Release);
+    ca_ready.store(false, Ordering::Release);
+    let strict_listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let strict_addr = strict_listener.local_addr().map_err(|e| e.to_string())?;
+    let (s_tx, s_rx) = watch::channel(false);
+    let strict_router = ra_admin_router(
+        store,
+        ca,
+        Arc::clone(&metrics),
+        Arc::clone(&draining),
+        true,
+    );
+    let strict_task = tokio::spawn(serve_admin(
+        strict_listener,
+        strict_router,
+        s_rx,
+        Duration::from_secs(5),
+    ));
+    let (status, _, body) = http_get_plain(strict_addr, "/readyz").await?;
+    assert_eq!(status, 503);
+    assert!(body.contains(r#""status":"not_ready""#));
+    assert!(body.contains(r#""ca":"error""#));
+    assert!(body.contains(r#""ca_reachable":false"#));
+    ca_ready.store(true, Ordering::Release);
+    let (status, _, body) = http_get_plain(strict_addr, "/readyz").await?;
+    assert_eq!(status, 200);
+    assert!(body.contains(r#""ca_reachable":true"#));
+    let _ = s_tx.send(true);
+    let _ = strict_task.await;
 
     // Also verify vantage admin router /healthz, /readyz, /metrics.
     let v_metrics = Arc::new(arkavo_ra::VantageMetrics::new());

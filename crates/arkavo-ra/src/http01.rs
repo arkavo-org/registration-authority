@@ -6,9 +6,11 @@
 //! testbeds.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -89,11 +91,15 @@ fn is_global_ipv4(ip: Ipv4Addr) -> bool {
     if ip.is_loopback() {
         return false;
     }
+    // 168.63.129.16/32 (Azure WireServer host metadata / DNS / health)
+    if ip.octets() == [168, 63, 129, 16] {
+        return false;
+    }
     // 169.254.0.0/16 (RFC 3927 link-local & cloud metadata)
     if ip.is_link_local() {
         return false;
     }
-    // 192.0.0.0/24 (RFC 6890 IETF protocol assignments)
+    // 192.0.0.0/24 (RFC 6890 IETF protocol assignments & OCI metadata 192.0.0.192)
     if a == 192 && b == 0 && c == 0 {
         return false;
     }
@@ -151,6 +157,131 @@ fn is_global_ipv6(ip: Ipv6Addr) -> bool {
     true
 }
 
+/// Parsed IPv4 or IPv6 CIDR prefix for operator-defined SSRF blocking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IpCidr {
+    network: IpAddr,
+    prefix_len: u8,
+}
+
+impl IpCidr {
+    /// Parses a strict `ADDR/PREFIX` CIDR string (e.g. `198.51.100.0/24` or
+    /// `2001:db8::/32`).
+    ///
+    /// # Errors
+    /// Returns an error if the syntax, IP address, or prefix length is invalid.
+    pub fn parse(raw: &str) -> Result<Self, &'static str> {
+        if raw.is_empty() || raw != raw.trim() {
+            return Err("invalid CIDR");
+        }
+        let Some((addr_str, prefix_str)) = raw.split_once('/') else {
+            return Err("CIDR must be ADDR/PREFIX");
+        };
+        if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid CIDR prefix length");
+        }
+        let prefix_len: u8 = prefix_str.parse().map_err(|_| "invalid CIDR prefix length")?;
+        let addr: IpAddr = addr_str.parse().map_err(|_| "invalid CIDR IP address")?;
+        match addr {
+            IpAddr::V4(v4) => {
+                if prefix_len > 32 {
+                    return Err("IPv4 CIDR prefix length must be 0..=32");
+                }
+                let masked = mask_ipv4(v4, prefix_len);
+                Ok(Self {
+                    network: IpAddr::V4(masked),
+                    prefix_len,
+                })
+            }
+            IpAddr::V6(v6) => {
+                if prefix_len > 128 {
+                    return Err("IPv6 CIDR prefix length must be 0..=128");
+                }
+                let masked = mask_ipv6(v6, prefix_len);
+                Ok(Self {
+                    network: IpAddr::V6(masked),
+                    prefix_len,
+                })
+            }
+        }
+    }
+
+    /// Returns `true` if `ip` (including IPv4-mapped IPv6 equivalents) falls
+    /// within this CIDR prefix.
+    #[must_use]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.network, ip) {
+            (IpAddr::V4(net), IpAddr::V4(target)) => mask_ipv4(target, self.prefix_len) == net,
+            (IpAddr::V4(net), IpAddr::V6(target)) => target
+                .to_ipv4_mapped()
+                .is_some_and(|v4| mask_ipv4(v4, self.prefix_len) == net),
+            (IpAddr::V6(net), IpAddr::V6(target)) => mask_ipv6(target, self.prefix_len) == net,
+            (IpAddr::V6(net), IpAddr::V4(target)) => {
+                mask_ipv6(target.to_ipv6_mapped(), self.prefix_len) == net
+            }
+        }
+    }
+}
+
+impl FromStr for IpCidr {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl fmt::Display for IpCidr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.network, self.prefix_len)
+    }
+}
+
+fn mask_ipv4(ip: Ipv4Addr, prefix_len: u8) -> Ipv4Addr {
+    let mask = if prefix_len == 0 {
+        0u32
+    } else {
+        !0u32 << (32 - u32::from(prefix_len))
+    };
+    Ipv4Addr::from(u32::from(ip) & mask)
+}
+
+fn mask_ipv6(ip: Ipv6Addr, prefix_len: u8) -> Ipv6Addr {
+    let mask = if prefix_len == 0 {
+        0u128
+    } else {
+        !0u128 << (128 - u32::from(prefix_len))
+    };
+    Ipv6Addr::from(u128::from(ip) & mask)
+}
+
+/// Returns `true` if `ip` is globally routable and not matched by any operator
+/// `blocked_cidrs`.
+#[must_use]
+pub(crate) fn is_allowed_ip(ip: IpAddr, blocked_cidrs: &[IpCidr]) -> bool {
+    is_global_ip(ip) && !blocked_cidrs.iter().any(|cidr| cidr.contains(ip))
+}
+
+fn resolve_system_with_blocklist(
+    name: &str,
+    blocked_cidrs: &[IpCidr],
+) -> Result<IpAddr, Http01Error> {
+    let addrs = (name, HTTP01_PORT)
+        .to_socket_addrs()
+        .map_err(|_| Http01Error::Resolve)?;
+    let mut chosen = None;
+    for addr in addrs {
+        let ip = addr.ip();
+        if !is_allowed_ip(ip, blocked_cidrs) {
+            return Err(Http01Error::Resolve);
+        }
+        if chosen.is_none() {
+            chosen = Some(ip);
+        }
+    }
+    chosen.ok_or(Http01Error::Resolve)
+}
+
 /// Resolves the DNS name used as the URL host. The connection port is always 80.
 pub trait ResolveName: Send + Sync {
     /// Returns one address for `name`.
@@ -166,20 +297,7 @@ pub struct SystemResolver;
 
 impl ResolveName for SystemResolver {
     fn resolve(&self, name: &str) -> Result<IpAddr, Http01Error> {
-        let addrs = (name, HTTP01_PORT)
-            .to_socket_addrs()
-            .map_err(|_| Http01Error::Resolve)?;
-        let mut chosen = None;
-        for addr in addrs {
-            let ip = addr.ip();
-            if !is_global_ip(ip) {
-                return Err(Http01Error::Resolve);
-            }
-            if chosen.is_none() {
-                chosen = Some(ip);
-            }
-        }
-        chosen.ok_or(Http01Error::Resolve)
+        resolve_system_with_blocklist(name, &[])
     }
 }
 
@@ -210,23 +328,34 @@ impl ResolveName for MapResolver {
 }
 
 /// Applies explicit `host=ip` overrides (allowing local testbed loopback), then
-/// falls back to [`SystemResolver`] (which blocks non-global IP addresses).
+/// falls back to the system resolver blocking all non-global IP addresses plus
+/// any operator-configured [`IpCidr`] deny list.
 pub struct OverrideResolver {
     overrides: HashMap<String, IpAddr>,
-    fallback: SystemResolver,
+    blocked_cidrs: Vec<IpCidr>,
 }
 
 impl OverrideResolver {
     /// `overrides` keys are matched case-insensitively. An empty map is the system resolver.
     #[must_use]
     pub fn new(overrides: HashMap<String, IpAddr>) -> Self {
+        Self::with_blocked_cidrs(overrides, Vec::new())
+    }
+
+    /// Creates a resolver with explicit `host=ip` overrides and additional
+    /// operator-defined SSRF [`IpCidr`] blocks.
+    #[must_use]
+    pub fn with_blocked_cidrs(
+        overrides: HashMap<String, IpAddr>,
+        blocked_cidrs: Vec<IpCidr>,
+    ) -> Self {
         let overrides = overrides
             .into_iter()
             .map(|(host, ip)| (host.to_ascii_lowercase(), ip))
             .collect();
         Self {
             overrides,
-            fallback: SystemResolver,
+            blocked_cidrs,
         }
     }
 }
@@ -236,7 +365,7 @@ impl ResolveName for OverrideResolver {
         if let Some(ip) = self.overrides.get(&name.to_ascii_lowercase()) {
             return Ok(*ip);
         }
-        self.fallback.resolve(name)
+        resolve_system_with_blocklist(name, &self.blocked_cidrs)
     }
 }
 
@@ -663,9 +792,9 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::{
-        BODY_LIMIT, Http01Client, Http01Error, Http01Outcome, OverrideResolver, ResolveName,
-        SystemResolver, TcpHttp01, fetch_connected, fetch_connected_with_timeout, is_global_ip,
-        request_bytes, status_code,
+        BODY_LIMIT, Http01Client, Http01Error, Http01Outcome, IpCidr, OverrideResolver,
+        ResolveName, SystemResolver, TcpHttp01, fetch_connected, fetch_connected_with_timeout,
+        is_allowed_ip, is_global_ip, request_bytes, status_code,
     };
 
     #[test]
@@ -679,11 +808,13 @@ mod tests {
             "100.127.255.254",
             "127.0.0.1",
             "127.255.255.254",
+            "168.63.129.16",
             "169.254.169.254",
             "169.254.0.1",
             "172.16.0.1",
             "172.31.255.254",
             "192.0.0.1",
+            "192.0.0.192",
             "192.0.2.1",
             "192.168.0.1",
             "198.18.0.1",
@@ -695,7 +826,9 @@ mod tests {
             "::",
             "::1",
             "::ffff:127.0.0.1",
+            "::ffff:168.63.129.16",
             "::ffff:169.254.169.254",
+            "::ffff:192.0.0.192",
             "::ffff:10.0.0.1",
             "64:ff9b::1",
             "100::1",
@@ -716,7 +849,10 @@ mod tests {
             "8.8.8.8",
             "93.184.216.34",
             "100.128.0.1",
+            "168.63.129.15",
+            "168.63.129.17",
             "172.32.0.1",
+            "192.0.1.1",
             "2606:2800:220:1:248:1893:25c8:1946",
             "::ffff:93.184.216.34",
         ];
@@ -727,9 +863,75 @@ mod tests {
     }
 
     #[test]
+    fn custom_blocked_cidrs_parse_and_reject_ipv4_ipv6_and_mapped_addrs() -> Result<(), String> {
+        let v4_cidr = IpCidr::parse("34.118.224.5/20").map_err(str::to_owned)?;
+        assert_eq!(v4_cidr.to_string(), "34.118.224.0/20");
+        let v6_cidr = IpCidr::parse("2606:2800:220::1/48").map_err(str::to_owned)?;
+        assert_eq!(v6_cidr.to_string(), "2606:2800:220::/48");
+        let all_v4 = IpCidr::parse("0.0.0.0/0").map_err(str::to_owned)?;
+        assert!(all_v4.contains(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+        let all_v6 = IpCidr::parse("::/0").map_err(str::to_owned)?;
+        let sample_v6: IpAddr = "2606:2800:220::1".parse().map_err(|e: std::net::AddrParseError| e.to_string())?;
+        assert!(all_v6.contains(sample_v6));
+
+        for bad in [
+            "",
+            "10.0.0.1",
+            "10.0.0.0/33",
+            "2001:db8::/129",
+            "10.0.0.0/-1",
+            "10.0.0.0/+24",
+            " 10.0.0.0/24",
+            "10.0.0.0/24 ",
+            "not-an-ip/24",
+            "10.0.0.0/abc",
+            "10.0.0.0/",
+        ] {
+            assert!(IpCidr::parse(bad).is_err(), "{bad:?} should fail");
+        }
+
+        let blocked = vec![v4_cidr, v6_cidr];
+        for denied in [
+            "34.118.224.1",
+            "34.118.239.254",
+            "::ffff:34.118.224.1",
+            "2606:2800:220:1:248:1893:25c8:1946",
+            "168.63.129.16",
+            "192.0.0.192",
+        ] {
+            let ip: IpAddr = denied
+                .parse()
+                .map_err(|e: std::net::AddrParseError| e.to_string())?;
+            assert!(!is_allowed_ip(ip, &blocked), "{denied} should be blocked");
+        }
+        for ok in ["34.118.223.255", "34.118.240.1", "2606:2800:221::1", "1.1.1.1"] {
+            let ip: IpAddr = ok
+                .parse()
+                .map_err(|e: std::net::AddrParseError| e.to_string())?;
+            assert!(is_allowed_ip(ip, &blocked), "{ok} should be allowed");
+        }
+
+        let resolver = OverrideResolver::with_blocked_cidrs(HashMap::new(), blocked);
+        assert_eq!(resolver.resolve("34.118.224.1"), Err(Http01Error::Resolve));
+        assert_eq!(resolver.resolve("168.63.129.16"), Err(Http01Error::Resolve));
+        assert_eq!(resolver.resolve("192.0.0.192"), Err(Http01Error::Resolve));
+        assert_eq!(
+            resolver.resolve("2606:2800:220::1"),
+            Err(Http01Error::Resolve)
+        );
+        assert_eq!(
+            resolver.resolve("1.1.1.1"),
+            Ok(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn system_resolver_blocks_loopback_and_override_allows_explicit_host() {
         assert_eq!(SystemResolver.resolve("127.0.0.1"), Err(Http01Error::Resolve));
+        assert_eq!(SystemResolver.resolve("168.63.129.16"), Err(Http01Error::Resolve));
         assert_eq!(SystemResolver.resolve("169.254.169.254"), Err(Http01Error::Resolve));
+        assert_eq!(SystemResolver.resolve("192.0.0.192"), Err(Http01Error::Resolve));
         assert_eq!(SystemResolver.resolve("::1"), Err(Http01Error::Resolve));
         assert_eq!(SystemResolver.resolve("localhost"), Err(Http01Error::Resolve));
 

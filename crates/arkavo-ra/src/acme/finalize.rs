@@ -198,11 +198,13 @@ async fn issue_and_finish(
     let started = Instant::now();
     match app.ca.issue(request).await {
         Ok(response) => {
+            app.metrics.set_ca_reachable(true);
             app.metrics
                 .record_ca_call(CaOp::Issue, CaCallOutcome::Ok, started.elapsed());
             on_issue(app, &order.id, &sha, response).await
         }
         Err(err) => {
+            app.metrics.set_ca_reachable(err.http_status != 0);
             app.metrics.record_ca_call(
                 CaOp::Issue,
                 CaCallOutcome::from_http_status(err.http_status),
@@ -308,11 +310,13 @@ async fn poll_once(
     let started = Instant::now();
     match app.ca.status(request).await {
         Ok(status) => {
+            app.metrics.set_ca_reachable(true);
             app.metrics
                 .record_ca_call(CaOp::IssueStatus, CaCallOutcome::Ok, started.elapsed());
             apply_status(app, order_id, issuance_id, &sha, status)
         }
         Err(err) => {
+            app.metrics.set_ca_reachable(err.http_status != 0);
             app.metrics.record_ca_call(
                 CaOp::IssueStatus,
                 CaCallOutcome::from_http_status(err.http_status),

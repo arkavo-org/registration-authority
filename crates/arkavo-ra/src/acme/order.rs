@@ -253,6 +253,7 @@ async fn read_landmark_certificate(
     let started = Instant::now();
     match app.ca.status(status_req).await {
         Ok(status) => {
+            app.metrics.set_ca_reachable(true);
             app.metrics
                 .record_ca_call(CaOp::IssueStatus, CaCallOutcome::Ok, started.elapsed());
             let _ = app
@@ -300,6 +301,7 @@ async fn read_landmark_certificate(
             Ok(problem::empty(StatusCode::ACCEPTED, Some(&retry_text)))
         }
         Err(err) => {
+            app.metrics.set_ca_reachable(err.http_status != 0);
             app.metrics.record_ca_call(
                 CaOp::IssueStatus,
                 CaCallOutcome::from_http_status(err.http_status),
