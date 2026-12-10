@@ -460,8 +460,24 @@ async fn http_ca_wire_cose_headers_match_configured_kid_and_audience() -> Result
     )
     .map_err(|e| e.to_string())?;
 
-    // check_ready verifies live PQ mTLS connectivity to CA.
+    // check_ready verifies live PQ mTLS connectivity AND client-cert acceptance.
     ca.check_ready().await.map_err(|e| e.to_string())?;
+
+    // A client without a trusted mTLS client cert must fail check_ready()
+    // (catches TLS 1.3 post-handshake client-certificate alert).
+    let untrusted_cose = MlDsaKey::generate(MlDsaLevel::L87).map_err(|e| e.to_string())?;
+    let untrusted_ca = HttpCa::new(
+        format!("https://127.0.0.1:{}", addr.port()),
+        untrusted_cose,
+        bundle.untrusted_client_tls,
+        "ra-untrusted".into(),
+        expected_aud,
+    )
+    .map_err(|e| e.to_string())?;
+    assert!(
+        untrusted_ca.check_ready().await.is_err(),
+        "untrusted mTLS client must fail check_ready"
+    );
 
     let status = ca
         .status(StatusRequest {
@@ -836,6 +852,77 @@ shutdown_timeout = 20
     .map_err(|e| e.to_string())?;
     assert!(VantageConfig::from_cli(bad_v_cli).is_err());
 
+    // Error paths: missing --config, missing required option, out-of-range shutdown_timeout,
+    // Unicode bidi/zero-width client_kid, non-.test --resolve on vantage, group-writable TOML,
+    // and forward-compatible CorroborationResponse parsing.
+    let missing_cli = Cli::try_parse_from(["arkavo-ra", "--config", "/nonexistent/ra.toml"])
+        .map_err(|e| e.to_string())?;
+    assert!(ResolvedConfig::from_cli(missing_cli).is_err());
+
+    let empty_cli = Cli::try_parse_from(["arkavo-ra"]).map_err(|e| e.to_string())?;
+    assert!(ResolvedConfig::from_cli(empty_cli).is_err());
+
+    for bad_timeout in ["0", "301"] {
+        let cli_t = Cli::try_parse_from([
+            "arkavo-ra",
+            "--config",
+            ra_toml.to_str().unwrap_or(""),
+            "--shutdown-timeout",
+            bad_timeout,
+        ])
+        .map_err(|e| e.to_string())?;
+        assert!(ResolvedConfig::from_cli(cli_t).is_err());
+    }
+
+    for bad_kid in ["ra\u{200b}1", "ra\u{202e}1", "ra$1"] {
+        let cli_k = Cli::try_parse_from([
+            "arkavo-ra",
+            "--config",
+            ra_toml.to_str().unwrap_or(""),
+            "--client-kid",
+            bad_kid,
+        ])
+        .map_err(|e| e.to_string())?;
+        assert!(ResolvedConfig::from_cli(cli_k).is_err(), "kid={bad_kid:?}");
+    }
+
+    let bad_resolve_v = VantageCli::try_parse_from([
+        "arkavo-mpic-vantage",
+        "--config",
+        v_toml.to_str().unwrap_or(""),
+        "--resolve",
+        "example.com=127.0.0.1",
+    ])
+    .map_err(|e| e.to_string())?;
+    assert!(
+        VantageConfig::from_cli(bad_resolve_v).is_err(),
+        "vantage must reject non-.test --resolve overrides"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let writable_toml = dir.path().join("group-writable.toml");
+        std::fs::copy(&ra_toml, &writable_toml).map_err(|e| e.to_string())?;
+        std::fs::set_permissions(&writable_toml, std::fs::Permissions::from_mode(0o664))
+            .map_err(|e| e.to_string())?;
+        let gw_cli = Cli::try_parse_from([
+            "arkavo-ra",
+            "--config",
+            writable_toml.to_str().unwrap_or(""),
+        ])
+        .map_err(|e| e.to_string())?;
+        assert!(
+            ResolvedConfig::from_cli(gw_cli).is_err(),
+            "group-writable TOML must be rejected"
+        );
+    }
+
+    let forward_compat: arkavo_ra::CorroborationResponse =
+        serde_json::from_str(r#"{"corroborated":true,"vantage_id":"us-east-1"}"#)
+            .map_err(|e| e.to_string())?;
+    assert!(forward_compat.corroborated);
+
     Ok(())
 }
 
@@ -1086,15 +1173,71 @@ async fn graceful_shutdown_drains_inflight_request_and_checkpoints_wal() -> Resu
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
 
-    // Flush SQLite WAL cleanly.
-    store.checkpoint_wal().map_err(|e| e.to_string())?;
+    // Flush SQLite WAL cleanly: verify WAL is non-empty before checkpoint and
+    // truncated to 0 bytes afterward.
     let wal_path = dir.path().join("drain.db-wal");
-    if wal_path.exists() {
-        let len = std::fs::metadata(&wal_path)
-            .map_err(|e| e.to_string())?
-            .len();
-        assert_eq!(len, 0, "WAL should be truncated to 0 bytes after checkpoint");
-    }
+    let pre_len = std::fs::metadata(&wal_path)
+        .map_err(|e| e.to_string())?
+        .len();
+    assert!(pre_len > 0, "WAL should contain uncommitted frames before checkpoint");
+    store.checkpoint_wal().map_err(|e| e.to_string())?;
+    let post_len = std::fs::metadata(&wal_path)
+        .map_err(|e| e.to_string())?
+        .len();
+    assert_eq!(post_len, 0, "WAL should be truncated to 0 bytes after checkpoint");
+
+    // Verify drain_timeout aborts stuck handlers cleanly and returns within budget.
+    let stuck_entered = Arc::new(Notify::new());
+    let never_release = Arc::new(Notify::new());
+    let stuck_app = VantageApp::new(
+        Arc::new(BlockingHttp01 {
+            body: key_auth.as_bytes().to_vec(),
+            entered: Arc::clone(&stuck_entered),
+            release: Arc::clone(&never_release),
+        }),
+        Arc::new(MapDns01Resolver::new()),
+        Arc::new(MockTlsAlpn01 {
+            expected: HashMap::new(),
+        }),
+    );
+    let stuck_listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let stuck_addr = stuck_listener.local_addr().map_err(|e| e.to_string())?;
+    let (stuck_tx, stuck_rx) = watch::channel(false);
+    let stuck_srv = tokio::spawn(serve_vantage_with_shutdown(
+        stuck_listener,
+        Arc::clone(&bundle.server_tls),
+        stuck_app,
+        stuck_rx,
+        Duration::from_millis(120),
+    ));
+    let stuck_body = serde_json::to_vec(&CorroborationRequest {
+        method: "http-01".into(),
+        domain: "stuck.example.test".into(),
+        token: Some(token.into()),
+        expected_sha256: Some(sha256_hex(key_auth.as_bytes())),
+        expected_txt: None,
+    })
+    .map_err(|e| e.to_string())?;
+    let stuck_cli_tls = bundle.client_tls.clone();
+    let _stuck_client = tokio::spawn(async move {
+        let _ = pq_https_post(
+            stuck_addr,
+            stuck_cli_tls,
+            "/v1/corroborate",
+            "application/json",
+            &stuck_body,
+        )
+        .await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), stuck_entered.notified())
+        .await
+        .map_err(|_| "stuck handler did not enter".to_owned())?;
+    let _ = stuck_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), stuck_srv)
+        .await
+        .map_err(|_| "drain_timeout did not abort stuck handler in time".to_owned())?
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 

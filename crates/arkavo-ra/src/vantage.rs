@@ -41,9 +41,9 @@ use crate::dns01::{self, Dns01Resolver, UdpTcpDnsResolver};
 use crate::error::RaError;
 use crate::http01::{Http01Client, Http01Outcome, OverrideResolver, SystemResolver, TcpHttp01};
 use crate::metrics::{VantageMetrics, VantageOutcome};
-use crate::mpic::{CorroborationRequest, CorroborationResponse};
+use crate::mpic::{CorroborationRequest, CorroborationResponse, is_test_domain};
 use crate::names::normalize_dns;
-use crate::serve::{serve_router_with_shutdown, shutdown_signal};
+use crate::serve::{ShutdownSignals, serve_router_with_shutdown};
 use crate::tls_alpn01::{TcpTlsAlpn01, TlsAlpn01Client};
 use crate::util::sha256_hex;
 use crate::{certificate_spki, first_cert, parse_resolves, require_distinct_spkis};
@@ -88,13 +88,13 @@ pub struct VantageCli {
     /// Require the DNSSEC Authenticated Data (AD) flag on dns-01 TXT responses.
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub require_dnssec_ad: Option<bool>,
-    /// http-01 and tls-alpn-01 address override, host=ip. Repeatable. Applies only to DCV TCP connections.
+    /// http-01 and tls-alpn-01 address override, host=ip. Repeatable. Restricted to `.test` domains.
     #[arg(long = "resolve", value_name = "HOST=IP")]
     pub resolve: Vec<String>,
     /// Optional loopback/admin HTTP listener exposing /healthz, /readyz, and /metrics (default: disabled).
     #[arg(long)]
     pub admin_listen: Option<SocketAddr>,
-    /// Bounded graceful shutdown drain timeout in seconds (1..=300, default: 15).
+    /// Bounded graceful shutdown drain timeout in seconds (1..=300, default: 30).
     #[arg(long)]
     pub shutdown_timeout: Option<u64>,
 }
@@ -167,6 +167,17 @@ impl VantageConfig {
         } else {
             cli.resolve
         };
+        for entry in &resolve {
+            let Some((host, _)) = entry.split_once('=') else {
+                return Err(RaError::Config(format!("resolve: {entry}")));
+            };
+            let normalized = host.to_ascii_lowercase();
+            if !is_test_domain(&normalized) {
+                return Err(RaError::Config(format!(
+                    "vantage resolve override is restricted to .test domains: {host}"
+                )));
+            }
+        }
         let admin_listen = cli.admin_listen.or(file.admin_listen);
         let shutdown_timeout = cli
             .shutdown_timeout
@@ -527,10 +538,12 @@ pub async fn run(cli: VantageCli) -> Result<(), RaError> {
     });
 
     let app = VantageApp::new(http01, dns01, tls_alpn01);
+    let signals = ShutdownSignals::install()?;
     let metrics = app.metrics();
     let listener = std::net::TcpListener::bind(cfg.listen)?;
     let drain_timeout = Duration::from_secs(cfg.shutdown_timeout);
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (main_shutdown_tx, main_shutdown_rx) = watch::channel(false);
+    let (admin_shutdown_tx, admin_shutdown_rx) = watch::channel(false);
     let draining = Arc::new(AtomicBool::new(false));
 
     let admin_handle = if let Some(admin_addr) = cfg.admin_listen {
@@ -543,9 +556,16 @@ pub async fn run(cli: VantageCli) -> Result<(), RaError> {
         }
         let admin_listener = std::net::TcpListener::bind(admin_addr)?;
         let admin_router = vantage_admin_router(metrics, Arc::clone(&draining));
-        let admin_shutdown = shutdown_rx.clone();
         Some(tokio::spawn(async move {
-            let _ = serve_admin(admin_listener, admin_router, admin_shutdown, drain_timeout).await;
+            if let Err(err) =
+                serve_admin(admin_listener, admin_router, admin_shutdown_rx, drain_timeout).await
+            {
+                tracing::warn!(
+                    target: "arkavo_mpic_vantage",
+                    error = %err,
+                    "admin.listener_failed"
+                );
+            }
         }))
     } else {
         None
@@ -555,14 +575,15 @@ pub async fn run(cli: VantageCli) -> Result<(), RaError> {
         listener,
         server_tls,
         app,
-        shutdown_rx,
+        main_shutdown_rx,
         drain_timeout,
     ));
 
     tokio::select! {
         res = &mut main_task => {
             draining.store(true, Ordering::Release);
-            let _ = shutdown_tx.send(true);
+            let _ = main_shutdown_tx.send(true);
+            let _ = admin_shutdown_tx.send(true);
             if let Some(admin) = admin_handle {
                 let _ = admin.await;
             }
@@ -571,15 +592,16 @@ pub async fn run(cli: VantageCli) -> Result<(), RaError> {
                 Err(err) => return Err(RaError::Io(io::Error::other(err.to_string()))),
             }
         }
-        sig = shutdown_signal() => {
-            sig?;
+        sig = signals.wait() => {
             tracing::info!(target: "arkavo_mpic_vantage", "shutdown.signal_received");
             draining.store(true, Ordering::Release);
-            let _ = shutdown_tx.send(true);
+            let _ = main_shutdown_tx.send(true);
             let main_res = main_task.await;
+            let _ = admin_shutdown_tx.send(true);
             if let Some(admin) = admin_handle {
                 let _ = admin.await;
             }
+            sig?;
             match main_res {
                 Ok(inner) => inner?,
                 Err(err) => return Err(RaError::Io(io::Error::other(err.to_string()))),

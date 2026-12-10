@@ -25,8 +25,9 @@ use hyper_util::rt::TokioIo;
 use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use serde::de::DeserializeOwned;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_rustls::TlsConnector;
 
 use crate::error::RaError;
@@ -43,23 +44,28 @@ const MAX_CA_AUDIENCE_LEN: usize = 256;
 const MAX_CA_RESPONSE_BYTES: usize = 1024 * 1024;
 const CA_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const CA_READY_TIMEOUT: Duration = Duration::from_secs(2);
+const CA_READY_CACHE_TTL: Duration = Duration::from_secs(5);
 const HTTP1_CLIENT_MAX_BUF_SIZE: usize = 64 * 1024;
+
+fn is_safe_cose_id_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-')
+}
 
 /// Validates an RA COSE client identifier (`--client-kid`).
 ///
-/// Rejects empty strings, strings over 128 bytes, and any whitespace or control
-/// characters.
+/// Rejects empty strings, strings over 128 bytes, and any character outside
+/// printable ASCII `[A-Za-z0-9._:/-]` (blocking whitespace, control, and
+/// Unicode format/bidi characters).
 ///
 /// # Errors
 /// Returns [`RaError::Config`] when `kid` is invalid.
 pub fn validate_client_kid(kid: &str) -> Result<(), RaError> {
     if kid.is_empty()
         || kid.len() > MAX_CLIENT_KID_LEN
-        || kid.bytes().any(|b| b <= 0x20 || b == 0x7f)
-        || kid.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !kid.bytes().all(is_safe_cose_id_byte)
     {
         return Err(RaError::Config(
-            "client_kid must be 1..=128 non-whitespace, non-control characters".into(),
+            "client_kid must be 1..=128 ASCII [A-Za-z0-9._:/-] characters".into(),
         ));
     }
     Ok(())
@@ -67,21 +73,18 @@ pub fn validate_client_kid(kid: &str) -> Result<(), RaError> {
 
 /// Validates a CA COSE audience (`--ca-audience`).
 ///
-/// Rejects empty strings, strings over 256 bytes, and any whitespace or control
-/// characters.
+/// Rejects empty strings, strings over 256 bytes, and any character outside
+/// printable ASCII `[A-Za-z0-9._:/-]`.
 ///
 /// # Errors
 /// Returns [`RaError::Config`] when `audience` is invalid.
 pub fn validate_ca_audience(audience: &str) -> Result<(), RaError> {
     if audience.is_empty()
         || audience.len() > MAX_CA_AUDIENCE_LEN
-        || audience.bytes().any(|b| b <= 0x20 || b == 0x7f)
-        || audience
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
+        || !audience.bytes().all(is_safe_cose_id_byte)
     {
         return Err(RaError::Config(
-            "ca_audience must be 1..=256 non-whitespace, non-control characters".into(),
+            "ca_audience must be 1..=256 ASCII [A-Za-z0-9._:/-] characters".into(),
         ));
     }
     Ok(())
@@ -185,6 +188,7 @@ pub struct HttpCa {
     tls: Arc<ClientConfig>,
     client_kid: String,
     audience: String,
+    ready_cache: AsyncMutex<Option<(std::time::Instant, Result<(), CaError>)>>,
 }
 
 impl HttpCa {
@@ -213,6 +217,7 @@ impl HttpCa {
             tls: Arc::new(tls),
             client_kid,
             audience,
+            ready_cache: AsyncMutex::new(None),
         })
     }
 
@@ -233,7 +238,7 @@ impl HttpCa {
     ///
     /// # Errors
     /// Returns [`CaError`] if signing fails.
-    pub fn sign_envelope(
+    pub(crate) fn sign_envelope(
         &self,
         op: Operation,
         body: &serde_json::Value,
@@ -358,6 +363,12 @@ impl CaClient for HttpCa {
 
     fn check_ready<'a>(&'a self) -> BoxFuture<'a, Result<(), CaError>> {
         Box::pin(async move {
+            let mut cache = self.ready_cache.lock().await;
+            if let Some((checked_at, cached)) = cache.as_ref()
+                && checked_at.elapsed() < CA_READY_CACHE_TTL
+            {
+                return cached.clone();
+            }
             let probe = tokio::time::timeout(CA_READY_TIMEOUT, async {
                 let tcp = TcpStream::connect((self.base.connect_host.as_str(), self.base.port))
                     .await
@@ -368,14 +379,37 @@ impl CaClient for HttpCa {
                     .connect(server_name, tcp)
                     .await
                     .map_err(|err| CaError::transport(err.to_string()))?;
+                // In TLS 1.3, post-handshake client-certificate rejection alerts
+                // arrive only after the client's Finished message is processed by
+                // the server. Send a minimal HTTP/1.1 request and read the response
+                // start so any mTLS alert (e.g. unknown_ca / certificate_required)
+                // is observed and fails closed.
+                let probe_req = format!(
+                    "HEAD {}/ HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                    self.base.base_path, self.base.host_header
+                );
+                tls_stream
+                    .write_all(probe_req.as_bytes())
+                    .await
+                    .map_err(|err| CaError::transport(err.to_string()))?;
+                let mut buf = [0u8; 16];
+                let n = tls_stream
+                    .read(&mut buf)
+                    .await
+                    .map_err(|err| CaError::transport(err.to_string()))?;
                 let _ = tls_stream.shutdown().await;
+                if n == 0 || !buf[..n].starts_with(b"HTTP/1.") {
+                    return Err(CaError::transport("CA mTLS readiness probe rejected"));
+                }
                 Ok(())
             })
             .await;
-            match probe {
+            let result = match probe {
                 Ok(res) => res,
                 Err(_) => Err(CaError::transport("CA readiness check timed out")),
-            }
+            };
+            *cache = Some((std::time::Instant::now(), result.clone()));
+            result
         })
     }
 }

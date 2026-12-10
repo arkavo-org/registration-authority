@@ -38,13 +38,15 @@ struct LatencyHistogram {
 impl LatencyHistogram {
     fn observe(&self, duration: Duration) {
         let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        // Increment count before individual buckets so a concurrent scrape never
+        // observes a finite bucket exceeding `+Inf`.
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_nanos.fetch_add(nanos, Ordering::Relaxed);
         for (idx, &bound) in BUCKET_BOUNDS_NANOS.iter().enumerate() {
             if nanos <= bound {
                 self.buckets[idx].fetch_add(1, Ordering::Relaxed);
             }
         }
-        self.count.fetch_add(1, Ordering::Relaxed);
-        self.sum_nanos.fetch_add(nanos, Ordering::Relaxed);
     }
 
     fn render(&self, out: &mut String, metric_name: &str, label_key: &str, label_val: &str) {

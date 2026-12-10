@@ -21,8 +21,8 @@ pub const DEFAULT_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCA
 pub const DEFAULT_EXTERNAL_BASE: &str = "https://127.0.0.1:8444";
 /// Default MTC CA Trust Anchor ID (dotted `RELATIVE-OID`).
 pub const DEFAULT_CA_TRUST_ANCHOR_ID: &str = "32473.1001";
-/// Default graceful shutdown drain timeout in seconds.
-pub const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 15;
+/// Default graceful shutdown drain timeout in seconds (exceeds 20 s CA/vantage timeouts).
+pub const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
 /// Maximum permitted graceful shutdown drain timeout in seconds.
 pub const MAX_SHUTDOWN_TIMEOUT_SECS: u64 = 300;
 const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
@@ -107,7 +107,7 @@ pub struct Cli {
     /// Optional loopback/admin HTTP listener exposing /healthz, /readyz, and /metrics (default: disabled).
     #[arg(long)]
     pub admin_listen: Option<SocketAddr>,
-    /// Bounded graceful shutdown drain timeout in seconds (1..=300, default: 15).
+    /// Bounded graceful shutdown drain timeout in seconds (1..=300, default: 30).
     #[arg(long)]
     pub shutdown_timeout: Option<u64>,
 }
@@ -315,10 +315,26 @@ pub(crate) fn require_opt<T>(value: Option<T>, field: &str) -> Result<T, RaError
 }
 
 /// Reads and deserializes a bounded TOML config file (max 1 MiB).
+///
+/// On Unix, rejects group- or world-writable config files (`mode & 0o022 != 0`)
+/// so unprivileged users cannot inject DCV or CA overrides.
 pub(crate) fn read_toml_file<T: DeserializeOwned>(path: &Path) -> Result<T, RaError> {
     let file = std::fs::File::open(path).map_err(|err| {
         RaError::Config(format!("failed to read config {}: {err}", path.display()))
     })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = file.metadata().map_err(|err| {
+            RaError::Config(format!("failed to stat config {}: {err}", path.display()))
+        })?;
+        if meta.permissions().mode() & 0o022 != 0 {
+            return Err(RaError::Config(format!(
+                "config {} must not be group- or world-writable",
+                path.display()
+            )));
+        }
+    }
     let mut text = String::new();
     let read_bytes = file
         .take(MAX_CONFIG_FILE_BYTES + 1)

@@ -66,7 +66,11 @@ pub fn ra_admin_router(
                             .to_owned(),
                     );
                 }
-                let sqlite_ok = store.check_ready().is_ok();
+                let sqlite_store = store.clone();
+                let sqlite_ok = matches!(
+                    tokio::task::spawn_blocking(move || sqlite_store.check_ready()).await,
+                    Ok(Ok(()))
+                );
                 let ca_ok = ca.check_ready().await.is_ok();
                 let sqlite_str = if sqlite_ok { "ok" } else { "error" };
                 let ca_str = if ca_ok { "ok" } else { "error" };
@@ -157,15 +161,20 @@ async fn metrics_handler(State(state): State<AdminState>) -> Response {
 }
 
 fn plain_response(status: StatusCode, content_type: &'static str, body: String) -> Response {
-    let mut response = Response::builder()
+    match Response::builder()
         .status(status)
         .header(CONTENT_TYPE, content_type)
         .header(CACHE_CONTROL, HeaderValue::from_static("no-store"))
         .header(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"))
         .body(axum::body::Body::from(body))
-        .unwrap_or_else(|_| Response::new(axum::body::Body::empty()));
-    *response.status_mut() = status;
-    response
+    {
+        Ok(response) => response,
+        Err(_) => {
+            let mut fallback = Response::new(axum::body::Body::empty());
+            *fallback.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            fallback
+        }
+    }
 }
 
 /// Serves the plain HTTP/1.1 admin router until `shutdown` signals `true`, then
@@ -220,11 +229,16 @@ pub async fn serve_admin(
             builder
                 .timer(hyper_util::rt::TokioTimer::new())
                 .header_read_timeout(ADMIN_HEADER_READ_TIMEOUT)
-                .keep_alive(true)
+                .keep_alive(false)
                 .max_headers(ADMIN_MAX_HEADERS)
                 .max_buf_size(ADMIN_MAX_BUF_SIZE);
             let conn = builder.serve_connection(io, service);
             tokio::pin!(conn);
+            if *conn_shutdown.borrow() {
+                conn.as_mut().graceful_shutdown();
+                let _ = conn.await;
+                return;
+            }
             tokio::select! {
                 _ = &mut conn => {}
                 _ = conn_shutdown.changed() => {
@@ -241,5 +255,6 @@ pub async fn serve_admin(
     })
     .await;
     tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
     Ok(())
 }

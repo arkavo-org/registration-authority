@@ -178,24 +178,55 @@ pub(crate) fn ca_client_config_from(
     Ok(pqtls::client_config(store, Some((cert, key)))?)
 }
 
+/// Pre-registered OS shutdown signal listener (`SIGINT` and Unix `SIGTERM`).
+///
+/// Construct via [`ShutdownSignals::install`] before binding listeners so an
+/// early `SIGTERM` during startup cannot terminate the process before the
+/// handler is registered.
+pub struct ShutdownSignals {
+    #[cfg(unix)]
+    sigterm: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignals {
+    /// Installs signal handlers eagerly.
+    ///
+    /// # Errors
+    /// Returns an I/O error if OS signal registration fails.
+    pub fn install() -> io::Result<Self> {
+        #[cfg(unix)]
+        let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        Ok(Self {
+            #[cfg(unix)]
+            sigterm,
+        })
+    }
+
+    /// Waits until either `SIGINT` (`Ctrl-C`) or Unix `SIGTERM` is received.
+    ///
+    /// # Errors
+    /// Returns an I/O error if waiting for `SIGINT` fails.
+    pub async fn wait(mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                ctrl = tokio::signal::ctrl_c() => ctrl,
+                _ = self.sigterm.recv() => Ok(()),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c().await
+        }
+    }
+}
+
 /// Waits for either `SIGINT` (`Ctrl-C`) or Unix `SIGTERM`.
 ///
 /// # Errors
 /// Returns an I/O error if signal handlers cannot be installed.
 pub async fn shutdown_signal() -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        tokio::select! {
-            ctrl = tokio::signal::ctrl_c() => ctrl,
-            _ = sigterm.recv() => Ok(()),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        tokio::signal::ctrl_c().await
-    }
+    ShutdownSignals::install()?.wait().await
 }
 
 /// Serves ACME on `listener` until the task stops.
@@ -303,14 +334,12 @@ pub(crate) async fn serve_router_with_shutdown(
         tasks.spawn(async move {
             let _permit = permit;
             let _active_guard = active.map(ActiveConnectionGuard::acquire);
+            if *conn_shutdown.borrow() {
+                return;
+            }
             let tls_stream = tokio::select! {
                 biased;
-                changed = conn_shutdown.changed() => {
-                    if changed.is_err() || *conn_shutdown.borrow() {
-                        return;
-                    }
-                    return;
-                }
+                _ = conn_shutdown.changed() => return,
                 res = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)) => {
                     match res {
                         Ok(Ok(stream)) => stream,
@@ -359,6 +388,7 @@ pub(crate) async fn serve_router_with_shutdown(
             "shutdown.drain_timeout"
         );
         tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
     }
     Ok(())
 }

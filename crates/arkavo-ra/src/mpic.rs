@@ -65,8 +65,11 @@ pub struct CorroborationRequest {
 }
 
 /// Wire response returned by `POST /v1/corroborate`.
+///
+/// Deserialization intentionally ignores unknown fields so the RA remains
+/// forward-compatible with vantages that add informational metadata during
+/// rolling upgrades.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CorroborationResponse {
     /// Whether this vantage independently observed the expected DCV proof.
     pub corroborated: bool,

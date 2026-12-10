@@ -89,11 +89,13 @@ arkavo-ra [--config <PATH>] [OPTIONS]
 | `--enable-landmark-alternate` / `enable_landmark_alternate` | `false` | Advertise `Link: rel="acme-optional-alternate"` on `POST /acme/cert/{id}` and enable `POST /acme/cert/{id}/landmark` (`PLANTS-09` §9.1). Enable only when `arkavo-ca` has landmark allocation active. |
 | `--landmark-retry-after <SECS>` / `landmark_retry_after` | `60` | Bounded `Retry-After` seconds (`1..=3600`) returned on `202 Accepted` while awaiting landmark allocation. |
 | `--admin-listen <ADDR>` / `admin_listen` | *(disabled)* | Optional plain HTTP/1.1 loopback/admin listener exposing `GET /healthz`, `GET /readyz` (SQLite + CA PQ mTLS reachability), and `GET /metrics` (Prometheus text format). |
-| `--shutdown-timeout <SECS>` / `shutdown_timeout` | `15` | Bounded graceful drain timeout (`1..=300` s) on `SIGTERM` / `SIGINT` before aborting remaining connections and checkpointing SQLite WAL. |
+| `--shutdown-timeout <SECS>` / `shutdown_timeout` | `30` | Bounded graceful drain timeout (`1..=300` s; defaults above the 20 s CA/vantage timeouts) on `SIGTERM` / `SIGINT` before aborting remaining connections and checkpointing SQLite WAL. |
+
+> **Configuration notes:** TOML config files must not be group- or world-writable (`mode & 0o022 == 0` on Unix). Relative paths in TOML resolve against the process working directory. Repeatable CLI flags (`--resolve`, `--dns-resolver`, `--mpic-vantage`) replace the corresponding TOML list when provided on the CLI.
 
 ## Stateless MPIC Vantage Server (`arkavo-mpic-vantage`)
 
-`arkavo-mpic-vantage` is a stateless remote vantage-point server implementing `POST /v1/corroborate` over PQ-only TLS 1.3 mutual authentication (`X25519MLKEM768` / `MLKEM1024`, ML-DSA leaf certificate, dedicated `--client-auth-root`). It reuses the SSRF-hardened `http-01`, `dns-01`, and `tls-alpn-01` validators, redacts all challenge tokens and digests from logs/responses, supports strict TOML config (`--config`), exposes optional loopback `/healthz`, `/readyz`, and `/metrics` (`--admin-listen`), and drains cleanly on `SIGTERM` / `SIGINT`.
+`arkavo-mpic-vantage` is a stateless remote vantage-point server implementing `POST /v1/corroborate` over PQ-only TLS 1.3 mutual authentication (`X25519MLKEM768` / `MLKEM1024`, ML-DSA leaf certificate, dedicated `--client-auth-root`). It reuses the SSRF-hardened `http-01`, `dns-01`, and `tls-alpn-01` validators, redacts all challenge tokens and digests from logs/responses, supports strict TOML config (`--config`), exposes optional loopback `/healthz`, `/readyz`, and `/metrics` (`--admin-listen`), and drains cleanly on `SIGTERM` / `SIGINT`. Deploy each vantage with an independent DNS resolver (`--dns-resolver`) rather than a shared VPC resolver to preserve multi-perspective independence.
 
 | Flag / TOML key | Default | Description |
 |---|---|---|
@@ -104,9 +106,9 @@ arkavo-ra [--config <PATH>] [OPTIONS]
 | `--client-auth-root <PATH>` / `client_auth_root` | *(required)* | Dedicated PEM trust root(s) authenticating RA mTLS clients. |
 | `--dns-resolver <ADDR>` / `dns_resolver` | *(`/etc/resolv.conf`)* | Repeatable upstream DNS resolver socket address for `dns-01` TXT queries. |
 | `--require-dnssec-ad` / `require_dnssec_ad` | `false` | Require the DNSSEC Authenticated Data (`AD`) flag on `dns-01` TXT responses. |
-| `--resolve <HOST=IP>` / `resolve` | *(repeatable)* | Explicit `http-01` and `tls-alpn-01` host-to-IP override for local testbeds. |
+| `--resolve <HOST=IP>` / `resolve` | *(repeatable)* | Explicit `http-01` and `tls-alpn-01` host-to-IP override restricted to `.test` domains for local testbeds. |
 | `--admin-listen <ADDR>` / `admin_listen` | *(disabled)* | Optional plain HTTP/1.1 loopback/admin listener exposing `GET /healthz`, `GET /readyz`, and `GET /metrics`. |
-| `--shutdown-timeout <SECS>` / `shutdown_timeout` | `15` | Bounded graceful drain timeout (`1..=300` s) on `SIGTERM` / `SIGINT`. |
+| `--shutdown-timeout <SECS>` / `shutdown_timeout` | `30` | Bounded graceful drain timeout (`1..=300` s) on `SIGTERM` / `SIGINT`. |
 
 ## Building, Testing & Local Co-Development
 
@@ -128,10 +130,10 @@ cargo deny check && cargo audit
 
 ### Co-Developing Against a Local `certificate-authority` Checkout
 
-When iterating on `arkavo-ca-api` locally alongside a sibling `../certificate-authority` checkout, override the pinned git dependency using Cargo `[patch]` without modifying tracked manifests:
+When iterating on `arkavo-ca-api` locally alongside a sibling `../certificate-authority` checkout, override the pinned git dependency using Cargo `[patch]` without modifying tracked manifests (`.cargo/config.toml` is gitignored; do not commit the patched `Cargo.lock`):
 
 ```toml
-# .cargo/config.toml (keep untracked)
+# .cargo/config.toml (gitignored)
 [patch."https://github.com/arkavo-org/certificate-authority"]
 arkavo-ca-api = { path = "../certificate-authority/crates/ca-api" }
 ```
@@ -140,6 +142,9 @@ Or pass it inline for a single command:
 
 ```sh
 cargo test --config 'patch."https://github.com/arkavo-org/certificate-authority".arkavo-ca-api.path="../certificate-authority/crates/ca-api"'
+
+# Run cross-repo end-to-end MTC acceptance test when ../certificate-authority is present
+cargo test --manifest-path ../certificate-authority/Cargo.toml -p mtc-testbed --offline -- --test-threads=1
 ```
 
 On Linux, binding TCP port 80 without root requires `CAP_NET_BIND_SERVICE` or `sysctl -w net.ipv4.ip_unprivileged_port_start=80`.

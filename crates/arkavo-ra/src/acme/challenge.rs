@@ -189,9 +189,6 @@ async fn challenge_mark(app: &App, view: &ChallengeView, key_auth: &[u8]) -> Cha
     if let Some(corroborator) = &app.corroborator {
         let req = build_corroboration_request(view, key_auth);
         let outcome = corroborator.corroborate(&req).await;
-        let mpic_ok = outcome.corroborated
-            && (mpic::is_test_domain(&view.name) || outcome.required >= mpic::MIN_PUBLIC_MPIC_QUORUM);
-        app.metrics.record_mpic(mpic_ok);
         tracing::info!(
             target: "arkavo_ra",
             authz_id = %view.authz_id,
@@ -204,11 +201,14 @@ async fn challenge_mark(app: &App, view: &ChallengeView, key_auth: &[u8]) -> Cha
             "challenge.corroboration"
         );
         if !mpic::is_test_domain(&view.name) && outcome.required < mpic::MIN_PUBLIC_MPIC_QUORUM {
+            app.metrics.record_mpic(false);
             return invalid(UNAUTHORIZED, "insufficient corroboration quorum");
         }
         if !outcome.corroborated {
+            app.metrics.record_mpic(false);
             return invalid(UNAUTHORIZED, "multi-perspective corroboration failed");
         }
+        app.metrics.record_mpic(true);
     } else if !mpic::is_test_domain(&view.name) {
         app.metrics.record_mpic(false);
         return invalid(

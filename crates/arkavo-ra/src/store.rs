@@ -128,6 +128,9 @@ pub enum StoreError {
     /// A stored JSON value could not be read back.
     #[error("stored record is unreadable")]
     Data,
+    /// SQLite WAL checkpoint could not complete because another reader held a lock.
+    #[error("WAL checkpoint busy")]
+    WalBusy,
 }
 
 /// Opened registration-authority database.
@@ -538,7 +541,7 @@ impl Store {
         drop(conn);
         self.restrict()?;
         if busy != 0 {
-            return Err(StoreError::Data);
+            return Err(StoreError::WalBusy);
         }
         Ok(())
     }

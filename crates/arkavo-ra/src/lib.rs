@@ -50,7 +50,9 @@ pub use mpic::{
     CorroborationOutcome, CorroborationRequest, CorroborationResponse, Corroborator,
     MIN_PUBLIC_MPIC_QUORUM, PqMtlsCorroborator,
 };
-pub use serve::{App, MAX_ACME_CONNECTIONS, serve, serve_with_shutdown, shutdown_signal};
+pub use serve::{
+    App, MAX_ACME_CONNECTIONS, ShutdownSignals, serve, serve_with_shutdown, shutdown_signal,
+};
 pub use store::{ChallengeSummary, IssuedCertRow, Store, StoreError};
 pub use tai::{
     CertificateProperty, CertificatePropertyList, TaiError, TrustAnchorId, TrustAnchorIdPattern,
@@ -110,6 +112,12 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
         None => AriPolicy::default(),
     };
     let resolves = parse_resolves(&cfg.resolve)?;
+    tracing::info!(
+        target: "arkavo_ra",
+        client_kid = %cfg.client_kid,
+        ca_audience = %cfg.ca_audience,
+        "startup.ca_identity"
+    );
     let ca = Arc::new(HttpCa::new(
         ca_base,
         cose,
@@ -154,10 +162,12 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
         ));
     }
 
+    let signals = ShutdownSignals::install()?;
     let metrics = app.metrics();
     let listener = std::net::TcpListener::bind(cfg.listen)?;
     let drain_timeout = Duration::from_secs(cfg.shutdown_timeout);
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (main_shutdown_tx, main_shutdown_rx) = watch::channel(false);
+    let (admin_shutdown_tx, admin_shutdown_rx) = watch::channel(false);
     let draining = Arc::new(AtomicBool::new(false));
 
     let admin_handle = if let Some(admin_addr) = cfg.admin_listen {
@@ -175,11 +185,13 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
             metrics,
             Arc::clone(&draining),
         );
-        let admin_shutdown = shutdown_rx.clone();
         Some(tokio::spawn(async move {
-            let _ =
-                admin::serve_admin(admin_listener, admin_router, admin_shutdown, drain_timeout)
-                    .await;
+            if let Err(err) =
+                admin::serve_admin(admin_listener, admin_router, admin_shutdown_rx, drain_timeout)
+                    .await
+            {
+                tracing::warn!(target: "arkavo_ra", error = %err, "admin.listener_failed");
+            }
         }))
     } else {
         None
@@ -189,14 +201,15 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
         listener,
         server_tls,
         app,
-        shutdown_rx,
+        main_shutdown_rx,
         drain_timeout,
     ));
 
     let serve_result: Result<(), RaError> = tokio::select! {
         res = &mut main_task => {
             draining.store(true, Ordering::Release);
-            let _ = shutdown_tx.send(true);
+            let _ = main_shutdown_tx.send(true);
+            let _ = admin_shutdown_tx.send(true);
             if let Some(admin) = admin_handle {
                 let _ = admin.await;
             }
@@ -205,25 +218,31 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
                 Err(err) => Err(RaError::Io(io::Error::other(err.to_string()))),
             }
         }
-        sig = shutdown_signal() => {
-            sig?;
+        sig = signals.wait() => {
             tracing::info!(target: "arkavo_ra", "shutdown.signal_received");
+            // Mark draining first so /readyz reports 503 while in-flight ACME
+            // requests finish; shut down the admin listener only after drain.
             draining.store(true, Ordering::Release);
-            let _ = shutdown_tx.send(true);
+            let _ = main_shutdown_tx.send(true);
             let main_res = main_task.await;
+            let _ = admin_shutdown_tx.send(true);
             if let Some(admin) = admin_handle {
                 let _ = admin.await;
             }
-            match main_res {
-                Ok(inner) => inner.map_err(RaError::from),
-                Err(err) => Err(RaError::Io(io::Error::other(err.to_string()))),
+            if let Err(err) = sig {
+                Err(RaError::from(err))
+            } else {
+                match main_res {
+                    Ok(inner) => inner.map_err(RaError::from),
+                    Err(err) => Err(RaError::Io(io::Error::other(err.to_string()))),
+                }
             }
         }
     };
 
     if let Err(err) = store.checkpoint_wal() {
         tracing::warn!(target: "arkavo_ra", error = %err, "shutdown.wal_checkpoint_failed");
-        if serve_result.is_ok() {
+        if serve_result.is_ok() && !matches!(err, StoreError::WalBusy) {
             return Err(RaError::Store(err));
         }
     }
