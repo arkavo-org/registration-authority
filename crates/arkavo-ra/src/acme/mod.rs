@@ -1,0 +1,161 @@
+//! RFC 8555 ACME HTTP handlers (`http-01` only, MTC-only profile).
+//!
+//! Directory JSON includes `newAuthz`, `revokeCert`, and `renewalInfo` as null
+//! because `instant-acme` 0.8.6 deserializes those `Option` fields without
+//! `#[serde(default)]`. No revocation or renewalInfo URL is advertised: MTCs
+//! rely on short lifetimes and trust-bundle revoked serial ranges. `http-01`
+//! redirects are not followed. Per RFC 8555 §7.3.5, a key-change inner JWS
+//! protected `url` must equal `/acme/key-change` while its payload `account`
+//! equals `/acme/acct/{id}`.
+
+mod account;
+mod auth;
+mod challenge;
+mod finalize;
+mod json;
+mod order;
+mod problem;
+
+use std::time::Duration;
+
+use axum::Router;
+use axum::error_handling::HandleErrorLayer;
+use axum::extract::{Request, State};
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::routing::{get, post};
+use http::header::{CACHE_CONTROL, RETRY_AFTER, X_CONTENT_TYPE_OPTIONS};
+use http::{HeaderName, HeaderValue, Method, StatusCode};
+use tower::ServiceBuilder;
+use tower::limit::ConcurrencyLimitLayer;
+use tower::load_shed::LoadShedLayer;
+use tower::timeout::TimeoutLayer;
+
+use crate::serve::App;
+
+use problem::{SERVER_INTERNAL, empty};
+
+const BODY_LIMIT: usize = 256 * 1024;
+const ACME_CONCURRENCY_LIMIT: usize = 64;
+const ACME_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) fn router(app: App) -> Router {
+    Router::new()
+        .route("/acme/directory", get(directory))
+        .route("/acme/new-nonce", get(new_nonce_get).head(new_nonce_head))
+        .route("/acme/terms", get(terms))
+        .route("/acme/profile/{name}", get(profile_doc))
+        .route("/acme/new-account", post(account::new_account))
+        .route("/acme/new-order", post(order::new_order))
+        .route("/acme/key-change", post(account::key_change))
+        .route("/acme/acct/{id}", post(account::account))
+        .route("/acme/acct/{id}/orders", post(account::orders))
+        .route("/acme/order/{id}", post(order::get_order))
+        .route("/acme/order/{id}/finalize", post(finalize::finalize))
+        .route("/acme/authz/{id}", post(challenge::authz))
+        .route("/acme/chall/{id}", post(challenge::challenge))
+        .route("/acme/cert/{id}", post(order::certificate))
+        .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(middleware::from_fn_with_state(app.clone(), acme_headers))
+        .layer(
+            ServiceBuilder::new()
+                .layer(HandleErrorLayer::new(middleware_error))
+                .layer(LoadShedLayer::new())
+                .layer(ConcurrencyLimitLayer::new(ACME_CONCURRENCY_LIMIT))
+                .layer(TimeoutLayer::new(ACME_REQUEST_TIMEOUT)),
+        )
+        .with_state(app)
+}
+
+async fn middleware_error(err: tower::BoxError) -> Response {
+    if err.is::<tower::timeout::error::Elapsed>() {
+        problem::problem_with_status(
+            StatusCode::REQUEST_TIMEOUT,
+            SERVER_INTERNAL,
+            "request timed out",
+            None,
+        )
+    } else if err.is::<tower::load_shed::error::Overloaded>() {
+        let mut response = problem::problem_with_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            SERVER_INTERNAL,
+            "service overloaded",
+            None,
+        );
+        response
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+        response
+    } else {
+        problem::problem_with_status(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            SERVER_INTERNAL,
+            "internal error",
+            None,
+        )
+    }
+}
+
+async fn directory(State(app): State<App>) -> Response {
+    let body = serde_json::json!({
+        "newNonce": app.url("/acme/new-nonce"),
+        "newAccount": app.url("/acme/new-account"),
+        "newOrder": app.url("/acme/new-order"),
+        "newAuthz": null,
+        "revokeCert": null,
+        "keyChange": app.url("/acme/key-change"),
+        "renewalInfo": null,
+        "meta": {
+            "termsOfService": app.url("/acme/terms"),
+            "profiles": {
+                "mtc": app.url("/acme/profile/mtc")
+            }
+        }
+    });
+    problem::json_response(StatusCode::OK, &body, None)
+}
+
+async fn new_nonce_head() -> StatusCode {
+    StatusCode::OK
+}
+
+async fn new_nonce_get() -> StatusCode {
+    StatusCode::NO_CONTENT
+}
+
+async fn terms() -> &'static str {
+    "Arkavo registration authority terms of service."
+}
+
+async fn profile_doc(axum::extract::Path(name): axum::extract::Path<String>) -> Response {
+    let (status, text) = match name.as_str() {
+        "mtc" => (StatusCode::OK, "mtc: MTC TLS server certificates."),
+        _ => (StatusCode::NOT_FOUND, "unknown profile"),
+    };
+    Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(axum::body::Body::from(text))
+        .unwrap_or_else(|_| empty(status, None))
+}
+
+async fn acme_headers(State(app): State<App>, request: Request, next: Next) -> Response {
+    let needs_nonce = request.uri().path() == "/acme/new-nonce" || request.method() == Method::POST;
+    let mut response = next.run(request).await;
+    if needs_nonce
+        && response.status() != StatusCode::NOT_FOUND
+        && let Ok(nonce) = app.store.issue_nonce()
+        && let Ok(value) = HeaderValue::from_str(&nonce)
+    {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("replay-nonce"), value);
+    }
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
+}
