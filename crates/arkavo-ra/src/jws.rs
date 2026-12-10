@@ -8,12 +8,12 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
-use sha2::{Digest, Sha256};
 
 use arkavo_ca_api::{MlDsaLevel, MlDsaPublicKey};
 
@@ -415,13 +415,13 @@ pub(crate) fn thumbprint(jwk: &Map<String, Value>) -> Result<String, JwsError> {
 
 fn es256_thumb_validated(x: &str, y: &str) -> String {
     let json = format!(r#"{{"crv":"P-256","kty":"EC","x":"{x}","y":"{y}"}}"#);
-    URL_SAFE_NO_PAD.encode(Sha256::digest(json.as_bytes()))
+    URL_SAFE_NO_PAD.encode(digest(&SHA256, json.as_bytes()).as_ref())
 }
 
 fn akp_thumb_validated(level: MlDsaLevel, public: &str) -> String {
     let alg = level.name();
     let json = format!(r#"{{"alg":"{alg}","kty":"AKP","pub":"{public}"}}"#);
-    URL_SAFE_NO_PAD.encode(Sha256::digest(json.as_bytes()))
+    URL_SAFE_NO_PAD.encode(digest(&SHA256, json.as_bytes()).as_ref())
 }
 
 fn coord(text: &str) -> Result<Vec<u8>, JwsError> {
@@ -471,18 +471,18 @@ pub(crate) fn stored_jwk(jwk: &Map<String, Value>) -> Result<String, JwsError> {
 mod tests {
     use super::{JwsError, es256_thumb_validated, parse, stored_jwk, thumbprint, verify};
     use arkavo_ca_api::{MlDsaKey, MlDsaLevel};
+    use aws_lc_rs::digest::{SHA256, digest};
     use aws_lc_rs::rand::SystemRandom;
     use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use sha2::{Digest, Sha256};
 
     #[test]
     fn es256_thumbprint_matches_rfc7638_json() -> Result<(), String> {
         let x = "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU";
         let y = "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0";
         let literal = format!(r#"{{"crv":"P-256","kty":"EC","x":"{x}","y":"{y}"}}"#);
-        let expect = URL_SAFE_NO_PAD.encode(Sha256::digest(literal.as_bytes()));
+        let expect = URL_SAFE_NO_PAD.encode(digest(&SHA256, literal.as_bytes()).as_ref());
         let thumb = es256_thumb_validated(x, y);
         assert_eq!(thumb, expect);
         let jwk =
@@ -539,18 +539,19 @@ mod tests {
                 "pub": pub_b64,
             });
             let map = jwk.as_object().ok_or("jwk")?;
-            let expected_thumb = URL_SAFE_NO_PAD.encode(Sha256::digest(
-                format!(
-                    r#"{{"alg":"{}","kty":"AKP","pub":"{}"}}"#,
-                    level.name(),
-                    pub_b64
+            let expected_thumb = URL_SAFE_NO_PAD.encode(
+                digest(
+                    &SHA256,
+                    format!(
+                        r#"{{"alg":"{}","kty":"AKP","pub":"{}"}}"#,
+                        level.name(),
+                        pub_b64
+                    )
+                    .as_bytes(),
                 )
-                .as_bytes(),
-            ));
-            assert_eq!(
-                thumbprint(map).map_err(|e| e.to_string())?,
-                expected_thumb
+                .as_ref(),
             );
+            assert_eq!(thumbprint(map).map_err(|e| e.to_string())?, expected_thumb);
             let stored = stored_jwk(map).map_err(|e| e.to_string())?;
             assert!(stored.contains(level.name()));
 
@@ -570,8 +571,8 @@ mod tests {
                 "payload": payload_b64,
                 "signature": URL_SAFE_NO_PAD.encode(&sig),
             });
-            let parsed =
-                parse(&serde_json::to_vec(&body).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            let parsed = parse(&serde_json::to_vec(&body).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
             let hdr_jwk = parsed.header.jwk.clone().ok_or("jwk")?;
             let verified_thumb = verify(&parsed, &hdr_jwk).map_err(|e| e.to_string())?;
             assert_eq!(verified_thumb, expected_thumb);
@@ -605,17 +606,24 @@ mod tests {
             "payload": "",
             "signature": "AAAA"
         });
-        let parsed =
-            parse(&serde_json::to_vec(&body).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let parsed = parse(&serde_json::to_vec(&body).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
         let jwk = parsed.header.jwk.clone().ok_or("jwk")?;
         assert_eq!(verify(&parsed, &jwk), Err(JwsError::BadAlg));
 
         // Private JWK members ("d", "priv") rejected.
         let x = "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU";
         let y = "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0";
-        let ec_with_d = serde_json::json!({"kty": "EC", "crv": "P-256", "x": x, "y": y, "d": "secret"});
-        assert_eq!(thumbprint(ec_with_d.as_object().ok_or("ec")?), Err(JwsError::BadKey));
-        assert_eq!(stored_jwk(ec_with_d.as_object().ok_or("ec")?), Err(JwsError::BadKey));
+        let ec_with_d =
+            serde_json::json!({"kty": "EC", "crv": "P-256", "x": x, "y": y, "d": "secret"});
+        assert_eq!(
+            thumbprint(ec_with_d.as_object().ok_or("ec")?),
+            Err(JwsError::BadKey)
+        );
+        assert_eq!(
+            stored_jwk(ec_with_d.as_object().ok_or("ec")?),
+            Err(JwsError::BadKey)
+        );
 
         let key = MlDsaKey::generate(MlDsaLevel::L44).map_err(|e| e.to_string())?;
         let akp_with_priv = serde_json::json!({
@@ -649,12 +657,10 @@ mod tests {
         assert!(parse(dup_outer.as_bytes()).is_err());
 
         // Duplicate key inside protected header rejected.
-        let dup_hdr = URL_SAFE_NO_PAD.encode(
-            br#"{"alg":"ES256","alg":"EdDSA","url":"https://a","kid":"https://a/acct/1"}"#,
-        );
-        let dup_hdr_body = format!(
-            r#"{{"protected":"{dup_hdr}","payload":"","signature":"AAAA"}}"#
-        );
+        let dup_hdr = URL_SAFE_NO_PAD
+            .encode(br#"{"alg":"ES256","alg":"EdDSA","url":"https://a","kid":"https://a/acct/1"}"#);
+        let dup_hdr_body =
+            format!(r#"{{"protected":"{dup_hdr}","payload":"","signature":"AAAA"}}"#);
         assert!(parse(dup_hdr_body.as_bytes()).is_err());
 
         Ok(())
