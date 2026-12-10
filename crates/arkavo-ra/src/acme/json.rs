@@ -65,7 +65,7 @@ pub(crate) fn order_body(
         Value::Null
     };
     let error = order_error(order);
-    Ok(serde_json::json!({
+    let mut body = serde_json::json!({
         "status": order.status,
         "identifiers": identifiers,
         "authorizations": authorizations,
@@ -74,7 +74,13 @@ pub(crate) fn order_body(
         "error": error,
         "expires": rfc3339(order.expires),
         "profile": echo_profile(&order.profile),
-    }))
+    });
+    if let Some(replaces) = &order.replaces
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("replaces".to_string(), Value::String(replaces.clone()));
+    }
+    Ok(body)
 }
 
 pub(crate) fn order_response(
@@ -114,7 +120,7 @@ pub(crate) fn challenge_body(app: &App, view: &ChallengeView) -> Value {
     let id = &view.challenge_id;
     let url = app.url(&format!("/acme/chall/{id}"));
     serde_json::json!({
-        "type": "http-01",
+        "type": view.challenge_type,
         "url": url,
         "status": view.challenge_status,
         "token": view.token,
@@ -123,19 +129,25 @@ pub(crate) fn challenge_body(app: &App, view: &ChallengeView) -> Value {
 }
 
 pub(crate) fn authz_body(app: &App, view: &AuthzView) -> Value {
-    let challenge_id = &view.challenge_id;
-    let challenge_url = app.url(&format!("/acme/chall/{challenge_id}"));
-    let challenge = serde_json::json!({
-        "type": "http-01",
-        "url": challenge_url,
-        "status": view.challenge_status,
-        "token": view.token,
-        "error": error_field(view.error_type.as_deref(), view.error_detail.as_deref()),
-    });
+    let challenges: Vec<Value> = view
+        .challenges
+        .iter()
+        .map(|chall| {
+            let challenge_id = &chall.id;
+            let challenge_url = app.url(&format!("/acme/chall/{challenge_id}"));
+            serde_json::json!({
+                "type": chall.kind,
+                "url": challenge_url,
+                "status": chall.status,
+                "token": chall.token,
+                "error": error_field(chall.error_type.as_deref(), chall.error_detail.as_deref()),
+            })
+        })
+        .collect();
     serde_json::json!({
         "identifier": {"type": "dns", "value": view.name},
         "status": view.status,
-        "challenges": [challenge],
+        "challenges": challenges,
         "wildcard": false,
         "expires": rfc3339(view.expires),
     })

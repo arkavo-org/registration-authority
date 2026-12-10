@@ -17,6 +17,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
+use crate::ari::AriCertId;
 use crate::util::try_unix_now_i64;
 
 const SCHEMA: &str = "
@@ -77,6 +78,21 @@ CREATE TABLE IF NOT EXISTS ca_calls (
     http_status INTEGER NOT NULL,
     created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS issued_certificates (
+    cert_id TEXT PRIMARY KEY,
+    issuer_aki BLOB NOT NULL,
+    serial_der BLOB NOT NULL,
+    order_id TEXT NOT NULL UNIQUE REFERENCES orders(id),
+    account_id TEXT NOT NULL REFERENCES accounts(id),
+    not_before INTEGER NOT NULL,
+    not_after INTEGER NOT NULL,
+    UNIQUE(issuer_aki, serial_der)
+);
+CREATE TABLE IF NOT EXISTS order_replaces (
+    order_id TEXT PRIMARY KEY REFERENCES orders(id),
+    cert_id TEXT NOT NULL REFERENCES issued_certificates(cert_id)
+);
+CREATE INDEX IF NOT EXISTS order_replaces_cert ON order_replaces(cert_id);
 ";
 
 const ORDER_TTL: i64 = 7 * 24 * 60 * 60;
@@ -88,7 +104,7 @@ const DEFAULT_MAX_NONCES: usize = 10_000;
 const EXPIRED_ORDER_ERROR: &str = "urn:ietf:params:acme:error:orderNotReady";
 const EXPIRED_AUTHZ_ERROR: &str = "urn:ietf:params:acme:error:unauthorized";
 
-const ORDER_COLS: &str = "id, account_id, status, profile, identifiers_json, csr_der, issuance_id, certificate_pem, serial, not_before, not_after, expires, error_type, error_detail, created_at";
+const ORDER_COLS: &str = "o.id, o.account_id, o.status, o.profile, o.identifiers_json, o.csr_der, o.issuance_id, o.certificate_pem, o.serial, o.not_before, o.not_after, o.expires, o.error_type, o.error_detail, o.created_at, r.cert_id";
 
 /// Failure opening or updating the database.
 #[derive(Debug, thiserror::Error)]
@@ -171,6 +187,29 @@ pub struct OrderRow {
     pub error_detail: Option<String>,
     /// Insertion time, Unix seconds. Counts toward the rolling hour limit.
     pub created_at: i64,
+    /// Optional `RFC 9773` §5 predecessor `certID` replaced by this order.
+    pub replaces: Option<String>,
+}
+
+/// Issued certificate ARI metadata keyed by `(issuer_aki, serial_der)`.
+///
+/// Never indexes full outer `Certificate` DER (`PLANTS-09` §12.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssuedCertRow {
+    /// Canonical `RFC 9773` §4.1 `certID`.
+    pub cert_id: String,
+    /// Raw `AKI.keyIdentifier` octets.
+    pub issuer_aki: Vec<u8>,
+    /// Minimal positive DER `INTEGER` value octets of `serialNumber`.
+    pub serial_der: Vec<u8>,
+    /// Originating order id.
+    pub order_id: String,
+    /// Owning account id.
+    pub account_id: String,
+    /// Certificate `notBefore`, Unix seconds.
+    pub not_before: i64,
+    /// Certificate `notAfter`, Unix seconds.
+    pub not_after: i64,
 }
 
 impl OrderRow {
@@ -183,7 +222,35 @@ impl OrderRow {
     }
 }
 
-/// One authorization and its single http-01 challenge.
+/// One challenge belonging to an authorization (`http-01`, `dns-01`, or `tls-alpn-01`).
+pub struct ChallengeSummary {
+    /// Challenge id.
+    pub id: String,
+    /// Challenge type (`http-01`, `dns-01`, `tls-alpn-01`).
+    pub kind: String,
+    /// Challenge status.
+    pub status: String,
+    /// Challenge token. Not safe to log.
+    pub token: String,
+    /// Validation time, Unix seconds.
+    pub validated_at: Option<i64>,
+    /// Challenge problem type.
+    pub error_type: Option<String>,
+    /// Challenge problem detail.
+    pub error_detail: Option<String>,
+}
+
+impl std::fmt::Debug for ChallengeSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChallengeSummary")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One authorization and its challenges (`http-01`, `dns-01`, `tls-alpn-01`).
 pub struct AuthzView {
     /// Authorization id.
     pub id: String,
@@ -199,18 +266,8 @@ pub struct AuthzView {
     pub order_expires: i64,
     /// Account id.
     pub account_id: String,
-    /// Challenge id.
-    pub challenge_id: String,
-    /// Challenge status.
-    pub challenge_status: String,
-    /// http-01 token. Not safe to log.
-    pub token: String,
-    /// Validation time, Unix seconds.
-    pub validated_at: Option<i64>,
-    /// Challenge problem type.
-    pub error_type: Option<String>,
-    /// Challenge problem detail.
-    pub error_detail: Option<String>,
+    /// Challenges offered for this authorization (`http-01` first).
+    pub challenges: Vec<ChallengeSummary>,
 }
 
 impl std::fmt::Debug for AuthzView {
@@ -219,7 +276,7 @@ impl std::fmt::Debug for AuthzView {
             .field("id", &self.id)
             .field("name", &self.name)
             .field("status", &self.status)
-            .field("challenge_status", &self.challenge_status)
+            .field("challenge_count", &self.challenges.len())
             .finish_non_exhaustive()
     }
 }
@@ -228,7 +285,9 @@ impl std::fmt::Debug for AuthzView {
 pub struct ChallengeView {
     /// Challenge id.
     pub challenge_id: String,
-    /// http-01 token. Not safe to log.
+    /// Challenge type (`http-01`, `dns-01`, `tls-alpn-01`).
+    pub challenge_type: String,
+    /// Challenge token. Not safe to log.
     pub token: String,
     /// Challenge status.
     pub challenge_status: String,
@@ -260,6 +319,7 @@ impl std::fmt::Debug for ChallengeView {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChallengeView")
             .field("challenge_id", &self.challenge_id)
+            .field("challenge_type", &self.challenge_type)
             .field("authz_id", &self.authz_id)
             .field("name", &self.name)
             .field("challenge_status", &self.challenge_status)
@@ -267,11 +327,13 @@ impl std::fmt::Debug for ChallengeView {
     }
 }
 
-/// A DNS name and the time http-01 succeeded.
+/// A DNS name, the DCV method that validated it, and when validation succeeded.
 #[derive(Clone, Debug)]
 pub struct ValidatedName {
     /// Lower-case DNS name.
     pub value: String,
+    /// Validation method (`http-01`, `dns-01`, `tls-alpn-01`).
+    pub method: String,
     /// Unix seconds.
     pub validated_at: i64,
 }
@@ -282,6 +344,14 @@ pub enum InsertOrder {
     Created(CreatedOrder),
     /// The account already has 10 orders in the rolling hour.
     RateLimited,
+    /// `replaces` referenced an unknown certificate.
+    ReplacesNotFound,
+    /// `replaces` referenced a certificate owned by another account.
+    ReplacesUnauthorized,
+    /// `replaces` certificate shares no DNS identifier with the new order.
+    ReplacesMismatch,
+    /// `replaces` certificate is already replaced by another non-invalid order (`RFC 9773` §5).
+    AlreadyReplaced,
 }
 
 /// Ids allocated for a new order.
@@ -570,7 +640,8 @@ impl Store {
         Ok(KeyChangeOutcome::Updated)
     }
 
-    /// Inserts an order if the account is under the rolling limit.
+    /// Inserts an order if the account is under the rolling limit and any
+    /// `RFC 9773` §5 `replaces` reference is valid and unreplaced.
     ///
     /// # Errors
     /// Returns an error when the clock, database, permissions, or RNG fail.
@@ -579,16 +650,86 @@ impl Store {
         account_id: &str,
         profile: &str,
         names: &[String],
+        replaces: Option<&AriCertId>,
     ) -> Result<InsertOrder, StoreError> {
         let now = now_i64()?;
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut mutated = false;
+        let mut replaces_cert_id: Option<String> = None;
+        if let Some(rep) = replaces {
+            let pred: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT c.cert_id, c.account_id, o.identifiers_json
+                     FROM issued_certificates c
+                     JOIN orders o ON o.id = c.order_id
+                     WHERE c.issuer_aki = ?1 AND c.serial_der = ?2",
+                    params![rep.aki, rep.serial_der],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let Some((cert_id, pred_account_id, pred_identifiers_json)) = pred else {
+                return Ok(InsertOrder::ReplacesNotFound);
+            };
+            if pred_account_id != account_id {
+                return Ok(InsertOrder::ReplacesUnauthorized);
+            }
+            let pred_names: Vec<String> =
+                serde_json::from_str(&pred_identifiers_json).map_err(|_| StoreError::Data)?;
+            if !names
+                .iter()
+                .any(|name| pred_names.iter().any(|p| p == name))
+            {
+                return Ok(InsertOrder::ReplacesMismatch);
+            }
+            // Expire any stale pending/ready order previously claiming replacement
+            // so expired un-polled orders do not block renewal (`RFC 9773` §5).
+            let prior_orders = {
+                let mut stmt =
+                    tx.prepare("SELECT order_id FROM order_replaces WHERE cert_id = ?1")?;
+                let rows = stmt.query_map(params![cert_id], |row| row.get::<_, String>(0))?;
+                let mut ids = Vec::new();
+                for row in rows {
+                    ids.push(row?);
+                }
+                ids
+            };
+            for prior_id in prior_orders {
+                if expire_order_tx(&tx, &prior_id, now)? {
+                    mutated = true;
+                }
+            }
+            let active_replacement: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM order_replaces r
+                     JOIN orders o ON o.id = r.order_id
+                     WHERE r.cert_id = ?1 AND o.status != 'invalid'
+                     LIMIT 1",
+                    params![cert_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if active_replacement.is_some() {
+                if mutated {
+                    tx.commit()?;
+                    drop(conn);
+                    self.restrict()?;
+                }
+                return Ok(InsertOrder::AlreadyReplaced);
+            }
+            replaces_cert_id = Some(cert_id);
+        }
         let count: i64 = tx.query_row(
             "SELECT COUNT(*) FROM orders WHERE account_id = ?1 AND created_at >= ?2",
             params![account_id, now - ORDER_WINDOW],
             |row| row.get(0),
         )?;
         if count >= ORDER_LIMIT {
+            if mutated {
+                tx.commit()?;
+                drop(conn);
+                self.restrict()?;
+            }
             return Ok(InsertOrder::RateLimited);
         }
         let id = new_id()?;
@@ -598,19 +739,27 @@ impl Store {
             "INSERT INTO orders (id, account_id, status, profile, identifiers_json, expires, created_at) VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6)",
             params![id, account_id, profile, identifiers, expires, now],
         )?;
+        if let Some(cert_id) = replaces_cert_id {
+            tx.execute(
+                "INSERT INTO order_replaces (order_id, cert_id) VALUES (?1, ?2)",
+                params![id, cert_id],
+            )?;
+        }
         let mut authz_ids = Vec::new();
         for name in names {
             let authz_id = new_id()?;
-            let challenge_id = new_id()?;
-            let token = random_token()?;
             tx.execute(
                 "INSERT INTO authorizations (id, order_id, identifier_type, identifier_value, status, expires) VALUES (?1, ?2, 'dns', ?3, 'pending', ?4)",
                 params![authz_id, id, name, expires],
             )?;
-            tx.execute(
-                "INSERT INTO challenges (id, authz_id, type, token, status) VALUES (?1, ?2, 'http-01', ?3, 'pending')",
-                params![challenge_id, authz_id, token],
-            )?;
+            for kind in ["http-01", "dns-01", "tls-alpn-01"] {
+                let challenge_id = new_id()?;
+                let token = random_token()?;
+                tx.execute(
+                    "INSERT INTO challenges (id, authz_id, type, token, status) VALUES (?1, ?2, ?3, ?4, 'pending')",
+                    params![challenge_id, authz_id, kind, token],
+                )?;
+            }
             authz_ids.push(authz_id);
         }
         tx.commit()?;
@@ -906,10 +1055,11 @@ impl Store {
         Ok(())
     }
 
-    /// Records an issued certificate.
+    /// Records an issued certificate and indexes its ARI metadata by
+    /// `(issuer_aki, serial_der)` (never by outer `Certificate` DER).
     ///
     /// # Errors
-    /// Returns an error when permissions or the database fail.
+    /// Returns an error when the clock, permissions, or the database fail.
     pub fn set_valid(
         &self,
         order_id: &str,
@@ -917,15 +1067,83 @@ impl Store {
         serial: &str,
         not_before: Option<u64>,
         not_after: Option<u64>,
+        ari_id: Option<&AriCertId>,
     ) -> Result<(), StoreError> {
-        let conn = self.lock()?;
-        conn.execute(
+        let now = now_i64()?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let nb = opt_i64(not_before);
+        let na = opt_i64(not_after);
+        tx.execute(
             "UPDATE orders SET status = 'valid', certificate_pem = ?1, serial = ?2, not_before = ?3, not_after = ?4, error_type = NULL, error_detail = NULL WHERE id = ?5",
-            params![pem, serial, opt_i64(not_before), opt_i64(not_after), order_id],
+            params![pem, serial, nb, na, order_id],
         )?;
+        if let Some(id) = ari_id
+            && let Some(account_id) = tx
+                .query_row(
+                    "SELECT account_id FROM orders WHERE id = ?1",
+                    params![order_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+        {
+            let eff_nb = nb.unwrap_or(now);
+            let eff_na = na.unwrap_or_else(|| eff_nb.saturating_add(ORDER_TTL));
+            let cert_id = id.encode();
+            tx.execute(
+                "INSERT INTO issued_certificates (cert_id, issuer_aki, serial_der, order_id, account_id, not_before, not_after)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(cert_id) DO UPDATE SET
+                     order_id = excluded.order_id,
+                     account_id = excluded.account_id,
+                     not_before = excluded.not_before,
+                     not_after = excluded.not_after",
+                params![
+                    cert_id,
+                    id.aki,
+                    id.serial_der,
+                    order_id,
+                    account_id,
+                    eff_nb,
+                    eff_na
+                ],
+            )?;
+        }
+        tx.commit()?;
         drop(conn);
         self.restrict()?;
         Ok(())
+    }
+
+    /// Looks up ARI metadata by `(issuer_aki, serial_der)` (`RFC 9773` §4.1).
+    ///
+    /// # Errors
+    /// Returns an error when the database fails.
+    pub fn issued_cert_by_aki_serial(
+        &self,
+        issuer_aki: &[u8],
+        serial_der: &[u8],
+    ) -> Result<Option<IssuedCertRow>, StoreError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT cert_id, issuer_aki, serial_der, order_id, account_id, not_before, not_after
+             FROM issued_certificates
+             WHERE issuer_aki = ?1 AND serial_der = ?2",
+            params![issuer_aki, serial_der],
+            |row| {
+                Ok(IssuedCertRow {
+                    cert_id: row.get(0)?,
+                    issuer_aki: row.get(1)?,
+                    serial_der: row.get(2)?,
+                    order_id: row.get(3)?,
+                    account_id: row.get(4)?,
+                    not_before: row.get(5)?,
+                    not_after: row.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(StoreError::from)
     }
 
     /// Marks a non-valid order invalid.
@@ -1199,29 +1417,74 @@ fn account_by_thumb(conn: &Connection, thumb: &str) -> Result<Option<AccountRow>
 }
 
 fn order_by_id(conn: &Connection, id: &str) -> Result<Option<OrderRow>, StoreError> {
-    let sql = format!("SELECT {ORDER_COLS} FROM orders WHERE id = ?1");
+    let sql = format!(
+        "SELECT {ORDER_COLS} FROM orders o LEFT JOIN order_replaces r ON r.order_id = o.id WHERE o.id = ?1"
+    );
     conn.query_row(&sql, params![id], order_from_row)
         .optional()
         .map_err(StoreError::from)
 }
 
 fn authz_by_id(conn: &Connection, id: &str) -> Result<Option<AuthzView>, StoreError> {
-    conn.query_row(
-        "SELECT a.id, a.identifier_value, a.status, a.expires, a.order_id, o.expires, o.account_id, c.id, c.status, c.token, c.validated_at, c.error_type, c.error_detail
-         FROM authorizations a
-         JOIN orders o ON o.id = a.order_id
-         JOIN challenges c ON c.authz_id = a.id
-         WHERE a.id = ?1",
-        params![id],
-        authz_from_row,
-    )
-    .optional()
-    .map_err(StoreError::from)
+    let header: Option<(String, String, String, i64, String, i64, String)> = conn
+        .query_row(
+            "SELECT a.id, a.identifier_value, a.status, a.expires, a.order_id, o.expires, o.account_id
+             FROM authorizations a
+             JOIN orders o ON o.id = a.order_id
+             WHERE a.id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, name, status, expires, order_id, order_expires, account_id)) = header else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT id, type, status, token, validated_at, error_type, error_detail
+         FROM challenges
+         WHERE authz_id = ?1
+         ORDER BY CASE type WHEN 'http-01' THEN 0 WHEN 'dns-01' THEN 1 WHEN 'tls-alpn-01' THEN 2 ELSE 3 END, id ASC",
+    )?;
+    let rows = stmt.query_map(params![id], |row| {
+        Ok(ChallengeSummary {
+            id: row.get(0)?,
+            kind: row.get(1)?,
+            status: row.get(2)?,
+            token: row.get(3)?,
+            validated_at: row.get(4)?,
+            error_type: row.get(5)?,
+            error_detail: row.get(6)?,
+        })
+    })?;
+    let mut challenges = Vec::new();
+    for row in rows {
+        challenges.push(row?);
+    }
+    Ok(Some(AuthzView {
+        id,
+        name,
+        status,
+        expires,
+        order_id,
+        order_expires,
+        account_id,
+        challenges,
+    }))
 }
 
 fn challenge_by_id(conn: &Connection, id: &str) -> Result<Option<ChallengeView>, StoreError> {
     conn.query_row(
-        "SELECT c.id, c.token, c.status, c.validated_at, c.error_type, c.error_detail, a.id, a.status, a.expires, a.identifier_value, o.id, o.status, o.expires, o.account_id
+        "SELECT c.id, c.type, c.token, c.status, c.validated_at, c.error_type, c.error_detail, a.id, a.status, a.expires, a.identifier_value, o.id, o.status, o.expires, o.account_id
          FROM challenges c
          JOIN authorizations a ON a.id = c.authz_id
          JOIN orders o ON o.id = a.order_id
@@ -1239,7 +1502,7 @@ fn validated_names_tx(
     now: i64,
 ) -> Result<Vec<ValidatedName>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT a.identifier_value, c.validated_at
+        "SELECT a.identifier_value, c.type, c.validated_at
          FROM authorizations a
          JOIN challenges c ON c.authz_id = a.id
          WHERE a.order_id = ?1 AND a.status = 'valid' AND c.status = 'valid' AND a.expires > ?2",
@@ -1247,7 +1510,8 @@ fn validated_names_tx(
     let rows = stmt.query_map(params![order_id, now], |row| {
         Ok(ValidatedName {
             value: row.get(0)?,
-            validated_at: row.get::<_, Option<i64>>(1)?.unwrap_or(0),
+            method: row.get(1)?,
+            validated_at: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
         })
     })?;
     let mut names = Vec::new();
@@ -1285,43 +1549,27 @@ fn order_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OrderRow> {
         error_type: row.get(12)?,
         error_detail: row.get(13)?,
         created_at: row.get(14)?,
-    })
-}
-
-fn authz_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuthzView> {
-    Ok(AuthzView {
-        id: row.get(0)?,
-        name: row.get(1)?,
-        status: row.get(2)?,
-        expires: row.get(3)?,
-        order_id: row.get(4)?,
-        order_expires: row.get(5)?,
-        account_id: row.get(6)?,
-        challenge_id: row.get(7)?,
-        challenge_status: row.get(8)?,
-        token: row.get(9)?,
-        validated_at: row.get(10)?,
-        error_type: row.get(11)?,
-        error_detail: row.get(12)?,
+        replaces: row.get(15)?,
     })
 }
 
 fn challenge_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChallengeView> {
     Ok(ChallengeView {
         challenge_id: row.get(0)?,
-        token: row.get(1)?,
-        challenge_status: row.get(2)?,
-        validated_at: row.get(3)?,
-        error_type: row.get(4)?,
-        error_detail: row.get(5)?,
-        authz_id: row.get(6)?,
-        authz_status: row.get(7)?,
-        authz_expires: row.get(8)?,
-        name: row.get(9)?,
-        order_id: row.get(10)?,
-        order_status: row.get(11)?,
-        order_expires: row.get(12)?,
-        account_id: row.get(13)?,
+        challenge_type: row.get(1)?,
+        token: row.get(2)?,
+        challenge_status: row.get(3)?,
+        validated_at: row.get(4)?,
+        error_type: row.get(5)?,
+        error_detail: row.get(6)?,
+        authz_id: row.get(7)?,
+        authz_status: row.get(8)?,
+        authz_expires: row.get(9)?,
+        name: row.get(10)?,
+        order_id: row.get(11)?,
+        order_status: row.get(12)?,
+        order_expires: row.get(13)?,
+        account_id: row.get(14)?,
     })
 }
 
@@ -1409,7 +1657,7 @@ mod tests {
             .insert_account("thumb1", r#"{"kty":"EC"}"#, "[]")
             .map_err(|e| e.to_string())?;
         let InsertOrder::Created(order) = store
-            .insert_order(&acct.id, "mtc-tls-server", &["a.test".to_string()])
+            .insert_order(&acct.id, "mtc-tls-server", &["a.test".to_string()], None)
             .map_err(|e| e.to_string())?
         else {
             return Err("unexpected rate limit".into());
@@ -1419,7 +1667,7 @@ mod tests {
             .map_err(|e| e.to_string())?
             .ok_or("authz")?;
         let chall = store
-            .challenge(&authz.challenge_id)
+            .challenge(&authz.challenges[0].id)
             .map_err(|e| e.to_string())?
             .ok_or("chall")?;
         assert!(
@@ -1468,7 +1716,7 @@ mod tests {
 
         // Expired ready order transitions to invalid and cannot be claimed.
         let InsertOrder::Created(exp_order) = store
-            .insert_order(&acct.id, "mtc-tls-server", &["b.test".to_string()])
+            .insert_order(&acct.id, "mtc-tls-server", &["b.test".to_string()], None)
             .map_err(|e| e.to_string())?
         else {
             return Err("unexpected rate limit".into());
@@ -1478,7 +1726,7 @@ mod tests {
             .map_err(|e| e.to_string())?
             .ok_or("authz")?;
         let exp_chall = store
-            .challenge(&exp_authz.challenge_id)
+            .challenge(&exp_authz.challenges[0].id)
             .map_err(|e| e.to_string())?
             .ok_or("chall")?;
         assert!(

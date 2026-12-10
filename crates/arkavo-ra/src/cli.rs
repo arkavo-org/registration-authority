@@ -39,7 +39,31 @@ pub struct Cli {
     /// RA client private key PEM for mTLS to the CA.
     #[arg(long)]
     pub client_key: PathBuf,
-    /// http-01 address override, host=ip. Repeatable. Applies only to the challenge TCP connection.
+    /// http-01 and tls-alpn-01 address override, host=ip. Repeatable. Applies only to DCV TCP connections.
     #[arg(long = "resolve", value_name = "HOST=IP")]
     pub resolve: Vec<String>,
+    /// Public MTC CA Trust Anchor ID (dotted RELATIVE-OID) for CertificatePropertyList and ARI metadata.
+    #[arg(long, default_value = "32473.1001")]
+    pub ca_trust_anchor_id: String,
+    /// Optional JSON file describing ARI immediate-renewal serial ranges and explanation URLs.
+    #[arg(long)]
+    pub ari_notices: Option<PathBuf>,
+    /// Reject classical ES256 account JWS and require RFC 9964 ML-DSA (AKP) account keys.
+    #[arg(long, default_value_t = false)]
+    pub require_pq_account_jws: bool,
+    /// Upstream DNS resolver socket address for dns-01 TXT queries. Repeatable; defaults to /etc/resolv.conf.
+    #[arg(long = "dns-resolver", value_name = "ADDR")]
+    pub dns_resolver: Vec<SocketAddr>,
+    /// Require the DNSSEC Authenticated Data (AD) flag on dns-01 TXT responses.
+    #[arg(long, default_value_t = false)]
+    pub require_dnssec_ad: bool,
+    /// Remote MPIC vantage-point https:// base URL (authenticated over PQ mTLS). Repeatable.
+    #[arg(long = "mpic-vantage", value_name = "URL")]
+    pub mpic_vantage: Vec<String>,
+    /// Minimum number of agreeing MPIC vantage points required for corroboration.
+    #[arg(long)]
+    pub mpic_quorum: Option<usize>,
+    /// Optional PEM trust root for MPIC vantage-point PQ mTLS; defaults to --ca-server-root.
+    #[arg(long)]
+    pub mpic_root: Option<PathBuf>,
 }

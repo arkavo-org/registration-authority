@@ -160,7 +160,7 @@ async fn change_key(app: App, request: Request) -> Result<Response, AcmeProblem>
         .ok_or_else(|| AcmeProblem::unauthorized("account"))?;
     auth::require_active(&account)?;
     // RFC 8555 §7.3.5: inner JWS protected `url` MUST equal the outer request URL (`/acme/key-change`).
-    let inner = auth::verify_inner(&outer.payload, &url)?;
+    let inner = auth::verify_inner(&app, &outer.payload, &url)?;
     let account_url = {
         let id = &account.id;
         app.url(&format!("/acme/acct/{id}"))

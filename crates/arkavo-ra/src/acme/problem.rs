@@ -7,8 +7,7 @@ use serde_json::Value;
 
 pub(crate) const MALFORMED: &str = "urn:ietf:params:acme:error:malformed";
 pub(crate) const BAD_NONCE: &str = "urn:ietf:params:acme:error:badNonce";
-pub(crate) const BAD_SIGNATURE_ALGORITHM: &str =
-    "urn:ietf:params:acme:error:badSignatureAlgorithm";
+pub(crate) const BAD_SIGNATURE_ALGORITHM: &str = "urn:ietf:params:acme:error:badSignatureAlgorithm";
 pub(crate) const BAD_CSR: &str = "urn:ietf:params:acme:error:badCSR";
 pub(crate) const ACCOUNT_DOES_NOT_EXIST: &str = "urn:ietf:params:acme:error:accountDoesNotExist";
 pub(crate) const REJECTED_IDENTIFIER: &str = "urn:ietf:params:acme:error:rejectedIdentifier";
@@ -19,8 +18,11 @@ pub(crate) const ORDER_NOT_READY: &str = "urn:ietf:params:acme:error:orderNotRea
 pub(crate) const RATE_LIMITED: &str = "urn:ietf:params:acme:error:rateLimited";
 pub(crate) const SERVER_INTERNAL: &str = "urn:ietf:params:acme:error:serverInternal";
 pub(crate) const CONNECTION: &str = "urn:ietf:params:acme:error:connection";
+pub(crate) const DNS: &str = "urn:ietf:params:acme:error:dns";
+pub(crate) const TLS: &str = "urn:ietf:params:acme:error:tls";
 pub(crate) const INCORRECT_RESPONSE: &str = "urn:ietf:params:acme:error:incorrectResponse";
 pub(crate) const PROFILE_UNAVAILABLE: &str = "urn:arkavo:ra:error:profile-unavailable";
+pub(crate) const ALREADY_REPLACED: &str = "urn:ietf:params:acme:error:alreadyReplaced";
 
 pub(crate) struct AcmeProblem {
     type_name: &'static str,
@@ -84,6 +86,10 @@ impl AcmeProblem {
         Self::new(PROFILE_UNAVAILABLE, "profile unavailable")
     }
 
+    pub(crate) fn already_replaced() -> Self {
+        Self::new(ALREADY_REPLACED, "certificate already replaced")
+    }
+
     pub(crate) fn into_response(self) -> Response {
         problem_response(self.type_name, self.detail)
     }
@@ -126,6 +132,7 @@ pub(crate) fn status_for(type_name: &str) -> StatusCode {
     match type_name {
         UNAUTHORIZED => StatusCode::UNAUTHORIZED,
         USER_ACTION_REQUIRED | ORDER_NOT_READY | PROFILE_UNAVAILABLE => StatusCode::FORBIDDEN,
+        ALREADY_REPLACED => StatusCode::CONFLICT,
         RATE_LIMITED => StatusCode::TOO_MANY_REQUESTS,
         SERVER_INTERNAL => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::BAD_REQUEST,
@@ -163,10 +170,22 @@ pub(crate) fn empty(status: StatusCode, retry_after: Option<&str>) -> Response {
 pub(crate) fn pem_chain(pem: &str) -> Response {
     let builder = Response::builder()
         .status(StatusCode::OK)
+        .header(http::header::CONTENT_TYPE, crate::tai::MEDIA_PEM_CHAIN)
+        .header(http::header::VARY, "Accept");
+    match builder.body(Body::from(pem.to_string())) {
+        Ok(response) => response,
+        Err(_) => Response::new(Body::from(pem.to_string())),
+    }
+}
+
+pub(crate) fn pem_chain_with_properties(pem: &str) -> Response {
+    let builder = Response::builder()
+        .status(StatusCode::OK)
         .header(
             http::header::CONTENT_TYPE,
-            "application/pem-certificate-chain",
-        );
+            crate::tai::MEDIA_PEM_CHAIN_WITH_PROPERTIES,
+        )
+        .header(http::header::VARY, "Accept");
     match builder.body(Body::from(pem.to_string())) {
         Ok(response) => response,
         Err(_) => Response::new(Body::from(pem.to_string())),

@@ -1,51 +1,56 @@
 # arkavo-ra
 
-ACME registration authority (`RFC 8555`, `http-01` only) for the Arkavo MTC-only post-quantum PKI.
+ACME registration authority (`RFC 8555`, `RFC 9773` ARI, `TAI-08` / `PLANTS-09` `CertificatePropertyList`, `http-01` / `dns-01` / `tls-alpn-01` DCV with MPIC) for the Arkavo MTC-only post-quantum PKI.
 
-`arkavo-ra` terminates ACME over post-quantum TLS 1.3 (`X25519MLKEM768` / `MLKEM1024`, ML-DSA leaf certificates), validates domain control over HTTP-01, verifies subscriber ML-DSA PKCS#10 CSRs, and submits issuance requests to `arkavo-ca` over mutual TLS + ML-DSA-87 `COSE_Sign1` (`arkavo-ca-api`).
+`arkavo-ra` terminates ACME over post-quantum TLS 1.3 (`X25519MLKEM768` / `MLKEM1024`, ML-DSA leaf certificates), validates domain control (`http-01`, `dns-01`, `tls-alpn-01`) with Multi-Perspective Issuance Corroboration (MPIC), verifies subscriber ML-DSA PKCS#10 CSRs, and submits issuance requests to `arkavo-ca` over mutual TLS + ML-DSA-87 `COSE_Sign1` (`arkavo-ca-api`).
 
 ## Key-Separation & Repository Boundaries
 
 `registration-authority` and `certificate-authority` are strictly privilege-separated:
 
 - **What `arkavo-ra` holds:**
-  - ACME accounts, orders, authorizations, challenges, and nonces (SQLite WAL, mode `0600`, symlinks refused).
-  - Its own ML-DSA-87 COSE client key (`--cose-key`), ACME TLS server identity (`--server-cert` / `--server-key`), mTLS client identity for the CA (`--client-cert` / `--client-key`), and CA server trust root (`--ca-server-root`).
+  - ACME accounts, orders, authorizations, challenges, nonces, and ARI lookup metadata keyed on `(issuer_aki, serial_der)` (never full outer certificate DER; SQLite WAL, mode `0600`, symlinks refused).
+  - Its own ML-DSA-87 COSE client key (`--cose-key`), ACME TLS server identity (`--server-cert` / `--server-key`), mTLS client identity for the CA (`--client-cert` / `--client-key`), and CA/MPIC server trust roots (`--ca-server-root`, optional `--mpic-root`).
   - At startup, `arkavo-ra` verifies that all configured SPKIs (`cose_key`, `server_cert` leaf, `client_cert` leaf, and `ca_server_root`) are pairwise distinct.
 - **What `arkavo-ra` never holds:**
   - No CA cosigner, log-operator, X.509 issuer, or mirror signing key flag, file, environment variable, or API exists in `arkavo-ra`.
-  - Challenge tokens and key authorizations are never emitted to `tracing`.
+  - Challenge tokens, key authorizations, and validation digests are never emitted to `tracing` or `Debug` logs.
 - **What `arkavo-ca` never sees:**
   - ACME accounts, orders, authorizations, challenge tokens, or key authorizations are never transmitted to the CA API.
 
 ## MTC-Only ACME Directory & Endpoints
 
-`arkavo-ra` serves an MTC-only ACME surface aligned with `draft-ietf-plants-merkle-tree-certs-09` and `arkavo-ca`:
+`arkavo-ra` serves an MTC-only ACME surface aligned with `draft-ietf-plants-merkle-tree-certs-09`, `draft-ietf-tls-trust-anchor-ids-08`, and `arkavo-ca`:
 
 | Method | Path | Behavior |
 |---|---|---|
-| `GET` | `/acme/directory` | Directory document. Advertises `meta.profiles.mtc` only. Keeps `"revokeCert": null`, `"newAuthz": null`, and `"renewalInfo": null` for `instant-acme` 0.8.6 deserialization compatibility. |
+| `GET` | `/acme/directory` | Directory document. Advertises `meta.profiles.mtc` only and `"renewalInfo": "<external_base>/acme/renewal-info"`. Keeps `"revokeCert": null` and `"newAuthz": null` for `instant-acme` 0.8.6 deserialization compatibility. |
 | `HEAD`, `GET` | `/acme/new-nonce` | Returns a fresh 128-bit `Replay-Nonce` (`200 OK` on `HEAD`, `204 No Content` on `GET`). Active SQLite nonces are bounded with oldest-first eviction. |
 | `GET` | `/acme/terms` | Terms of service text. |
 | `GET` | `/acme/profile/mtc` | Profile description (`404` for any other profile, including `x509`). |
-| `POST` | `/acme/new-account` | Account creation & `onlyReturnExisting` (`RFC 8555` §7.3). Accepts `ES256` and `RFC 9964` `ML-DSA-44` / `ML-DSA-65` / `ML-DSA-87` (`kty: "AKP"`). Unsupported JWS `alg` returns HTTP `400` `badSignatureAlgorithm`. |
+| `GET` | `/acme/renewal-info/{certID}` | Unauthenticated `RFC 9773` §4.1 ACME Renewal Information endpoint. Parses strict `base64url_nopad(AKI.keyIdentifier) "." base64url_nopad(DER_value_octets(serialNumber))`, returning `suggestedWindow`, optional `explanationURL`, and `Retry-After` (with immediate renewal windows for serial ranges in `--ari-notices`), or `400`/`404` `application/problem+json`. |
+| `POST` | `/acme/new-account` | Account creation & `onlyReturnExisting` (`RFC 8555` §7.3). Accepts `ES256` (unless `--require-pq-account-jws` is set) and `RFC 9964` `ML-DSA-44` / `ML-DSA-65` / `ML-DSA-87` (`kty: "AKP"`). Unsupported or disallowed JWS `alg` returns HTTP `400` `badSignatureAlgorithm`. |
 | `POST` | `/acme/acct/{id}` | POST-as-GET, contact update, and account deactivation. |
 | `POST` | `/acme/acct/{id}/orders` | POST-as-GET list of order URLs for the account. |
-| `POST` | `/acme/key-change` | Key rotation (`RFC 8555` §7.3.5): inner JWS protected `url` must equal `/acme/key-change` (no `nonce` or `kid`); inner payload `account` must equal `/acme/acct/{id}`; key collisions return `409 Conflict` with `Location`. |
-| `POST` | `/acme/new-order` | DNS identifiers only (lowercase LDH, no wildcards/underscores). Omitted or `"mtc"` profile maps to CA wire profile `mtc-tls-server`; any other profile string (including `"x509"`) is rejected as `malformed` without calling the CA. Enforces 10 orders per account per rolling hour (`429 rateLimited`). |
-| `POST` | `/acme/authz/{id}` | POST-as-GET and authorization deactivation. Enforces expiry against current time. |
-| `POST` | `/acme/chall/{id}` | Triggers `http-01` validation on TCP port 80 with no redirects, `Transfer-Encoding: chunked` support (`RFC 9112` §7.1), SSRF blocking of non-global IPs in `SystemResolver`, and a 15 s overall fetch deadline. Enforces order and authorization expiry. |
+| `POST` | `/acme/key-change` | Key rotation (`RFC 8555` §7.3.5): inner JWS protected `url` must equal `/acme/key-change` (no `nonce` or `kid`); inner payload `account` must equal `/acme/acct/{id}`; key collisions return `409 Conflict` with `Location`. Enforces `--require-pq-account-jws` on both outer and inner JWS. |
+| `POST` | `/acme/new-order` | DNS identifiers only (lowercase LDH, no wildcards/underscores). Omitted or `"mtc"` profile maps to CA wire profile `mtc-tls-server`; any other profile string (including `"x509"`) is rejected as `malformed` without calling the CA. Supports optional `RFC 9773` §5 `replaces` (`certID` ownership, identifier overlap, and `409 alreadyReplaced` checks). Enforces 10 orders per account per rolling hour (`429 rateLimited`). |
+| `POST` | `/acme/authz/{id}` | POST-as-GET and authorization deactivation. Offers `http-01` (first), `dns-01`, and `tls-alpn-01` challenges. Enforces expiry against current time. |
+| `POST` | `/acme/chall/{id}` | Triggers `http-01` (TCP port 80, no redirects, chunked decoding, SSRF blocking, 15 s deadline), `dns-01` (`_acme-challenge.<domain>` TXT over async UDP+EDNS0/TCP with optional `--require-dnssec-ad`), or `tls-alpn-01` (`RFC 8737`, TCP port 443, SNI `<domain>`, ALPN `acme-tls/1`, critical `id-pe-acmeIdentifier` `1.3.6.1.5.5.7.1.31`, SSRF blocking, 15 s deadline). Enforces MPIC quorum (required `>= 2` for non-`.test` domains; `.test` local testbeds work without remote vantages). |
 | `POST` | `/acme/order/{id}` | POST-as-GET order state; polls CA status while `processing` and transitions expired `pending`/`ready` orders to `invalid`. |
-| `POST` | `/acme/order/{id}/finalize` | Verifies ML-DSA PKCS#10 PoP, exact dNSName match, absence of `BasicConstraints(cA=TRUE)`, `KeyUsage(keyCertSign|cRLSign)`, and duplicate `SubjectAltName` extensions; atomically claims finalization; submits to CA `POST /v1/issue`. |
-| `POST` | `/acme/cert/{id}` | POST-as-GET returns the standalone MTC as `application/pem-certificate-chain`. |
+| `POST` | `/acme/order/{id}/finalize` | Verifies ML-DSA PKCS#10 PoP, exact dNSName match, absence of `BasicConstraints(cA=TRUE)`, `KeyUsage(keyCertSign|cRLSign)`, and duplicate `SubjectAltName` extensions; atomically claims finalization; submits to CA `POST /v1/issue` with the validated `Validation.method`. |
+| `POST` | `/acme/cert/{id}` | POST-as-GET with `Vary: Accept`. Defaults to `application/pem-certificate-chain`; serves `application/pem-certificate-chain-with-properties` (`TAI-08` §§7.1–7.5 / `PLANTS-09` §9.2 strict `RFC 7468` PEM with `CERTIFICATE PROPERTIES` first, raw unprefixed `trust_anchor_id` type `0` and standalone `trust_anchor_groups` type `1`, never emitting reserved type `2`) when explicitly accepted by the client. |
 
-**Revocation note:** `/acme/revoke-cert` is intentionally absent (`404 Not Found` and `"revokeCert": null` in `/acme/directory`). MTC revocation uses short validity windows (`<= 7 days`) and `PLANTS-09` §7.5 `revoked_ranges` in relying-party trust bundles.
+**Notes & coordination:**
+- **Revocation:** `/acme/revoke-cert` is intentionally absent (`404 Not Found` and `"revokeCert": null` in `/acme/directory`). MTC revocation uses short validity windows (`<= 7 days`), `RFC 9773` ARI immediate-renewal windows, and `PLANTS-09` §7.5 `revoked_ranges` in relying-party trust bundles.
+- **Deferred landmark alternate (issue #4):** `arkavo-ra` intentionally does NOT advertise `Link: rel="acme-optional-alternate"` or serve `/acme/cert/{id}/landmark` until `arkavo-ca` landmark allocation ships.
+- **`arkavo-ca` `Validation.method` coordination:** `arkavo-ra` exposes `http-01` first in each authorization and forwards the validated method (`"http-01"`, `"dns-01"`, or `"tls-alpn-01"`) in `IssueRequest.identifiers[].validation.method`. Because `arkavo-ca`'s `policy.rs::validation_fresh` currently accepts only `"http-01"`, existing `.test` and `mtc-testbed` flows work seamlessly out of the box; enabling live CA issuance via `dns-01` or `tls-alpn-01` requires updating `arkavo-ca`'s `validation_fresh` method allowlist in `arkavo-org/certificate-authority`.
 
 ## Hardening Controls
 
 - **Listener & HTTP/1.1 limits:** HTTP/1.1-only, concurrent TLS connection cap (`128`), 10 s TLS handshake timeout, 10 s HTTP header read timeout, max 32 headers, 32 KiB header buffer, 256 KiB body cap, 64 concurrent in-flight ACME requests with load shedding, 30 s per-request timeout, and `X-Content-Type-Options: nosniff` + `Cache-Control: no-store` on every response.
-- **SSRF & slow-drip protection:** `SystemResolver` runs via `tokio::task::spawn_blocking` with a timeout and rejects loopback, RFC 1918 private, CGNAT (`100.64.0.0/10`), link-local / cloud metadata (`169.254.0.0/16`), IPv6 ULA (`fc00::/7`), IPv6 link-local (`fe80::/10`), multicast, unspecified, and IPv4-mapped non-global addresses. Explicit `--resolve HOST=IP` overrides remain allowed for local testbeds.
-- **CA client hardening:** Validates `--ca-base` and `--external-base` are clean `https://` URLs with no embedded credentials, query, or fragment; fails closed if the system clock is unavailable; caps CA HTTP responses at 1 MiB.
+- **SSRF & slow-drip protection:** `SystemResolver` runs via `tokio::task::spawn_blocking` with a timeout and rejects loopback, RFC 1918 private, CGNAT (`100.64.0.0/10`), link-local / cloud metadata (`169.254.0.0/16`), IPv6 ULA (`fc00::/7`), IPv6 link-local (`fe80::/10`), multicast, unspecified, and IPv4-mapped non-global addresses for both `http-01` and `tls-alpn-01`. Explicit `--resolve HOST=IP` overrides remain allowed for local testbeds.
+- **MPIC fail-closed quorum:** Remote vantage points (`POST /v1/corroborate`) are queried concurrently over PQ mTLS; any quorum shortfall, timeout, disagreement, or malformed/oversized response fails closed without logging challenge tokens or digests. Non-`.test` domains fail closed unless MPIC is configured with quorum `>= 2`.
+- **CA client hardening:** Validates `--ca-base`, `--external-base`, and `--mpic-vantage` are clean `https://` URLs with no embedded credentials, query, or fragment; fails closed if the system clock is unavailable; caps CA HTTP responses at 1 MiB.
 - **Storage hygiene:** Rejects symlinks on the SQLite database, WAL/SHM sidecars, and parent directory; creates new parent directories with mode `0700`; enforces mode `0600` on database files and propagates permission errors; caps active rows in `nonces`.
 
 ## CLI Flags
@@ -68,7 +73,15 @@ arkavo-ra [OPTIONS] --sqlite <PATH> --ca-base <URL> --cose-key <PATH> \
 | `--ca-server-root <PATH>` | *(required)* | CA restricted API TLS server root certificate PEM. |
 | `--client-cert <PATH>` | *(required)* | RA client certificate PEM for mTLS to the CA (ML-DSA leaf). |
 | `--client-key <PATH>` | *(required)* | RA client private key PEM for mTLS to the CA (mode `0600`). |
-| `--resolve <HOST=IP>` | *(repeatable)* | Explicit `http-01` host-to-IP override for local testbeds (applies only to the challenge TCP connection on port 80). |
+| `--resolve <HOST=IP>` | *(repeatable)* | Explicit `http-01` and `tls-alpn-01` host-to-IP override for local testbeds (applies only to DCV TCP connections). |
+| `--ca-trust-anchor-id <OID>` | `32473.1001` | Public MTC CA Trust Anchor ID (dotted `RELATIVE-OID`) used for `CertificatePropertyList` metadata and ARI fallback AKI. |
+| `--ari-notices <PATH>` | *(none)* | Optional JSON file specifying ARI immediate-renewal serial ranges and `explanationURL` notices. |
+| `--require-pq-account-jws` | `false` | When set, rejects classical `ES256` on `/acme/new-account`, `/acme/key-change`, and authenticated `kid` requests with HTTP `400` `badSignatureAlgorithm`, accepting `ML-DSA-44/65/87` (`kty: "AKP"`). |
+| `--dns-resolver <ADDR>` | *(`/etc/resolv.conf`)* | Repeatable upstream DNS resolver socket address for `dns-01` TXT queries. |
+| `--require-dnssec-ad` | `false` | Require the DNSSEC Authenticated Data (`AD`) flag on `dns-01` TXT responses. |
+| `--mpic-vantage <URL>` | *(none)* | Repeatable remote MPIC vantage-point `https://` base URL queried over PQ mTLS (`POST /v1/corroborate`). |
+| `--mpic-quorum <N>` | *(vantage count)* | Minimum agreeing MPIC vantage points required for corroboration (non-`.test` domains require `>= 2`). |
+| `--mpic-root <PATH>` | *(`--ca-server-root`)* | Optional PEM trust root for MPIC vantage-point PQ mTLS. |
 
 ## Building & Testing
 
@@ -76,13 +89,16 @@ This workspace expects `arkavo-org/certificate-authority` checked out as a sibli
 
 ```sh
 # Build the binary
-cargo build --offline --bin arkavo-ra
+cargo build --offline --locked --bin arkavo-ra
 
 # Run unit and port-80 http-01 integration tests (requires binding TCP port 80)
-cargo test -p arkavo-ra --offline -- --test-threads=1
+cargo test -p arkavo-ra --offline --locked -- --test-threads=1
 
 # Run strict clippy checks
-cargo clippy --workspace --all-targets --offline -- -D warnings
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings
+
+# Run supply-chain policy and advisory checks
+cargo deny check && cargo audit
 
 # Run cross-repo end-to-end MTC acceptance test (from registration-authority/)
 cargo test --manifest-path ../certificate-authority/Cargo.toml -p mtc-testbed --offline -- --test-threads=1

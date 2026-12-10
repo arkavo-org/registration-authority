@@ -1,19 +1,28 @@
-//! Authorization objects and http-01 challenge attempts.
+//! Authorization objects and DCV challenge attempts (`http-01`, `dns-01`,
+//! `tls-alpn-01`) with optional Multi-Perspective Issuance Corroboration (MPIC).
 //!
-//! The token is returned to the client and stored. It is not a tracing field.
+//! Challenge tokens, key authorizations, and validation digests are never
+//! written to `tracing`.
 
+use aws_lc_rs::digest::{SHA256, digest};
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use http::StatusCode;
 
+use crate::dns01;
 use crate::http01::{Http01Error, Http01Outcome};
+use crate::mpic::{self, CorroborationRequest};
 use crate::serve::App;
-use crate::store::ChallengeMark;
-use crate::util::try_unix_now_i64;
+use crate::store::{ChallengeMark, ChallengeView};
+use crate::tls_alpn01::TlsAlpn01Error;
+use crate::util::{sha256_hex, try_unix_now_i64};
 
 use super::auth::{self, PostMode};
 use super::json;
-use super::problem::{self, AcmeProblem, CONNECTION, INCORRECT_RESPONSE, SERVER_INTERNAL};
+use super::problem::{
+    self, AcmeProblem, CONNECTION, DNS, INCORRECT_RESPONSE, MALFORMED, SERVER_INTERNAL, TLS,
+    UNAUTHORIZED,
+};
 
 pub(crate) async fn authz(
     State(app): State<App>,
@@ -61,7 +70,9 @@ async fn read_authz(app: App, id: String, request: Request) -> Result<Response, 
             .deactivate_authz(&view.id, &view.order_id)
             .map_err(auth::store_problem)?;
         if !updated {
-            return Err(AcmeProblem::malformed("authorization cannot be deactivated"));
+            return Err(AcmeProblem::malformed(
+                "authorization cannot be deactivated",
+            ));
         }
         let fresh = app
             .store
@@ -125,7 +136,7 @@ async fn respond_challenge(
     let token = &view.token;
     let thumb = &account.thumbprint;
     let key_auth = format!("{token}.{thumb}");
-    let mark = challenge_mark(&app, &view.name, token, key_auth.as_bytes()).await;
+    let mark = challenge_mark(&app, &view, key_auth.as_bytes()).await;
     let status = match &mark {
         ChallengeMark::Valid { .. } => "valid",
         ChallengeMark::Invalid { .. } => "invalid",
@@ -134,7 +145,7 @@ async fn respond_challenge(
         target: "arkavo_ra",
         authz_id = %view.authz_id,
         name = %view.name,
-        method = "http-01",
+        method = %view.challenge_type,
         status,
         "challenge.result"
     );
@@ -157,14 +168,62 @@ async fn respond_challenge(
     ))
 }
 
-async fn challenge_mark(app: &App, name: &str, token: &str, key_auth: &[u8]) -> ChallengeMark {
-    match app.http01.fetch(name, token).await {
-        Ok(Http01Outcome::Body { status: 200, body }) if body == key_auth => {
-            match try_unix_now_i64() {
-                Some(at) => ChallengeMark::Valid { at },
-                None => invalid(SERVER_INTERNAL, "system clock unavailable"),
-            }
+async fn challenge_mark(app: &App, view: &ChallengeView, key_auth: &[u8]) -> ChallengeMark {
+    let local_err = match view.challenge_type.as_str() {
+        "http-01" => verify_local_http01(app, &view.name, &view.token, key_auth).await,
+        "dns-01" => verify_local_dns01(app, &view.name, key_auth).await,
+        "tls-alpn-01" => verify_local_tls_alpn01(app, &view.name, key_auth).await,
+        _ => Some(invalid(MALFORMED, "unsupported challenge type")),
+    };
+    if let Some(mark) = local_err {
+        return mark;
+    }
+
+    // Multi-Perspective Issuance Corroboration (MPIC):
+    // - Always enforced when remote vantage points are configured.
+    // - Strictly required (quorum >= 2) for all non-.test domains; fails closed if absent.
+    // - Local .test testbed flows work seamlessly without remote vantage points.
+    if let Some(corroborator) = &app.corroborator {
+        let req = build_corroboration_request(view, key_auth);
+        let outcome = corroborator.corroborate(&req).await;
+        tracing::info!(
+            target: "arkavo_ra",
+            authz_id = %view.authz_id,
+            name = %view.name,
+            method = %view.challenge_type,
+            mpic_agreed = outcome.agreed,
+            mpic_attempted = outcome.attempted,
+            mpic_required = outcome.required,
+            corroborated = outcome.corroborated,
+            "challenge.corroboration"
+        );
+        if !mpic::is_test_domain(&view.name) && outcome.required < mpic::MIN_PUBLIC_MPIC_QUORUM {
+            return invalid(UNAUTHORIZED, "insufficient corroboration quorum");
         }
+        if !outcome.corroborated {
+            return invalid(UNAUTHORIZED, "multi-perspective corroboration failed");
+        }
+    } else if !mpic::is_test_domain(&view.name) {
+        return invalid(
+            UNAUTHORIZED,
+            "multi-perspective corroboration required for non-.test domain",
+        );
+    }
+
+    match try_unix_now_i64() {
+        Some(at) => ChallengeMark::Valid { at },
+        None => invalid(SERVER_INTERNAL, "system clock unavailable"),
+    }
+}
+
+async fn verify_local_http01(
+    app: &App,
+    name: &str,
+    token: &str,
+    key_auth: &[u8],
+) -> Option<ChallengeMark> {
+    match app.http01.fetch(name, token).await {
+        Ok(Http01Outcome::Body { status: 200, body }) if body == key_auth => None,
         Ok(Http01Outcome::Redirect { .. })
         | Err(
             Http01Error::Resolve
@@ -172,8 +231,63 @@ async fn challenge_mark(app: &App, name: &str, token: &str, key_auth: &[u8]) -> 
             | Http01Error::Timeout
             | Http01Error::Protocol
             | Http01Error::TooLarge,
-        ) => invalid(CONNECTION, "connection failed"),
-        Ok(Http01Outcome::Body { .. }) => invalid(INCORRECT_RESPONSE, "incorrect response"),
+        ) => Some(invalid(CONNECTION, "connection failed")),
+        Ok(Http01Outcome::Body { .. }) => Some(invalid(INCORRECT_RESPONSE, "incorrect response")),
+    }
+}
+
+async fn verify_local_dns01(app: &App, name: &str, key_auth: &[u8]) -> Option<ChallengeMark> {
+    let fqdn = dns01::challenge_fqdn(name);
+    let expected = dns01::expected_txt_value(key_auth);
+    match app.dns01.lookup_txt(&fqdn).await {
+        Ok(records) if records.iter().any(|value| value == &expected) => None,
+        Ok(_) => Some(invalid(INCORRECT_RESPONSE, "incorrect response")),
+        Err(_) => Some(invalid(DNS, "dns validation failed")),
+    }
+}
+
+async fn verify_local_tls_alpn01(app: &App, name: &str, key_auth: &[u8]) -> Option<ChallengeMark> {
+    let raw_digest = digest(&SHA256, key_auth);
+    let Ok(expected): Result<[u8; 32], _> = raw_digest.as_ref().try_into() else {
+        return Some(invalid(SERVER_INTERNAL, "digest failed"));
+    };
+    match app.tls_alpn01.verify(name, expected).await {
+        Ok(()) => None,
+        Err(TlsAlpn01Error::Resolve | TlsAlpn01Error::Connect | TlsAlpn01Error::Timeout) => {
+            Some(invalid(CONNECTION, "connection failed"))
+        }
+        Err(TlsAlpn01Error::Tls | TlsAlpn01Error::AlpnMismatch) => {
+            Some(invalid(TLS, "tls-alpn-01 handshake failed"))
+        }
+        Err(TlsAlpn01Error::InvalidCert | TlsAlpn01Error::DigestMismatch) => {
+            Some(invalid(INCORRECT_RESPONSE, "incorrect response"))
+        }
+    }
+}
+
+fn build_corroboration_request(view: &ChallengeView, key_auth: &[u8]) -> CorroborationRequest {
+    match view.challenge_type.as_str() {
+        "http-01" => CorroborationRequest {
+            method: "http-01".to_owned(),
+            domain: view.name.clone(),
+            token: Some(view.token.clone()),
+            expected_sha256: Some(sha256_hex(key_auth)),
+            expected_txt: None,
+        },
+        "dns-01" => CorroborationRequest {
+            method: "dns-01".to_owned(),
+            domain: view.name.clone(),
+            token: None,
+            expected_sha256: None,
+            expected_txt: Some(dns01::expected_txt_value(key_auth)),
+        },
+        _ => CorroborationRequest {
+            method: view.challenge_type.clone(),
+            domain: view.name.clone(),
+            token: None,
+            expected_sha256: Some(sha256_hex(key_auth)),
+            expected_txt: None,
+        },
     }
 }
 

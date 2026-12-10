@@ -14,10 +14,15 @@ use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
 use crate::acme;
+use crate::ari::AriPolicy;
 use crate::ca::CaClient;
+use crate::dns01::{Dns01Resolver, UdpTcpDnsResolver};
 use crate::error::RaError;
-use crate::http01::Http01Client;
+use crate::http01::{Http01Client, SystemResolver};
+use crate::mpic::Corroborator;
 use crate::store::Store;
+use crate::tai::TrustAnchorId;
+use crate::tls_alpn01::{TcpTlsAlpn01, TlsAlpn01Client};
 
 /// Maximum concurrent TLS connections accepted on the ACME listener.
 pub const MAX_ACME_CONNECTIONS: usize = 128;
@@ -34,6 +39,12 @@ pub struct App {
     pub(crate) store: Store,
     pub(crate) ca: Arc<dyn CaClient>,
     pub(crate) http01: Arc<dyn Http01Client>,
+    pub(crate) dns01: Arc<dyn Dns01Resolver>,
+    pub(crate) tls_alpn01: Arc<dyn TlsAlpn01Client>,
+    pub(crate) corroborator: Option<Arc<dyn Corroborator>>,
+    pub(crate) require_pq_account_jws: bool,
+    pub(crate) ca_trust_anchor_id: TrustAnchorId,
+    pub(crate) ari_policy: AriPolicy,
 }
 
 impl App {
@@ -49,7 +60,56 @@ impl App {
             store,
             ca,
             http01,
+            dns01: Arc::new(UdpTcpDnsResolver::new(Vec::new(), false)),
+            tls_alpn01: Arc::new(TcpTlsAlpn01::new(SystemResolver)),
+            corroborator: None,
+            require_pq_account_jws: false,
+            ca_trust_anchor_id: TrustAnchorId::arkavo_default(),
+            ari_policy: AriPolicy::default(),
         }
+    }
+
+    /// Configures the `dns-01` TXT resolver.
+    #[must_use]
+    pub fn with_dns01(mut self, dns01: Arc<dyn Dns01Resolver>) -> Self {
+        self.dns01 = dns01;
+        self
+    }
+
+    /// Configures the `tls-alpn-01` validator client.
+    #[must_use]
+    pub fn with_tls_alpn01(mut self, tls_alpn01: Arc<dyn TlsAlpn01Client>) -> Self {
+        self.tls_alpn01 = tls_alpn01;
+        self
+    }
+
+    /// Configures remote Multi-Perspective Issuance Corroboration (MPIC).
+    #[must_use]
+    pub fn with_corroborator(mut self, corroborator: Arc<dyn Corroborator>) -> Self {
+        self.corroborator = Some(corroborator);
+        self
+    }
+
+    /// Enables or disables strict post-quantum ML-DSA (`RFC 9964` AKP) account JWS enforcement.
+    #[must_use]
+    pub fn with_require_pq_account_jws(mut self, require: bool) -> Self {
+        self.require_pq_account_jws = require;
+        self
+    }
+
+    /// Configures the public CA Trust Anchor ID used for `CertificatePropertyList`
+    /// metadata and ARI fallback AKI.
+    #[must_use]
+    pub fn with_ca_trust_anchor_id(mut self, id: TrustAnchorId) -> Self {
+        self.ca_trust_anchor_id = id;
+        self
+    }
+
+    /// Configures the `RFC 9773` ARI policy (renewal windows and incident notices).
+    #[must_use]
+    pub fn with_ari_policy(mut self, policy: AriPolicy) -> Self {
+        self.ari_policy = policy;
+        self
     }
 
     pub(crate) fn url(&self, path: &str) -> String {
