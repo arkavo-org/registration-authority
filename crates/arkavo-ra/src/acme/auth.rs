@@ -63,14 +63,18 @@ pub(crate) fn verify_post(
         return Err(AcmeProblem::unauthorized("url"));
     }
     match mode {
-        PostMode::Jwk => verify_jwk(parsed),
+        PostMode::Jwk => verify_jwk(app, parsed),
         PostMode::Kid => verify_kid(app, parsed),
     }
 }
 
 /// Inner key-change JWS (RFC 8555 §7.3.5). Must carry `jwk`, must not carry
 /// `kid` or `nonce`, and its `url` must match the outer request URL.
-pub(crate) fn verify_inner(body: &[u8], expected_url: &str) -> Result<VerifiedPost, AcmeProblem> {
+pub(crate) fn verify_inner(
+    app: &App,
+    body: &[u8],
+    expected_url: &str,
+) -> Result<VerifiedPost, AcmeProblem> {
     let parsed = jws::parse(body).map_err(map_jws)?;
     if parsed.header.kid.is_some() || parsed.header.nonce.is_some() {
         return Err(AcmeProblem::malformed("inner jws"));
@@ -78,7 +82,7 @@ pub(crate) fn verify_inner(body: &[u8], expected_url: &str) -> Result<VerifiedPo
     if parsed.header.url != expected_url {
         return Err(AcmeProblem::unauthorized("url"));
     }
-    verify_jwk(parsed)
+    verify_jwk(app, parsed)
 }
 
 pub(crate) fn require_active(account: &AccountRow) -> Result<(), AcmeProblem> {
@@ -89,13 +93,14 @@ pub(crate) fn require_active(account: &AccountRow) -> Result<(), AcmeProblem> {
     }
 }
 
-fn verify_jwk(parsed: ParsedJws) -> Result<VerifiedPost, AcmeProblem> {
+fn verify_jwk(app: &App, parsed: ParsedJws) -> Result<VerifiedPost, AcmeProblem> {
     let jwk = parsed
         .header
         .jwk
         .clone()
         .ok_or_else(|| AcmeProblem::malformed("jwk"))?;
-    let thumb = jws::verify(&parsed, &jwk).map_err(map_jws)?;
+    let thumb =
+        jws::verify_with_policy(&parsed, &jwk, app.require_pq_account_jws).map_err(map_jws)?;
     Ok(VerifiedPost {
         payload: parsed.payload,
         thumb,
@@ -105,6 +110,9 @@ fn verify_jwk(parsed: ParsedJws) -> Result<VerifiedPost, AcmeProblem> {
 }
 
 fn verify_kid(app: &App, parsed: ParsedJws) -> Result<VerifiedPost, AcmeProblem> {
+    if app.require_pq_account_jws && parsed.header.alg == "ES256" {
+        return Err(AcmeProblem::bad_signature_algorithm());
+    }
     let kid = parsed
         .header
         .kid
@@ -121,12 +129,15 @@ fn verify_kid(app: &App, parsed: ParsedJws) -> Result<VerifiedPost, AcmeProblem>
         return Err(AcmeProblem::unauthorized("kid"));
     }
     let jwk = stored_jwk(&account)?;
-    let thumb = jws::verify(&parsed, &jwk).map_err(|err| match err {
-        // The stored account key is already validated; a key-type/level mismatch
-        // against the request's JWS `alg` means the caller signed with the wrong key.
-        JwsError::BadKey => AcmeProblem::unauthorized("signature"),
-        other => map_jws(other),
-    })?;
+    let thumb =
+        jws::verify_with_policy(&parsed, &jwk, app.require_pq_account_jws).map_err(|err| {
+            match err {
+                // The stored account key is already validated; a key-type/level mismatch
+                // against the request's JWS `alg` means the caller signed with the wrong key.
+                JwsError::BadKey => AcmeProblem::unauthorized("signature"),
+                other => map_jws(other),
+            }
+        })?;
     if thumb != account.thumbprint {
         return Err(AcmeProblem::unauthorized("thumbprint"));
     }

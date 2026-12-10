@@ -7,9 +7,11 @@ use axum::response::Response;
 use http::StatusCode;
 use serde_json::Value;
 
+use crate::ari::AriCertId;
 use crate::names::normalize_dns;
 use crate::serve::App;
 use crate::store::{AccountRow, InsertOrder, OrderRow};
+use crate::tai::{self, CertificatePropertyList, TrustAnchorId};
 
 use super::auth::{self, PostMode};
 use super::finalize;
@@ -63,10 +65,25 @@ async fn create_order(app: App, request: Request) -> Result<Response, AcmeProble
     let parsed = parse_new_order(&post.payload)?;
     match app
         .store
-        .insert_order(&account.id, parsed.wire, &parsed.names)
+        .insert_order(
+            &account.id,
+            parsed.wire,
+            &parsed.names,
+            parsed.replaces.as_ref(),
+        )
         .map_err(auth::store_problem)?
     {
         InsertOrder::RateLimited => Err(AcmeProblem::rate_limited()),
+        InsertOrder::ReplacesNotFound => {
+            Err(AcmeProblem::malformed("replaces certificate not found"))
+        }
+        InsertOrder::ReplacesUnauthorized => {
+            Err(AcmeProblem::unauthorized("replaces account mismatch"))
+        }
+        InsertOrder::ReplacesMismatch => {
+            Err(AcmeProblem::malformed("replaces identifier mismatch"))
+        }
+        InsertOrder::AlreadyReplaced => Err(AcmeProblem::already_replaced()),
         InsertOrder::Created(created) => {
             let names = parsed.names.join(",");
             tracing::info!(
@@ -107,6 +124,7 @@ async fn read_order(app: App, id: String, request: Request) -> Result<Response, 
 
 async fn read_certificate(app: App, id: String, request: Request) -> Result<Response, AcmeProblem> {
     let url = app.url(&format!("/acme/cert/{id}"));
+    let wants_props = tai::accepts_certificate_properties(request.headers());
     let body = auth::read_jose(request).await?;
     let post = auth::verify_post(&app, &body, &url, PostMode::Kid)?;
     if !post.payload.is_empty() {
@@ -119,12 +137,23 @@ async fn read_certificate(app: App, id: String, request: Request) -> Result<Resp
     let Some(pem) = order.certificate_pem.filter(|_| order.status == "valid") else {
         return Err(AcmeProblem::order_not_ready());
     };
-    Ok(problem::pem_chain(&pem))
+    if wants_props {
+        let ca_id =
+            TrustAnchorId::from_cert_pem(&pem).unwrap_or_else(|| app.ca_trust_anchor_id.clone());
+        let props = CertificatePropertyList::for_standalone_mtc(&ca_id)
+            .map_err(|_| AcmeProblem::internal())?;
+        let combined = tai::encode_pem_chain_with_properties(&props, &pem)
+            .map_err(|_| AcmeProblem::internal())?;
+        Ok(problem::pem_chain_with_properties(&combined))
+    } else {
+        Ok(problem::pem_chain(&pem))
+    }
 }
 
 struct ParsedOrder {
     wire: &'static str,
     names: Vec<String>,
+    replaces: Option<AriCertId>,
 }
 
 fn parse_new_order(payload: &[u8]) -> Result<ParsedOrder, AcmeProblem> {
@@ -133,6 +162,13 @@ fn parse_new_order(payload: &[u8]) -> Result<ParsedOrder, AcmeProblem> {
         None | Some(Value::Null) => "mtc-tls-server",
         Some(Value::String(name)) if name == "mtc" => "mtc-tls-server",
         Some(_) => return Err(AcmeProblem::malformed("profile")),
+    };
+    let replaces = match object.get("replaces") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(cert_id)) => {
+            Some(AriCertId::parse(cert_id).map_err(|_| AcmeProblem::malformed("replaces"))?)
+        }
+        Some(_) => return Err(AcmeProblem::malformed("replaces")),
     };
     let identifiers = object
         .get("identifiers")
@@ -160,5 +196,6 @@ fn parse_new_order(payload: &[u8]) -> Result<ParsedOrder, AcmeProblem> {
     Ok(ParsedOrder {
         wire,
         names: names.into_iter().collect(),
+        replaces,
     })
 }

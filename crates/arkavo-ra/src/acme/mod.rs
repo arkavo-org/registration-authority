@@ -1,14 +1,13 @@
-//! RFC 8555 ACME HTTP handlers (`http-01` only, MTC-only profile).
+//! RFC 8555 / RFC 9773 ACME HTTP handlers (MTC-only profile).
 //!
-//! Directory JSON includes `newAuthz`, `revokeCert`, and `renewalInfo` as null
-//! because `instant-acme` 0.8.6 deserializes those `Option` fields without
-//! `#[serde(default)]`. No revocation or renewalInfo URL is advertised: MTCs
-//! rely on short lifetimes and trust-bundle revoked serial ranges. `http-01`
-//! redirects are not followed. Per RFC 8555 §7.3.5, a key-change inner JWS
-//! protected `url` must equal `/acme/key-change` while its payload `account`
-//! equals `/acme/acct/{id}`.
+//! Directory JSON keeps `newAuthz` and `revokeCert` as null (`instant-acme` 0.8.6
+//! deserializes those `Option` fields without `#[serde(default)]`) and advertises
+//! `renewalInfo` (`RFC 9773`). `http-01` redirects are not followed. Per RFC 8555
+//! §7.3.5, a key-change inner JWS protected `url` must equal `/acme/key-change`
+//! while its payload `account` equals `/acme/acct/{id}`.
 
 mod account;
+mod ari;
 mod auth;
 mod challenge;
 mod finalize;
@@ -55,6 +54,7 @@ pub(crate) fn router(app: App) -> Router {
         .route("/acme/authz/{id}", post(challenge::authz))
         .route("/acme/chall/{id}", post(challenge::challenge))
         .route("/acme/cert/{id}", post(order::certificate))
+        .route("/acme/renewal-info/{cert_id}", get(ari::renewal_info))
         .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(app.clone(), acme_headers))
         .layer(
@@ -104,7 +104,7 @@ async fn directory(State(app): State<App>) -> Response {
         "newAuthz": null,
         "revokeCert": null,
         "keyChange": app.url("/acme/key-change"),
-        "renewalInfo": null,
+        "renewalInfo": app.url("/acme/renewal-info"),
         "meta": {
             "termsOfService": app.url("/acme/terms"),
             "profiles": {

@@ -286,10 +286,23 @@ fn reject_private_members(jwk: &Map<String, Value>) -> Result<(), JwsError> {
 }
 
 /// Verifies `parsed` with `jwk` and returns the RFC 7638 / RFC 9964 thumbprint (base64url).
+#[cfg(test)]
 pub(crate) fn verify(parsed: &ParsedJws, jwk: &Map<String, Value>) -> Result<String, JwsError> {
+    verify_with_policy(parsed, jwk, false)
+}
+
+/// Verifies `parsed` with `jwk` under the configured algorithm policy.
+///
+/// When `require_pq` is `true`, classical `ES256` is rejected with [`JwsError::BadAlg`]
+/// and only `RFC 9964` `ML-DSA-44` / `ML-DSA-65` / `ML-DSA-87` (`kty: "AKP"`) are accepted.
+pub(crate) fn verify_with_policy(
+    parsed: &ParsedJws,
+    jwk: &Map<String, Value>,
+    require_pq: bool,
+) -> Result<String, JwsError> {
     let input = format!("{}.{}", parsed.protected_b64, parsed.payload_b64);
     match parsed.header.alg.as_str() {
-        "ES256" => verify_es256(input.as_bytes(), &parsed.signature, jwk),
+        "ES256" if !require_pq => verify_es256(input.as_bytes(), &parsed.signature, jwk),
         "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87" => {
             verify_mldsa(&parsed.header.alg, input.as_bytes(), &parsed.signature, jwk)
         }
