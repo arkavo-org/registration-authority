@@ -744,9 +744,10 @@ client_kid = "ra-eu-central-1"
 ca_trust_anchor_id = "54321.1001"
 require_pq_account_jws = true
 require_dnssec_ad = true
-dns_resolver = ["1.1.1.1:53"]
+dns_resolver = ["127.0.0.1:53"]
 mpic_vantage = ["https://v1.example:8446", "https://v2.example:8446"]
 mpic_quorum = 2
+mpic_root = "/etc/arkavo-ra/mpic-root.crt"
 enable_landmark_alternate = true
 landmark_retry_after = 120
 admin_listen = "127.0.0.1:9090"
@@ -1660,5 +1661,229 @@ shutdown_timeout = 5
         String::from_utf8_lossy(&v_exit.stderr)
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn security_hardening_config_gates_and_vantage_client_allowlist() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let base_ra_toml = dir.path().join("base-ra.toml");
+    write_private_file(
+        &base_ra_toml,
+        r#"
+sqlite = "/tmp/ra.db"
+ca_base = "https://ca.internal:8445"
+cose_key = "/etc/ra/cose.key"
+server_cert = "/etc/ra/server.crt"
+server_key = "/etc/ra/server.key"
+ca_server_root = "/etc/ra/ca-root.crt"
+client_cert = "/etc/ra/client.crt"
+client_key = "/etc/ra/client.key"
+"#,
+    )?;
+
+    // L2: --mpic-vantage without --mpic-root must be rejected.
+    let no_mpic_root = Cli::try_parse_from([
+        "arkavo-ra",
+        "--config",
+        base_ra_toml.to_str().unwrap_or(""),
+        "--mpic-vantage",
+        "https://v1.example:8446",
+    ])
+    .map_err(|e| e.to_string())?;
+    assert!(
+        ResolvedConfig::from_cli(no_mpic_root).is_err(),
+        "must reject --mpic-vantage without --mpic-root"
+    );
+
+    // L2: --mpic-client-cert without --mpic-client-key must be rejected.
+    let half_mpic_client = Cli::try_parse_from([
+        "arkavo-ra",
+        "--config",
+        base_ra_toml.to_str().unwrap_or(""),
+        "--mpic-client-cert",
+        "/etc/ra/mpic-client.crt",
+    ])
+    .map_err(|e| e.to_string())?;
+    assert!(ResolvedConfig::from_cli(half_mpic_client).is_err());
+
+    // L4: RA --resolve must reject non-.test domains.
+    let bad_ra_resolve = Cli::try_parse_from([
+        "arkavo-ra",
+        "--config",
+        base_ra_toml.to_str().unwrap_or(""),
+        "--resolve",
+        "example.com=127.0.0.1",
+    ])
+    .map_err(|e| e.to_string())?;
+    assert!(
+        ResolvedConfig::from_cli(bad_ra_resolve).is_err(),
+        "RA must reject non-.test --resolve overrides"
+    );
+
+    // L5: --require-dnssec-ad with non-loopback --dns-resolver must be rejected.
+    let remote_ad = Cli::try_parse_from([
+        "arkavo-ra",
+        "--config",
+        base_ra_toml.to_str().unwrap_or(""),
+        "--require-dnssec-ad",
+        "--dns-resolver",
+        "1.1.1.1:53",
+    ])
+    .map_err(|e| e.to_string())?;
+    assert!(
+        ResolvedConfig::from_cli(remote_ad).is_err(),
+        "RA must reject non-loopback --dns-resolver when --require-dnssec-ad is set"
+    );
+
+    // L8: Non-loopback --admin-listen must be rejected unless --allow-non-loopback-admin is set.
+    let non_loopback_admin = Cli::try_parse_from([
+        "arkavo-ra",
+        "--config",
+        base_ra_toml.to_str().unwrap_or(""),
+        "--admin-listen",
+        "0.0.0.0:9090",
+    ])
+    .map_err(|e| e.to_string())?;
+    assert!(
+        ResolvedConfig::from_cli(non_loopback_admin).is_err(),
+        "RA must reject non-loopback --admin-listen without opt-in"
+    );
+    let opted_in_admin = Cli::try_parse_from([
+        "arkavo-ra",
+        "--config",
+        base_ra_toml.to_str().unwrap_or(""),
+        "--admin-listen",
+        "0.0.0.0:9090",
+        "--allow-non-loopback-admin",
+    ])
+    .map_err(|e| e.to_string())?;
+    assert!(ResolvedConfig::from_cli(opted_in_admin).is_ok());
+
+    // Vantage L5 & L8 checks.
+    let base_v_toml = dir.path().join("base-v.toml");
+    write_private_file(
+        &base_v_toml,
+        r#"
+server_cert = "/etc/v/server.crt"
+server_key = "/etc/v/server.key"
+client_auth_root = "/etc/v/client-root.crt"
+"#,
+    )?;
+    let v_remote_ad = VantageCli::try_parse_from([
+        "arkavo-mpic-vantage",
+        "--config",
+        base_v_toml.to_str().unwrap_or(""),
+        "--require-dnssec-ad",
+        "--dns-resolver",
+        "9.9.9.9:53",
+    ])
+    .map_err(|e| e.to_string())?;
+    assert!(VantageConfig::from_cli(v_remote_ad).is_err());
+
+    let v_non_loopback_admin = VantageCli::try_parse_from([
+        "arkavo-mpic-vantage",
+        "--config",
+        base_v_toml.to_str().unwrap_or(""),
+        "--admin-listen",
+        "0.0.0.0:9091",
+    ])
+    .map_err(|e| e.to_string())?;
+    assert!(VantageConfig::from_cli(v_non_loopback_admin).is_err());
+
+    // M1: Vantage source-IP allowlist drops connections from unlisted peers before TLS handshake.
+    let bundle = generate_mtls_bundle()?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let vantage_app = VantageApp::new(
+        Arc::new(MockHttp01 {
+            responses: HashMap::new(),
+        }),
+        Arc::new(MapDns01Resolver::new()),
+        Arc::new(MockTlsAlpn01 {
+            expected: HashMap::new(),
+        }),
+    );
+    let allowlist = vec![
+        arkavo_ra::IpCidr::parse("198.51.100.0/24").map_err(|e| e.to_string())?,
+    ];
+    let srv_tls = Arc::clone(&bundle.server_tls);
+    let handle = tokio::spawn(async move {
+        let _ = arkavo_ra::vantage::serve_with_shutdown_and_allowlist(
+            listener,
+            srv_tls,
+            vantage_app,
+            &allowlist,
+            shutdown_rx,
+            Duration::from_secs(2),
+        )
+        .await;
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Connecting from 127.0.0.1 must fail TLS handshake because 127.0.0.1 is not in 198.51.100.0/24.
+    let res = pq_https_post(
+        addr,
+        bundle.client_tls.clone(),
+        "/v1/corroborate",
+        "application/json",
+        br#"{"method":"http-01","domain":"a.test","token":"tok","expected_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#,
+    )
+    .await;
+    assert!(
+        res.is_err(),
+        "vantage must drop unlisted source IP before TLS handshake"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = handle.await;
+
+    // H1: Per-IP connection cap drops connections beyond MAX_ACME_CONNECTIONS_PER_IP from one IP.
+    let acme_listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let acme_addr = acme_listener.local_addr().map_err(|e| e.to_string())?;
+    let (acme_tx, acme_rx) = watch::channel(false);
+    let store = Store::open(&dir.path().join("h1.db")).map_err(|e| e.to_string())?;
+    let app = App::new(
+        format!("https://127.0.0.1:{}", acme_addr.port()),
+        store,
+        Arc::new(StubCa {
+            ready: Arc::new(AtomicBool::new(true)),
+            delay: None,
+        }),
+        Arc::new(MockHttp01 {
+            responses: HashMap::new(),
+        }),
+    );
+    let acme_srv = tokio::spawn(serve_with_shutdown(
+        acme_listener,
+        Arc::clone(&bundle.server_tls),
+        app,
+        acme_rx,
+        Duration::from_secs(2),
+    ));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let mut held_conns = Vec::new();
+    for _ in 0..arkavo_ra::MAX_ACME_CONNECTIONS_PER_IP {
+        let s = TcpStream::connect(acme_addr)
+            .await
+            .map_err(|e| e.to_string())?;
+        held_conns.push(s);
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The (MAX_ACME_CONNECTIONS_PER_IP + 1)-th connection from 127.0.0.1 must be immediately closed.
+    let mut extra = TcpStream::connect(acme_addr)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut probe = [0u8; 1];
+    let read_res = tokio::time::timeout(Duration::from_secs(1), extra.read(&mut probe)).await;
+    assert!(
+        matches!(read_res, Ok(Ok(0)) | Ok(Err(_))),
+        "excess connection from single IP must be closed immediately, got {read_res:?}"
+    );
+    drop(held_conns);
+    let _ = acme_tx.send(true);
+    let _ = acme_srv.await;
     Ok(())
 }

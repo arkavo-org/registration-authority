@@ -15,7 +15,7 @@ use crate::dns01;
 use crate::http01::{Http01Error, Http01Outcome};
 use crate::mpic::{self, CorroborationRequest};
 use crate::serve::App;
-use crate::store::{ChallengeMark, ChallengeView};
+use crate::store::{ChallengeMark, ChallengeView, ClaimChallenge, Store};
 use crate::tls_alpn01::TlsAlpn01Error;
 use crate::util::{sha256_hex, try_unix_now_i64};
 
@@ -118,28 +118,59 @@ async fn respond_challenge(
         ));
     }
     let _ = auth::payload_object(&post.payload)?;
-    let now = try_unix_now_i64().ok_or_else(AcmeProblem::internal)?;
-    if view.authz_expires <= now || view.order_expires <= now {
-        return Err(AcmeProblem::malformed("authorization expired"));
-    }
-    if view.challenge_status == "valid" && view.authz_status == "valid" {
-        return Ok(problem::json_response(
-            StatusCode::OK,
-            &json::challenge_body(&app, &view),
-            None,
-        ));
-    }
-    if view.challenge_status != "pending"
-        || view.authz_status != "pending"
-        || view.order_status != "pending"
+    let claimed_id = id.clone();
+    let view = match app
+        .store
+        .blocking(move |s| s.claim_challenge(&claimed_id))
+        .await
+        .map_err(auth::store_problem)?
     {
-        return Err(AcmeProblem::malformed("challenge is not pending"));
-    }
+        ClaimChallenge::Claimed(view) => view,
+        ClaimChallenge::AlreadyValid(view) => {
+            return Ok(problem::json_response(
+                StatusCode::OK,
+                &json::challenge_body(&app, &view),
+                None,
+            ));
+        }
+        ClaimChallenge::AlreadyProcessing(view) => {
+            let mut resp = problem::json_response(
+                StatusCode::OK,
+                &json::challenge_body(&app, &view),
+                None,
+            );
+            resp.headers_mut().insert(
+                http::header::RETRY_AFTER,
+                http::HeaderValue::from_static("1"),
+            );
+            return Ok(resp);
+        }
+        ClaimChallenge::Expired => return Err(AcmeProblem::malformed("authorization expired")),
+        ClaimChallenge::NotPending => {
+            return Err(AcmeProblem::malformed("challenge is not pending"));
+        }
+    };
+    let mut guard = ChallengeProcessingGuard::new(app.store.clone(), view.challenge_id.clone());
     let token = &view.token;
     let thumb = &account.thumbprint;
     let key_auth = format!("{token}.{thumb}");
     let started = Instant::now();
-    let mark = challenge_mark(&app, &view, key_auth.as_bytes()).await;
+    let outcome = challenge_outcome(&app, &view, key_auth.as_bytes()).await;
+    let mark = match outcome {
+        ChallengeOutcome::Final(mark) => mark,
+        ChallengeOutcome::TransientRetry => {
+            let cid = view.challenge_id.clone();
+            let _ = app
+                .store
+                .blocking(move |s| s.revert_challenge_pending(&cid))
+                .await;
+            guard.disarm();
+            return Ok(problem::service_unavailable(
+                "multi-perspective corroboration temporarily unavailable",
+                "5",
+            ));
+        }
+    };
     let is_valid = matches!(&mark, ChallengeMark::Valid { .. });
     app.metrics
         .record_challenge(&view.challenge_type, is_valid, started.elapsed());
@@ -154,14 +185,28 @@ async fn respond_challenge(
     );
     let applied = app
         .store
-        .mark_challenge(&view, mark)
+        .blocking(move |s| s.mark_challenge(&view, mark))
+        .await
         .map_err(auth::store_problem)?;
+    guard.disarm();
     if !applied {
-        return Err(AcmeProblem::malformed("authorization expired"));
+        let fresh_id = id.clone();
+        let detail = match app.store.blocking(move |s| s.challenge(&fresh_id)).await {
+            Ok(Some(c))
+                if c.authz_status != "pending"
+                    && try_unix_now_i64().is_some_and(|now| c.authz_expires > now && c.order_expires > now) =>
+            {
+                "challenge is not pending"
+            }
+            _ => "authorization expired",
+        };
+        return Err(AcmeProblem::malformed(detail));
     }
+    let fresh_id = id.clone();
     let fresh = app
         .store
-        .challenge(&id)
+        .blocking(move |s| s.challenge(&fresh_id))
+        .await
         .map_err(auth::store_problem)?
         .ok_or_else(AcmeProblem::internal)?;
     Ok(problem::json_response(
@@ -171,7 +216,52 @@ async fn respond_challenge(
     ))
 }
 
-async fn challenge_mark(app: &App, view: &ChallengeView, key_auth: &[u8]) -> ChallengeMark {
+struct ChallengeProcessingGuard {
+    store: Store,
+    challenge_id: String,
+    active: bool,
+}
+
+impl ChallengeProcessingGuard {
+    fn new(store: Store, challenge_id: String) -> Self {
+        Self {
+            store,
+            challenge_id,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ChallengeProcessingGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let store = self.store.clone();
+            let challenge_id = self.challenge_id.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = store.revert_challenge_pending(&challenge_id);
+                });
+            } else {
+                let _ = store.revert_challenge_pending(&challenge_id);
+            }
+        }
+    }
+}
+
+enum ChallengeOutcome {
+    Final(ChallengeMark),
+    TransientRetry,
+}
+
+async fn challenge_outcome(
+    app: &App,
+    view: &ChallengeView,
+    key_auth: &[u8],
+) -> ChallengeOutcome {
     let local_err = match view.challenge_type.as_str() {
         "http-01" => verify_local_http01(app, &view.name, &view.token, key_auth).await,
         "dns-01" => verify_local_dns01(app, &view.name, key_auth).await,
@@ -179,16 +269,19 @@ async fn challenge_mark(app: &App, view: &ChallengeView, key_auth: &[u8]) -> Cha
         _ => Some(invalid(MALFORMED, "unsupported challenge type")),
     };
     if let Some(mark) = local_err {
-        return mark;
+        return ChallengeOutcome::Final(mark);
     }
 
     // Multi-Perspective Issuance Corroboration (MPIC):
     // - Always enforced when remote vantage points are configured.
     // - Strictly required (quorum >= 2) for all non-.test domains; fails closed if absent.
+    // - Transient vantage unreachability returns a retryable 503 rather than
+    //   permanently burning the challenge and order.
     // - Local .test testbed flows work seamlessly without remote vantage points.
     if let Some(corroborator) = &app.corroborator {
         let req = build_corroboration_request(view, key_auth);
-        let outcome = corroborator.corroborate(&req).await;
+        let detailed = corroborator.corroborate_detailed(&req).await;
+        let outcome = &detailed.outcome;
         tracing::info!(
             target: "arkavo_ra",
             authz_id = %view.authz_id,
@@ -197,29 +290,39 @@ async fn challenge_mark(app: &App, view: &ChallengeView, key_auth: &[u8]) -> Cha
             mpic_agreed = outcome.agreed,
             mpic_attempted = outcome.attempted,
             mpic_required = outcome.required,
+            mpic_unreachable = detailed.unreachable,
             corroborated = outcome.corroborated,
             "challenge.corroboration"
         );
         if !mpic::is_test_domain(&view.name) && outcome.required < mpic::MIN_PUBLIC_MPIC_QUORUM {
             app.metrics.record_mpic(false);
-            return invalid(UNAUTHORIZED, "insufficient corroboration quorum");
+            return ChallengeOutcome::Final(invalid(
+                UNAUTHORIZED,
+                "insufficient corroboration quorum",
+            ));
         }
         if !outcome.corroborated {
             app.metrics.record_mpic(false);
-            return invalid(UNAUTHORIZED, "multi-perspective corroboration failed");
+            if detailed.is_transient_shortfall() {
+                return ChallengeOutcome::TransientRetry;
+            }
+            return ChallengeOutcome::Final(invalid(
+                UNAUTHORIZED,
+                "multi-perspective corroboration failed",
+            ));
         }
         app.metrics.record_mpic(true);
     } else if !mpic::is_test_domain(&view.name) {
         app.metrics.record_mpic(false);
-        return invalid(
+        return ChallengeOutcome::Final(invalid(
             UNAUTHORIZED,
             "multi-perspective corroboration required for non-.test domain",
-        );
+        ));
     }
 
     match try_unix_now_i64() {
-        Some(at) => ChallengeMark::Valid { at },
-        None => invalid(SERVER_INTERNAL, "system clock unavailable"),
+        Some(at) => ChallengeOutcome::Final(ChallengeMark::Valid { at }),
+        None => ChallengeOutcome::Final(invalid(SERVER_INTERNAL, "system clock unavailable")),
     }
 }
 

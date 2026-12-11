@@ -45,6 +45,6 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: security-tools-1.100
-      - run: cargo +1.100 install --locked cargo-audit cargo-deny
+      - run: cargo +1.100 install --locked cargo-audit@0.22.1 cargo-deny@0.19.0
       - run: cargo audit
       - run: cargo deny check

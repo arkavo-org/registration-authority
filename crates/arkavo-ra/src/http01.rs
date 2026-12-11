@@ -281,7 +281,22 @@ fn resolve_system_with_blocklist(
     name: &str,
     blocked_cidrs: &[IpCidr],
 ) -> Result<IpAddr, Http01Error> {
-    let addrs = (name, HTTP01_PORT)
+    if let Ok(ip) = name.parse::<IpAddr>() {
+        return if is_allowed_ip(ip, blocked_cidrs) {
+            Ok(ip)
+        } else {
+            Err(Http01Error::Resolve)
+        };
+    }
+    let trimmed = name.trim_end_matches('.');
+    // Reject single-label hostnames (e.g. `localhost`, cluster-local service
+    // names) and resolve with a trailing dot so `/etc/resolv.conf` search lists
+    // and `ndots` are never applied.
+    if trimmed.is_empty() || !trimmed.contains('.') {
+        return Err(Http01Error::Resolve);
+    }
+    let fqdn = format!("{trimmed}.");
+    let addrs = (fqdn.as_str(), HTTP01_PORT)
         .to_socket_addrs()
         .map_err(|_| Http01Error::Resolve)?;
     let mut chosen = None;
@@ -377,7 +392,14 @@ impl OverrideResolver {
 
 impl ResolveName for OverrideResolver {
     fn resolve(&self, name: &str) -> Result<IpAddr, Http01Error> {
-        if let Some(ip) = self.overrides.get(&name.to_ascii_lowercase()) {
+        let key = name.trim_end_matches('.').to_ascii_lowercase();
+        if let Some(ip) = self.overrides.get(&key) {
+            // Only `.test` testbed overrides may bypass the global-IP / blocked_cidrs
+            // SSRF filters; any override for a non-`.test` domain must still satisfy
+            // `is_allowed_ip`.
+            if !crate::mpic::is_test_domain(&key) && !is_allowed_ip(*ip, &self.blocked_cidrs) {
+                return Err(Http01Error::Resolve);
+            }
             return Ok(*ip);
         }
         resolve_system_with_blocklist(name, &self.blocked_cidrs)
@@ -979,13 +1001,20 @@ mod tests {
             "mtc.example.test".to_string(),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
         );
+        map.insert(
+            "example.com".to_string(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
         let resolver = OverrideResolver::new(map);
         assert_eq!(
             resolver.resolve("MTC.Example.Test"),
             Ok(IpAddr::V4(Ipv4Addr::LOCALHOST))
         );
+        // Non-.test override pointing to non-global IP must be blocked (SSRF defense).
+        assert_eq!(resolver.resolve("example.com"), Err(Http01Error::Resolve));
         assert_eq!(resolver.resolve("127.0.0.1"), Err(Http01Error::Resolve));
         assert_eq!(resolver.resolve("localhost"), Err(Http01Error::Resolve));
+        assert_eq!(resolver.resolve("intranet"), Err(Http01Error::Resolve));
     }
 
     #[test]

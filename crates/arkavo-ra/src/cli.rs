@@ -95,9 +95,15 @@ pub struct Cli {
     /// Minimum number of agreeing MPIC vantage points required for corroboration.
     #[arg(long)]
     pub mpic_quorum: Option<usize>,
-    /// Optional PEM trust root for MPIC vantage-point PQ mTLS; defaults to --ca-server-root.
+    /// Optional PEM trust root for MPIC vantage-point PQ mTLS; required whenever --mpic-vantage is set.
     #[arg(long)]
     pub mpic_root: Option<PathBuf>,
+    /// Optional dedicated client certificate PEM for PQ mTLS to MPIC vantages (requires --mpic-client-key).
+    #[arg(long)]
+    pub mpic_client_cert: Option<PathBuf>,
+    /// Optional dedicated client private key PEM for PQ mTLS to MPIC vantages (requires --mpic-client-cert).
+    #[arg(long)]
+    pub mpic_client_key: Option<PathBuf>,
     /// Advertise Link: rel="acme-optional-alternate" and serve POST /acme/cert/{id}/landmark.
     /// Enable only when arkavo-ca has landmark allocation enabled.
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
@@ -108,6 +114,9 @@ pub struct Cli {
     /// Optional loopback/admin HTTP listener exposing /healthz, /readyz, and /metrics (default: disabled).
     #[arg(long)]
     pub admin_listen: Option<SocketAddr>,
+    /// Explicitly permit binding --admin-listen to a non-loopback address (unauthenticated HTTP; default: false).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub allow_non_loopback_admin: Option<bool>,
     /// Require the CA to be reachable for GET /readyz to return 200 OK (default: false; CA reachability is reported via ca_reachable and ra_ca_reachable).
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub readyz_require_ca: Option<bool>,
@@ -147,9 +156,12 @@ pub struct ConfigFile {
     pub mpic_vantage: Vec<String>,
     pub mpic_quorum: Option<usize>,
     pub mpic_root: Option<PathBuf>,
+    pub mpic_client_cert: Option<PathBuf>,
+    pub mpic_client_key: Option<PathBuf>,
     pub enable_landmark_alternate: Option<bool>,
     pub landmark_retry_after: Option<u64>,
     pub admin_listen: Option<SocketAddr>,
+    pub allow_non_loopback_admin: Option<bool>,
     pub readyz_require_ca: Option<bool>,
     #[serde(default)]
     pub blocked_cidrs: Vec<String>,
@@ -180,9 +192,12 @@ pub struct ResolvedConfig {
     pub mpic_vantage: Vec<String>,
     pub mpic_quorum: Option<usize>,
     pub mpic_root: Option<PathBuf>,
+    pub mpic_client_cert: Option<PathBuf>,
+    pub mpic_client_key: Option<PathBuf>,
     pub enable_landmark_alternate: bool,
     pub landmark_retry_after: u64,
     pub admin_listen: Option<SocketAddr>,
+    pub allow_non_loopback_admin: bool,
     pub readyz_require_ca: bool,
     pub blocked_cidrs: Vec<IpCidr>,
     pub shutdown_timeout: u64,
@@ -240,6 +255,17 @@ impl ResolvedConfig {
         } else {
             cli.resolve
         };
+        for entry in &resolve {
+            let Some((host, _)) = entry.split_once('=') else {
+                return Err(RaError::Config(format!("resolve: {entry}")));
+            };
+            let normalized = host.to_ascii_lowercase();
+            if !crate::mpic::is_test_domain(&normalized) {
+                return Err(RaError::Config(format!(
+                    "resolve override is restricted to .test domains: {host}"
+                )));
+            }
+        }
         let dns_resolver = if cli.dns_resolver.is_empty() {
             file.dns_resolver
         } else {
@@ -260,8 +286,29 @@ impl ResolvedConfig {
             .require_dnssec_ad
             .or(file.require_dnssec_ad)
             .unwrap_or(false);
+        if require_dnssec_ad
+            && dns_resolver
+                .iter()
+                .any(|addr| !addr.ip().is_loopback())
+        {
+            return Err(RaError::Config(
+                "require_dnssec_ad requires loopback --dns-resolver addresses (plain UDP/TCP AD bit cannot be trusted over a remote network)".into(),
+            ));
+        }
         let mpic_quorum = cli.mpic_quorum.or(file.mpic_quorum);
         let mpic_root = cli.mpic_root.or(file.mpic_root);
+        if !mpic_vantage.is_empty() && mpic_root.is_none() {
+            return Err(RaError::Config(
+                "mpic_vantage requires --mpic-root (dedicated vantage trust root)".into(),
+            ));
+        }
+        let mpic_client_cert = cli.mpic_client_cert.or(file.mpic_client_cert);
+        let mpic_client_key = cli.mpic_client_key.or(file.mpic_client_key);
+        if mpic_client_cert.is_some() != mpic_client_key.is_some() {
+            return Err(RaError::Config(
+                "mpic_client_cert and mpic_client_key must be configured together".into(),
+            ));
+        }
         let enable_landmark_alternate = cli
             .enable_landmark_alternate
             .or(file.enable_landmark_alternate)
@@ -277,6 +324,18 @@ impl ResolvedConfig {
         }
 
         let admin_listen = cli.admin_listen.or(file.admin_listen);
+        let allow_non_loopback_admin = cli
+            .allow_non_loopback_admin
+            .or(file.allow_non_loopback_admin)
+            .unwrap_or(false);
+        if let Some(admin_addr) = admin_listen
+            && !admin_addr.ip().is_loopback()
+            && !allow_non_loopback_admin
+        {
+            return Err(RaError::Config(format!(
+                "admin_listen {admin_addr} is non-loopback; pass --allow-non-loopback-admin (or `allow_non_loopback_admin = true`) to expose unauthenticated admin endpoints"
+            )));
+        }
         let readyz_require_ca = cli
             .readyz_require_ca
             .or(file.readyz_require_ca)
@@ -314,9 +373,12 @@ impl ResolvedConfig {
             mpic_vantage,
             mpic_quorum,
             mpic_root,
+            mpic_client_cert,
+            mpic_client_key,
             enable_landmark_alternate,
             landmark_retry_after,
             admin_listen,
+            allow_non_loopback_admin,
             readyz_require_ca,
             blocked_cidrs,
             shutdown_timeout,
@@ -326,30 +388,40 @@ impl ResolvedConfig {
 
 const MAX_BLOCKED_CIDRS: usize = 1024;
 
-/// Parses and combines TOML `blocked_cidrs` and CLI `--block-cidr` entries
-/// (union semantics so CLI flags never drop TOML SSRF blocks).
-pub(crate) fn parse_blocked_cidrs(
+/// Parses and combines TOML and CLI CIDR entries (union semantics).
+pub(crate) fn parse_cidrs(
     from_file: &[String],
+    file_label: &str,
     from_cli: &[String],
+    cli_label: &str,
 ) -> Result<Vec<IpCidr>, RaError> {
     let mut parsed = Vec::with_capacity(from_file.len().saturating_add(from_cli.len()));
     for (source, raw) in from_file
         .iter()
-        .map(|s| ("blocked_cidrs", s))
-        .chain(from_cli.iter().map(|s| ("--block-cidr", s)))
+        .map(|s| (file_label, s))
+        .chain(from_cli.iter().map(|s| (cli_label, s)))
     {
         let cidr = IpCidr::parse(raw)
             .map_err(|reason| RaError::Config(format!("invalid {source} `{raw}`: {reason}")))?;
         if !parsed.contains(&cidr) {
             if parsed.len() >= MAX_BLOCKED_CIDRS {
                 return Err(RaError::Config(format!(
-                    "blocked_cidrs exceeds maximum of {MAX_BLOCKED_CIDRS} entries"
+                    "{file_label} exceeds maximum of {MAX_BLOCKED_CIDRS} entries"
                 )));
             }
             parsed.push(cidr);
         }
     }
     Ok(parsed)
+}
+
+/// Parses and combines TOML `blocked_cidrs` and CLI `--block-cidr` entries
+/// (union semantics so CLI flags never drop TOML SSRF blocks).
+pub(crate) fn parse_blocked_cidrs(
+    from_file: &[String],
+    from_cli: &[String],
+) -> Result<Vec<IpCidr>, RaError> {
+    parse_cidrs(from_file, "blocked_cidrs", from_cli, "--block-cidr")
 }
 
 pub(crate) fn require_opt<T>(value: Option<T>, field: &str) -> Result<T, RaError> {

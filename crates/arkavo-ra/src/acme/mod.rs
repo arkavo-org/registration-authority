@@ -18,6 +18,7 @@ mod problem;
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::{Body, to_bytes};
 use axum::error_handling::HandleErrorLayer;
 use axum::extract::{Request, State};
 use axum::middleware::{self, Next};
@@ -30,20 +31,34 @@ use tower::limit::ConcurrencyLimitLayer;
 use tower::load_shed::LoadShedLayer;
 use tower::timeout::TimeoutLayer;
 
-use crate::serve::App;
+use crate::serve::{App, PeerIp};
 
-use problem::{SERVER_INTERNAL, empty};
+pub(crate) use finalize::recover_stuck_orders;
+use problem::{AcmeProblem, SERVER_INTERNAL, empty};
 
 const BODY_LIMIT: usize = 256 * 1024;
+const ACME_GET_CONCURRENCY_LIMIT: usize = 32;
+const ACME_GET_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const ACME_CONCURRENCY_LIMIT: usize = 64;
 const ACME_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const POST_BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) fn router(app: App) -> Router {
-    Router::new()
+    let get_routes = Router::new()
         .route("/acme/directory", get(directory))
         .route("/acme/new-nonce", get(new_nonce_get).head(new_nonce_head))
         .route("/acme/terms", get(terms))
         .route("/acme/profile/{name}", get(profile_doc))
+        .route("/acme/renewal-info/{cert_id}", get(ari::renewal_info))
+        .layer(
+            ServiceBuilder::new()
+                .layer(HandleErrorLayer::new(middleware_error))
+                .layer(LoadShedLayer::new())
+                .layer(ConcurrencyLimitLayer::new(ACME_GET_CONCURRENCY_LIMIT))
+                .layer(TimeoutLayer::new(ACME_GET_REQUEST_TIMEOUT)),
+        );
+
+    let post_routes = Router::new()
         .route("/acme/new-account", post(account::new_account))
         .route("/acme/new-order", post(order::new_order))
         .route("/acme/key-change", post(account::key_change))
@@ -58,9 +73,7 @@ pub(crate) fn router(app: App) -> Router {
             "/acme/cert/{id}/landmark",
             post(order::landmark_certificate),
         )
-        .route("/acme/renewal-info/{cert_id}", get(ari::renewal_info))
         .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
-        .layer(middleware::from_fn_with_state(app.clone(), acme_headers))
         .layer(
             ServiceBuilder::new()
                 .layer(HandleErrorLayer::new(middleware_error))
@@ -68,7 +81,50 @@ pub(crate) fn router(app: App) -> Router {
                 .layer(ConcurrencyLimitLayer::new(ACME_CONCURRENCY_LIMIT))
                 .layer(TimeoutLayer::new(ACME_REQUEST_TIMEOUT)),
         )
+        .layer(middleware::from_fn_with_state(
+            app.clone(),
+            buffer_and_limit_post,
+        ));
+
+    get_routes
+        .merge(post_routes)
+        .layer(middleware::from_fn_with_state(app.clone(), acme_headers))
         .with_state(app)
+}
+
+/// Runs OUTSIDE the global POST concurrency semaphore so slow-body POSTs
+/// cannot hold any of the 64 handler slots while dribbling request bytes, and
+/// caps per-IP concurrent POSTs.
+async fn buffer_and_limit_post(
+    State(app): State<App>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let _ip_permit = if let Some(PeerIp(ip)) = request.extensions().get::<PeerIp>().copied() {
+        let Some(permit) = app.ip_limits.try_acquire_post(ip) else {
+            return problem::service_unavailable("too many concurrent requests", "1");
+        };
+        Some(permit)
+    } else {
+        None
+    };
+
+    let (parts, body) = request.into_parts();
+    let bytes = match tokio::time::timeout(POST_BODY_READ_TIMEOUT, to_bytes(body, BODY_LIMIT)).await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return AcmeProblem::malformed("body").into_response(),
+        Err(_) => {
+            return problem::problem_with_status(
+                StatusCode::REQUEST_TIMEOUT,
+                SERVER_INTERNAL,
+                "request body timed out",
+                None,
+            );
+        }
+    };
+    let rebuilt = Request::from_parts(parts, Body::from(bytes));
+    next.run(rebuilt).await
 }
 
 async fn middleware_error(err: tower::BoxError) -> Response {
@@ -119,12 +175,22 @@ async fn directory(State(app): State<App>) -> Response {
     problem::json_response(StatusCode::OK, &body, None)
 }
 
-async fn new_nonce_head() -> StatusCode {
-    StatusCode::OK
+async fn new_nonce_head(State(app): State<App>, request: Request) -> Response {
+    if let Some(PeerIp(ip)) = request.extensions().get::<PeerIp>().copied()
+        && !app.ip_limits.allow_new_nonce(ip)
+    {
+        return AcmeProblem::rate_limited().into_response();
+    }
+    empty(StatusCode::OK, None)
 }
 
-async fn new_nonce_get() -> StatusCode {
-    StatusCode::NO_CONTENT
+async fn new_nonce_get(State(app): State<App>, request: Request) -> Response {
+    if let Some(PeerIp(ip)) = request.extensions().get::<PeerIp>().copied()
+        && !app.ip_limits.allow_new_nonce(ip)
+    {
+        return AcmeProblem::rate_limited().into_response();
+    }
+    empty(StatusCode::NO_CONTENT, None)
 }
 
 async fn terms() -> &'static str {
@@ -144,12 +210,24 @@ async fn profile_doc(axum::extract::Path(name): axum::extract::Path<String>) -> 
 }
 
 async fn acme_headers(State(app): State<App>, request: Request, next: Next) -> Response {
-    let needs_nonce = request.uri().path() == "/acme/new-nonce" || request.method() == Method::POST;
+    let is_new_nonce = request.uri().path() == "/acme/new-nonce";
+    let is_post = request.method() == Method::POST;
     let mut response = next.run(request).await;
-    app.metrics
-        .record_acme_response(response.status().as_u16());
-    if needs_nonce
-        && response.status() != StatusCode::NOT_FOUND
+    let status = response.status();
+    app.metrics.record_acme_response(status.as_u16());
+    let attach_nonce = if is_new_nonce {
+        status.is_success()
+    } else {
+        is_post
+            && !matches!(
+                status,
+                StatusCode::NOT_FOUND
+                    | StatusCode::METHOD_NOT_ALLOWED
+                    | StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::REQUEST_TIMEOUT
+            )
+    };
+    if attach_nonce
         && let Ok(nonce) = app.store.issue_nonce()
         && let Ok(value) = HeaderValue::from_str(&nonce)
     {

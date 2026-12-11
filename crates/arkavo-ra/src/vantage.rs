@@ -16,9 +16,10 @@ use std::time::{Duration, Instant};
 use arkavo_ca_api::{MlDsaPublicKey, pqtls};
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes, to_bytes};
 use axum::error_handling::HandleErrorLayer;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::post;
 use clap::Parser;
@@ -35,8 +36,8 @@ use tower::timeout::TimeoutLayer;
 
 use crate::admin::{serve_admin, vantage_admin_router};
 use crate::cli::{
-    DEFAULT_SHUTDOWN_TIMEOUT_SECS, MAX_SHUTDOWN_TIMEOUT_SECS, parse_blocked_cidrs, read_toml_file,
-    require_opt,
+    DEFAULT_SHUTDOWN_TIMEOUT_SECS, MAX_SHUTDOWN_TIMEOUT_SECS, parse_blocked_cidrs, parse_cidrs,
+    read_toml_file, require_opt,
 };
 use crate::dns01::{self, Dns01Resolver, UdpTcpDnsResolver};
 use crate::error::RaError;
@@ -46,7 +47,9 @@ use crate::http01::{
 use crate::metrics::{VantageMetrics, VantageOutcome};
 use crate::mpic::{CorroborationRequest, CorroborationResponse, is_test_domain};
 use crate::names::normalize_dns;
-use crate::serve::{ShutdownSignals, serve_router_with_shutdown};
+use crate::serve::{
+    MAX_VANTAGE_CONNECTIONS_PER_IP, ShutdownSignals, serve_router_with_shutdown,
+};
 use crate::tls_alpn01::{TcpTlsAlpn01, TlsAlpn01Client};
 use crate::util::sha256_hex;
 use crate::{certificate_spki, first_cert, parse_resolves, require_distinct_spkis};
@@ -58,6 +61,7 @@ pub const DEFAULT_VANTAGE_LISTEN: SocketAddr =
 pub const MAX_VANTAGE_CONNECTIONS: usize = 128;
 
 const MAX_VANTAGE_BODY_BYTES: usize = 16 * 1024;
+const VANTAGE_BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const VANTAGE_CONCURRENCY_LIMIT: usize = 64;
 const VANTAGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_TOKEN_LEN: usize = 256;
@@ -97,9 +101,15 @@ pub struct VantageCli {
     /// Additional IPv4/IPv6 CIDR to block for http-01 and tls-alpn-01 DCV connections. Repeatable; combined with TOML `blocked_cidrs`.
     #[arg(long = "block-cidr", value_name = "CIDR")]
     pub block_cidr: Vec<String>,
+    /// Source IPv4/IPv6 CIDR allowed to connect to the vantage PQ mTLS listener (drops unlisted peers before TLS handshake). Repeatable; combined with TOML `allow_client_cidrs`.
+    #[arg(long = "allow-client-cidr", value_name = "CIDR")]
+    pub allow_client_cidr: Vec<String>,
     /// Optional loopback/admin HTTP listener exposing /healthz, /readyz, and /metrics (default: disabled).
     #[arg(long)]
     pub admin_listen: Option<SocketAddr>,
+    /// Explicitly permit binding --admin-listen to a non-loopback address (unauthenticated HTTP; default: false).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub allow_non_loopback_admin: Option<bool>,
     /// Bounded graceful shutdown drain timeout in seconds (1..=300, default: 30).
     #[arg(long)]
     pub shutdown_timeout: Option<u64>,
@@ -120,7 +130,10 @@ pub struct VantageConfigFile {
     pub resolve: Vec<String>,
     #[serde(default)]
     pub blocked_cidrs: Vec<String>,
+    #[serde(default)]
+    pub allow_client_cidrs: Vec<String>,
     pub admin_listen: Option<SocketAddr>,
+    pub allow_non_loopback_admin: Option<bool>,
     pub shutdown_timeout: Option<u64>,
 }
 
@@ -135,7 +148,9 @@ pub struct VantageConfig {
     pub require_dnssec_ad: bool,
     pub resolve: Vec<String>,
     pub blocked_cidrs: Vec<IpCidr>,
+    pub allow_client_cidrs: Vec<IpCidr>,
     pub admin_listen: Option<SocketAddr>,
+    pub allow_non_loopback_admin: bool,
     pub shutdown_timeout: u64,
 }
 
@@ -171,6 +186,15 @@ impl VantageConfig {
             .require_dnssec_ad
             .or(file.require_dnssec_ad)
             .unwrap_or(false);
+        if require_dnssec_ad
+            && dns_resolver
+                .iter()
+                .any(|addr| !addr.ip().is_loopback())
+        {
+            return Err(RaError::Config(
+                "require_dnssec_ad requires loopback --dns-resolver addresses (plain UDP/TCP AD bit cannot be trusted over a remote network)".into(),
+            ));
+        }
         let resolve = if cli.resolve.is_empty() {
             file.resolve
         } else {
@@ -188,7 +212,25 @@ impl VantageConfig {
             }
         }
         let blocked_cidrs = parse_blocked_cidrs(&file.blocked_cidrs, &cli.block_cidr)?;
+        let allow_client_cidrs = parse_cidrs(
+            &file.allow_client_cidrs,
+            "allow_client_cidrs",
+            &cli.allow_client_cidr,
+            "--allow-client-cidr",
+        )?;
         let admin_listen = cli.admin_listen.or(file.admin_listen);
+        let allow_non_loopback_admin = cli
+            .allow_non_loopback_admin
+            .or(file.allow_non_loopback_admin)
+            .unwrap_or(false);
+        if let Some(admin_addr) = admin_listen
+            && !admin_addr.ip().is_loopback()
+            && !allow_non_loopback_admin
+        {
+            return Err(RaError::Config(format!(
+                "admin_listen {admin_addr} is non-loopback; pass --allow-non-loopback-admin (or `allow_non_loopback_admin = true`) to expose unauthenticated admin endpoints"
+            )));
+        }
         let shutdown_timeout = cli
             .shutdown_timeout
             .or(file.shutdown_timeout)
@@ -208,7 +250,9 @@ impl VantageConfig {
             require_dnssec_ad,
             resolve,
             blocked_cidrs,
+            allow_client_cidrs,
             admin_listen,
+            allow_non_loopback_admin,
             shutdown_timeout,
         })
     }
@@ -268,7 +312,23 @@ pub fn router(app: VantageApp) -> Router {
                 .layer(ConcurrencyLimitLayer::new(VANTAGE_CONCURRENCY_LIMIT))
                 .layer(TimeoutLayer::new(VANTAGE_REQUEST_TIMEOUT)),
         )
+        .layer(middleware::from_fn(buffer_vantage_body))
         .with_state(app)
+}
+
+async fn buffer_vantage_body(request: Request, next: Next) -> Response {
+    let (parts, body) = request.into_parts();
+    let bytes = match tokio::time::timeout(
+        VANTAGE_BODY_READ_TIMEOUT,
+        to_bytes(body, MAX_VANTAGE_BODY_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return json_response(StatusCode::PAYLOAD_TOO_LARGE, false, None),
+        Err(_) => return json_response(StatusCode::REQUEST_TIMEOUT, false, None),
+    };
+    next.run(Request::from_parts(parts, Body::from(bytes))).await
 }
 
 async fn middleware_error(err: tower::BoxError) -> Response {
@@ -500,12 +560,31 @@ pub async fn serve_with_shutdown(
     shutdown: watch::Receiver<bool>,
     drain_timeout: Duration,
 ) -> io::Result<()> {
+    serve_with_shutdown_and_allowlist(listener, tls, app, &[], shutdown, drain_timeout).await
+}
+
+/// Serves `POST /v1/corroborate` over PQ mTLS, enforcing an optional source IP
+/// allowlist (`allow_client_cidrs`) before consuming connection slots or starting
+/// TLS handshakes.
+///
+/// # Errors
+/// Returns an I/O error if the listener fails unexpectedly.
+pub async fn serve_with_shutdown_and_allowlist(
+    listener: std::net::TcpListener,
+    tls: Arc<ServerConfig>,
+    app: VantageApp,
+    allow_client_cidrs: &[IpCidr],
+    shutdown: watch::Receiver<bool>,
+    drain_timeout: Duration,
+) -> io::Result<()> {
     let active = app.metrics.active_connections_gauge();
     serve_router_with_shutdown(
         listener,
         tls,
         router(app),
         MAX_VANTAGE_CONNECTIONS,
+        MAX_VANTAGE_CONNECTIONS_PER_IP,
+        allow_client_cidrs,
         Some(active),
         shutdown,
         drain_timeout,
@@ -588,13 +667,18 @@ pub async fn run(cli: VantageCli) -> Result<(), RaError> {
         None
     };
 
-    let mut main_task = tokio::spawn(serve_with_shutdown(
-        listener,
-        server_tls,
-        app,
-        main_shutdown_rx,
-        drain_timeout,
-    ));
+    let allow_client_cidrs = cfg.allow_client_cidrs;
+    let mut main_task = tokio::spawn(async move {
+        serve_with_shutdown_and_allowlist(
+            listener,
+            server_tls,
+            app,
+            &allow_client_cidrs,
+            main_shutdown_rx,
+            drain_timeout,
+        )
+        .await
+    });
 
     tokio::select! {
         res = &mut main_task => {

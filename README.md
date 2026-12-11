@@ -10,8 +10,8 @@ ACME registration authority (`RFC 8555`, `RFC 9773` ARI, `TAI-08` / `PLANTS-09` 
 
 - **What `arkavo-ra` holds:**
   - ACME accounts, orders, authorizations, challenges, nonces, and ARI lookup metadata keyed on `(issuer_aki, serial_der)` (never full outer certificate DER; SQLite WAL, mode `0600`, symlinks refused).
-  - Its own ML-DSA-87 COSE client key (`--cose-key`), ACME TLS server identity (`--server-cert` / `--server-key`), mTLS client identity for the CA (`--client-cert` / `--client-key`), and CA/MPIC server trust roots (`--ca-server-root`, optional `--mpic-root`).
-  - At startup, `arkavo-ra` verifies that all configured SPKIs (`cose_key`, `server_cert` leaf, `client_cert` leaf, and `ca_server_root`) are pairwise distinct.
+  - Its own ML-DSA-87 COSE client key (`--cose-key`), ACME TLS server identity (`--server-cert` / `--server-key`), mTLS client identity for the CA (`--client-cert` / `--client-key`), optional dedicated MPIC mTLS client identity (`--mpic-client-cert` / `--mpic-client-key`), and CA/MPIC server trust roots (`--ca-server-root`, `--mpic-root` required when `--mpic-vantage` is configured).
+  - At startup, `arkavo-ra` verifies that all configured SPKIs (`cose_key`, `server_cert` leaf, `client_cert` leaf, `ca_server_root`, `mpic_root`, and optional `mpic_client_cert`) are pairwise distinct.
 - **What `arkavo-ra` never holds:**
   - No CA cosigner, log-operator, X.509 issuer, or mirror signing key flag, file, environment variable, or API exists in `arkavo-ra`.
   - Challenge tokens, key authorizations, and validation digests are never emitted to `tracing` or `Debug` logs.
@@ -25,7 +25,7 @@ ACME registration authority (`RFC 8555`, `RFC 9773` ARI, `TAI-08` / `PLANTS-09` 
 | Method | Path | Behavior |
 |---|---|---|
 | `GET` | `/acme/directory` | Directory document. Advertises `meta.profiles.mtc` only and `"renewalInfo": "<external_base>/acme/renewal-info"`. Keeps `"revokeCert": null` and `"newAuthz": null` for `instant-acme` 0.8.6 deserialization compatibility. |
-| `HEAD`, `GET` | `/acme/new-nonce` | Returns a fresh 128-bit `Replay-Nonce` (`200 OK` on `HEAD`, `204 No Content` on `GET`). Active SQLite nonces are bounded with oldest-first eviction. |
+| `HEAD`, `GET` | `/acme/new-nonce` | Returns a fresh HMAC-authenticated `Replay-Nonce` (`200 OK` on `HEAD`, `204 No Content` on `GET`) without writing to SQLite. Spent nonces are tracked in a bounded in-memory set with key rotation on saturation and per-IP rate limiting. |
 | `GET` | `/acme/terms` | Terms of service text. |
 | `GET` | `/acme/profile/mtc` | Profile description (`404` for any other profile, including `x509`). |
 | `GET` | `/acme/renewal-info/{certID}` | Unauthenticated `RFC 9773` §4.1 ACME Renewal Information endpoint. Parses strict `base64url_nopad(AKI.keyIdentifier) "." base64url_nopad(DER_value_octets(serialNumber))`, returning `suggestedWindow`, optional `explanationURL`, and `Retry-After` (with immediate renewal windows for serial ranges in `--ari-notices`), or `400`/`404` `application/problem+json`. |
@@ -48,11 +48,11 @@ ACME registration authority (`RFC 8555`, `RFC 9773` ARI, `TAI-08` / `PLANTS-09` 
 
 ## Hardening Controls
 
-- **Listener & HTTP/1.1 limits:** HTTP/1.1-only, concurrent TLS connection cap (`128`), 10 s TLS handshake timeout, 10 s HTTP header read timeout, max 32 headers, 32 KiB header buffer, 256 KiB body cap, 64 concurrent in-flight ACME requests with load shedding, 30 s per-request timeout, and `X-Content-Type-Options: nosniff` + `Cache-Control: no-store` on every response.
-- **SSRF & slow-drip protection:** `SystemResolver` runs via `tokio::task::spawn_blocking` with a timeout and rejects loopback, RFC 1918 private, CGNAT (`100.64.0.0/10`), Azure WireServer (`168.63.129.16/32`), link-local / cloud metadata (`169.254.0.0/16`), IETF protocol assignments / OCI metadata (`192.0.0.0/24`, including `192.0.0.192`), IPv6 ULA (`fc00::/7`), IPv6 link-local (`fe80::/10`), multicast, unspecified, IPv4-mapped non-global addresses, and any operator-configured `--block-cidr` / `blocked_cidrs` prefixes for both `http-01` and `tls-alpn-01`. Explicit `--resolve HOST=IP` overrides remain allowed for local testbeds.
-- **MPIC fail-closed quorum:** Remote vantage points (`POST /v1/corroborate`) are queried concurrently over PQ mTLS; any quorum shortfall, timeout, disagreement, or malformed/oversized response fails closed without logging challenge tokens or digests. Non-`.test` domains fail closed unless MPIC is configured with quorum `>= 2`.
-- **CA client hardening:** Validates `--ca-base`, `--external-base`, and `--mpic-vantage` are clean `https://` URLs with no embedded credentials, query, or fragment; fails closed if the system clock is unavailable; caps CA HTTP responses at 1 MiB.
-- **Storage hygiene:** Rejects symlinks on the SQLite database, WAL/SHM sidecars, and parent directory; creates new parent directories with mode `0700`; enforces mode `0600` on database files and propagates permission errors; caps active rows in `nonces`.
+- **Listener & HTTP/1.1 limits:** HTTP/1.1-only, concurrent TLS connection cap (`128` global, `16` per IP on ACME / `32` per IP on vantage), 5 s TLS handshake timeout, 10 s HTTP header read timeout, max 32 headers, 32 KiB header buffer, 256 KiB body cap read under a 5 s deadline outside the 64-slot POST handler pool, separate 32-slot GET/HEAD pool (so POST floods cannot starve `/acme/directory` or `/acme/new-nonce`), per-IP rate limits on `newNonce`/`newAccount`/`newOrder`, 30 s per-request timeout, and `X-Content-Type-Options: nosniff` + `Cache-Control: no-store` on every response.
+- **SSRF & slow-drip protection:** `SystemResolver` runs via `tokio::task::spawn_blocking` with a timeout, resolves DNS names as absolute FQDNs (trailing dot) rejecting single-label names, IP literals, and all-numeric TLDs, and rejects loopback, RFC 1918 private, CGNAT (`100.64.0.0/10`), Azure WireServer (`168.63.129.16/32`), link-local / cloud metadata (`169.254.0.0/16`), IETF protocol assignments / OCI metadata (`192.0.0.0/24`, including `192.0.0.192`), deprecated 6to4 (`2002::/16`), IPv6 ULA (`fc00::/7`), IPv6 link-local (`fe80::/10`), multicast, unspecified, IPv4-mapped non-global addresses, and any operator-configured `--block-cidr` / `blocked_cidrs` prefixes for both `http-01` and `tls-alpn-01`. Explicit `--resolve HOST=IP` overrides are restricted to `.test` domains.
+- **MPIC fail-closed quorum:** Remote vantage points (`POST /v1/corroborate`) are queried concurrently over PQ mTLS using a mandatory dedicated `--mpic-root`; active quorum disagreement fails closed without logging challenge tokens or digests, while transient vantage unreachability returns a retryable `503` without permanently burning the challenge. Non-`.test` domains fail closed unless MPIC is configured with quorum `>= 2`.
+- **CA client hardening:** Validates `--ca-base`, `--external-base`, and `--mpic-vantage` are clean `https://` URLs with no embedded credentials, query, or fragment; fails closed if the system clock is unavailable; caps CA HTTP responses at 1 MiB; runs finalize CA submissions in detached tasks with startup/periodic recovery and treats transient CA 5xx/429 errors as retryable without invalidating logged issuances.
+- **Storage hygiene:** Rejects symlinks on the SQLite database, WAL/SHM sidecars, and parent directory; creates new parent directories with mode `0700`; enforces mode `0600` on database files; validates `mailto:` account contacts (max 8, max 254 chars); runs periodic pruning of expired/invalid records; and uses HMAC-authenticated in-memory nonces with zero DB writes on unauthenticated requests.
 
 ## CLI Flags & TOML Configuration (`arkavo-ra`)
 
@@ -77,18 +77,21 @@ arkavo-ra [--config <PATH>] [OPTIONS]
 | `--client-key <PATH>` / `client_key` | *(required)* | RA client private key PEM for mTLS to the CA (mode `0600`). |
 | `--client-kid <KID>` / `client_kid` | `ra-1` | RA COSE client identifier (`iss`) sent to `arkavo-ca` (1–128 non-whitespace, non-control chars). |
 | `--ca-audience <AUD>` / `ca_audience` | `oid/1.3.6.1.4.1.<ca_trust_anchor_id>` | Optional explicit CA COSE audience (`aud`) override. |
-| `--resolve <HOST=IP>` / `resolve` | *(repeatable)* | Explicit `http-01` and `tls-alpn-01` host-to-IP override for local testbeds (applies only to DCV TCP connections). |
+| `--resolve <HOST=IP>` / `resolve` | *(repeatable)* | Explicit `http-01` and `tls-alpn-01` host-to-IP override restricted to `.test` domains for local testbeds (applies only to DCV TCP connections). |
 | `--ca-trust-anchor-id <OID>` / `ca_trust_anchor_id` | `32473.1001` | Public MTC CA Trust Anchor ID (dotted `RELATIVE-OID`) used for `CertificatePropertyList`, ARI fallback AKI, and default CA COSE `aud`. |
 | `--ari-notices <PATH>` / `ari_notices` | *(none)* | Optional JSON file specifying ARI immediate-renewal serial ranges and `explanationURL` notices. |
 | `--require-pq-account-jws` / `require_pq_account_jws` | `false` | When set, rejects classical `ES256` on `/acme/new-account`, `/acme/key-change`, and authenticated `kid` requests with HTTP `400` `badSignatureAlgorithm`, accepting `ML-DSA-44/65/87` (`kty: "AKP"`). |
-| `--dns-resolver <ADDR>` / `dns_resolver` | *(`/etc/resolv.conf`)* | Repeatable upstream DNS resolver socket address for `dns-01` TXT queries. |
-| `--require-dnssec-ad` / `require_dnssec_ad` | `false` | Require the DNSSEC Authenticated Data (`AD`) flag on `dns-01` TXT responses. |
+| `--dns-resolver <ADDR>` / `dns_resolver` | *(`/etc/resolv.conf`)* | Repeatable upstream DNS resolver socket address for `dns-01` TXT queries. Must be loopback when `--require-dnssec-ad` is enabled. |
+| `--require-dnssec-ad` / `require_dnssec_ad` | `false` | Require the DNSSEC Authenticated Data (`AD`) flag on `dns-01` TXT responses (requires local loopback validating `--dns-resolver`). |
 | `--mpic-vantage <URL>` / `mpic_vantage` | *(none)* | Repeatable remote MPIC vantage-point `https://` base URL queried over PQ mTLS (`POST /v1/corroborate`). |
 | `--mpic-quorum <N>` / `mpic_quorum` | *(vantage count)* | Minimum agreeing MPIC vantage points required for corroboration (non-`.test` domains require `>= 2`). |
-| `--mpic-root <PATH>` / `mpic_root` | *(`--ca-server-root`)* | Optional PEM trust root for MPIC vantage-point PQ mTLS. |
+| `--mpic-root <PATH>` / `mpic_root` | *(required with `--mpic-vantage`)* | Dedicated PEM trust root for MPIC vantage-point PQ mTLS (must have a distinct SPKI from `--ca-server-root`). |
+| `--mpic-client-cert <PATH>` / `mpic_client_cert` | *(optional)* | Dedicated ML-DSA client certificate PEM for PQ mTLS to MPIC vantages (paired with `--mpic-client-key`; distinct from `--client-cert`). |
+| `--mpic-client-key <PATH>` / `mpic_client_key` | *(optional)* | Dedicated client private key PEM for PQ mTLS to MPIC vantages (mode `0600`). |
 | `--enable-landmark-alternate` / `enable_landmark_alternate` | `false` | Advertise `Link: rel="acme-optional-alternate"` on `POST /acme/cert/{id}` and enable `POST /acme/cert/{id}/landmark` (`PLANTS-09` §9.1). Enable only when `arkavo-ca` has landmark allocation active. |
 | `--landmark-retry-after <SECS>` / `landmark_retry_after` | `60` | Bounded `Retry-After` seconds (`1..=3600`) returned on `202 Accepted` while awaiting landmark allocation. |
-| `--admin-listen <ADDR>` / `admin_listen` | *(disabled)* | Optional plain HTTP/1.1 loopback/admin listener exposing `GET /healthz`, `GET /readyz` (SQLite health plus `ca_reachable` status; returns `200` during transient CA outages unless `--readyz-require-ca` is set), and `GET /metrics` (Prometheus text format including `ra_ca_reachable`). |
+| `--admin-listen <ADDR>` / `admin_listen` | *(disabled)* | Optional plain HTTP/1.1 loopback/admin listener exposing `GET /healthz`, `GET /readyz` (SQLite health plus `ca_reachable` status; returns `200` during transient CA outages unless `--readyz-require-ca` is set), and `GET /metrics` (Prometheus text format including `ra_ca_reachable`). Non-loopback addresses require `--allow-non-loopback-admin`. |
+| `--allow-non-loopback-admin` / `allow_non_loopback_admin` | `false` | Explicitly permit binding `--admin-listen` to a non-loopback address (unauthenticated HTTP). |
 | `--readyz-require-ca` / `readyz_require_ca` | `false` | When set, `GET /readyz` returns `503` if `arkavo-ca` is unreachable. By default `/readyz` stays `200` on transient CA blips while reporting `"ca_reachable": false` and `ra_ca_reachable 0`. |
 | `--block-cidr <CIDR>` / `blocked_cidrs` | *(none)* | Repeatable IPv4/IPv6 CIDR to block for `http-01` and `tls-alpn-01` DCV connections (e.g. cluster/service/node CIDRs). Combined (unioned) with TOML `blocked_cidrs`. |
 | `--shutdown-timeout <SECS>` / `shutdown_timeout` | `30` | Bounded graceful drain timeout (`1..=300` s; defaults above the 20 s CA/vantage timeouts) on `SIGTERM` / `SIGINT` before aborting remaining connections and checkpointing SQLite WAL. |
@@ -97,7 +100,7 @@ arkavo-ra [--config <PATH>] [OPTIONS]
 
 ## Stateless MPIC Vantage Server (`arkavo-mpic-vantage`)
 
-`arkavo-mpic-vantage` is a stateless remote vantage-point server implementing `POST /v1/corroborate` over PQ-only TLS 1.3 mutual authentication (`X25519MLKEM768` / `MLKEM1024`, ML-DSA leaf certificate, dedicated `--client-auth-root`). It reuses the SSRF-hardened `http-01`, `dns-01`, and `tls-alpn-01` validators, redacts all challenge tokens and digests from logs/responses, supports strict TOML config (`--config`), exposes optional loopback `/healthz`, `/readyz`, and `/metrics` (`--admin-listen`), and drains cleanly on `SIGTERM` / `SIGINT`. Deploy each vantage with an independent DNS resolver (`--dns-resolver`) rather than a shared VPC resolver to preserve multi-perspective independence.
+`arkavo-mpic-vantage` is a stateless remote vantage-point server implementing `POST /v1/corroborate` over PQ-only TLS 1.3 mutual authentication (`X25519MLKEM768` / `MLKEM1024`, ML-DSA leaf certificate, dedicated `--client-auth-root`). It reuses the SSRF-hardened `http-01`, `dns-01`, and `tls-alpn-01` validators, redacts all challenge tokens and digests from logs/responses, supports strict TOML config (`--config`), exposes optional loopback `/healthz`, `/readyz`, and `/metrics` (`--admin-listen`), and drains cleanly on `SIGTERM` / `SIGINT`. Deploy each vantage with an independent DNS resolver (`--dns-resolver`) rather than a shared VPC resolver to preserve multi-perspective independence, and restrict inbound access to the RA's egress IP(s) at the network firewall as well as via `--allow-client-cidr`.
 
 | Flag / TOML key | Default | Description |
 |---|---|---|
@@ -106,11 +109,13 @@ arkavo-ra [--config <PATH>] [OPTIONS]
 | `--server-cert <PATH>` / `server_cert` | *(required)* | Vantage TLS certificate chain PEM (ML-DSA leaf). |
 | `--server-key <PATH>` / `server_key` | *(required)* | Vantage TLS private key PEM (mode `0600`). |
 | `--client-auth-root <PATH>` / `client_auth_root` | *(required)* | Dedicated PEM trust root(s) authenticating RA mTLS clients. |
-| `--dns-resolver <ADDR>` / `dns_resolver` | *(`/etc/resolv.conf`)* | Repeatable upstream DNS resolver socket address for `dns-01` TXT queries. |
-| `--require-dnssec-ad` / `require_dnssec_ad` | `false` | Require the DNSSEC Authenticated Data (`AD`) flag on `dns-01` TXT responses. |
+| `--dns-resolver <ADDR>` / `dns_resolver` | *(`/etc/resolv.conf`)* | Repeatable upstream DNS resolver socket address for `dns-01` TXT queries (must be loopback when `--require-dnssec-ad` is enabled). |
+| `--require-dnssec-ad` / `require_dnssec_ad` | `false` | Require the DNSSEC Authenticated Data (`AD`) flag on `dns-01` TXT responses (requires local loopback validating `--dns-resolver`). |
 | `--resolve <HOST=IP>` / `resolve` | *(repeatable)* | Explicit `http-01` and `tls-alpn-01` host-to-IP override restricted to `.test` domains for local testbeds. |
 | `--block-cidr <CIDR>` / `blocked_cidrs` | *(none)* | Repeatable IPv4/IPv6 CIDR to block for `http-01` and `tls-alpn-01` DCV connections. Unioned with TOML `blocked_cidrs`. |
-| `--admin-listen <ADDR>` / `admin_listen` | *(disabled)* | Optional plain HTTP/1.1 loopback/admin listener exposing `GET /healthz`, `GET /readyz`, and `GET /metrics`. |
+| `--allow-client-cidr <CIDR>` / `allow_client_cidrs` | *(none)* | Repeatable source IPv4/IPv6 CIDR allowlist for the PQ mTLS listener (drops unlisted peers before taking connection slots or starting TLS). Unioned with TOML `allow_client_cidrs`. |
+| `--admin-listen <ADDR>` / `admin_listen` | *(disabled)* | Optional plain HTTP/1.1 loopback/admin listener exposing `GET /healthz`, `GET /readyz`, and `GET /metrics`. Non-loopback addresses require `--allow-non-loopback-admin`. |
+| `--allow-non-loopback-admin` / `allow_non_loopback_admin` | `false` | Explicitly permit binding `--admin-listen` to a non-loopback address (unauthenticated HTTP). |
 | `--shutdown-timeout <SECS>` / `shutdown_timeout` | `30` | Bounded graceful drain timeout (`1..=300` s) on `SIGTERM` / `SIGINT`. |
 
 ## Building, Testing & Local Co-Development

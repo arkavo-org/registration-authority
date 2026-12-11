@@ -5,7 +5,7 @@ use axum::response::Response;
 use serde_json::Value;
 
 use crate::jws;
-use crate::serve::App;
+use crate::serve::{App, PeerIp};
 use crate::store::{KeyChangeOutcome, StoreError};
 
 use super::auth::{self, PostMode};
@@ -37,6 +37,7 @@ pub(crate) async fn key_change(State(app): State<App>, request: Request) -> Resp
 }
 
 async fn create_account(app: App, request: Request) -> Result<Response, AcmeProblem> {
+    let peer_ip = request.extensions().get::<PeerIp>().copied();
     let url = app.url("/acme/new-account");
     let body = auth::read_jose(request).await?;
     let post = auth::verify_post(&app, &body, &url, PostMode::Jwk)?;
@@ -47,9 +48,11 @@ async fn create_account(app: App, request: Request) -> Result<Response, AcmeProb
         Some(_) => return Err(AcmeProblem::malformed("onlyReturnExisting")),
     };
     if only_existing {
+        let thumb = post.thumb.clone();
         let existing = app
             .store
-            .account_by_thumbprint(&post.thumb)
+            .blocking(move |s| s.account_by_thumbprint(&thumb))
+            .await
             .map_err(auth::store_problem)?;
         return match existing {
             Some(account) => Ok(json::account_response(&app, &account, false)),
@@ -65,12 +68,33 @@ async fn create_account(app: App, request: Request) -> Result<Response, AcmeProb
     }
     let contacts = json::contacts_from(&object)?;
     let jwk_json = jws::stored_jwk(&post.jwk).map_err(|_| AcmeProblem::bad_public_key())?;
-    match app.store.insert_account(&post.thumb, &jwk_json, &contacts) {
+    let thumb_lookup = post.thumb.clone();
+    if let Some(existing) = app
+        .store
+        .blocking(move |s| s.account_by_thumbprint(&thumb_lookup))
+        .await
+        .map_err(auth::store_problem)?
+    {
+        return Ok(json::account_response(&app, &existing, false));
+    }
+    if let Some(PeerIp(ip)) = peer_ip
+        && !app.ip_limits.allow_new_account(ip)
+    {
+        return Err(AcmeProblem::rate_limited());
+    }
+    let thumb_insert = post.thumb.clone();
+    match app
+        .store
+        .blocking(move |s| s.insert_account(&thumb_insert, &jwk_json, &contacts))
+        .await
+    {
         Ok((account, created)) => Ok(json::account_response(&app, &account, created)),
         Err(err) if is_constraint(&err) => {
+            let thumb_retry = post.thumb.clone();
             let account = app
                 .store
-                .account_by_thumbprint(&post.thumb)
+                .blocking(move |s| s.account_by_thumbprint(&thumb_retry))
+                .await
                 .map_err(auth::store_problem)?;
             match account {
                 Some(account) => Ok(json::account_response(&app, &account, false)),
@@ -133,12 +157,15 @@ async fn list_orders(app: App, id: String, request: Request) -> Result<Response,
     let account = post
         .account
         .ok_or_else(|| AcmeProblem::unauthorized("account"))?;
+    auth::require_active(&account)?;
     if account.id != id {
         return Err(AcmeProblem::unauthorized("account"));
     }
+    let acct_id = account.id.clone();
     let ids = app
         .store
-        .order_ids(&account.id)
+        .blocking(move |s| s.order_ids(&acct_id))
+        .await
         .map_err(auth::store_problem)?;
     let mut orders = Vec::new();
     for order_id in ids {

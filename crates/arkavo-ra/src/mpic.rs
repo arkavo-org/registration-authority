@@ -36,10 +36,10 @@ const MPIC_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_MPIC_RESPONSE_BYTES: usize = 16 * 1024;
 const HTTP1_CLIENT_MAX_BUF_SIZE: usize = 32 * 1024;
 
-/// Whether `domain` is in the local `.test` namespace (`test` or `*.test`).
+/// Whether `domain` is in the local `.test` namespace (`*.test`).
 #[must_use]
 pub(crate) fn is_test_domain(domain: &str) -> bool {
-    domain == "test" || domain.ends_with(".test")
+    domain.ends_with(".test") && domain.len() > ".test".len()
 }
 
 /// Request sent to each remote MPIC vantage point (`POST /v1/corroborate`).
@@ -97,6 +97,30 @@ pub struct CorroborationOutcome {
     pub required: usize,
 }
 
+/// Detailed corroboration outcome separating active vantage disagreements from
+/// transient transport/timeout/5xx unreachability so transient vantage outages
+/// do not permanently invalidate ACME challenges.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetailedCorroborationOutcome {
+    /// Standard quorum decision summary.
+    pub outcome: CorroborationOutcome,
+    /// Number of queried vantages that were unreachable (connect/TLS/timeout/5xx).
+    pub unreachable: usize,
+}
+
+impl DetailedCorroborationOutcome {
+    /// Returns `true` when corroboration failed only because unreachable
+    /// vantages prevented reaching quorum (i.e., `agreed + unreachable >= required`
+    /// and `unreachable > 0`), so retrying later could still succeed.
+    #[must_use]
+    pub fn is_transient_shortfall(&self) -> bool {
+        !self.outcome.corroborated
+            && self.outcome.required > 0
+            && self.unreachable > 0
+            && self.outcome.agreed.saturating_add(self.unreachable) >= self.outcome.required
+    }
+}
+
 /// Remote vantage-point corroborator for MPIC.
 pub trait Corroborator: Send + Sync {
     /// Queries remote vantage points and returns a fail-closed quorum decision.
@@ -104,6 +128,21 @@ pub trait Corroborator: Send + Sync {
         &'a self,
         request: &'a CorroborationRequest,
     ) -> BoxFuture<'a, CorroborationOutcome>;
+
+    /// Queries remote vantage points and distinguishes unreachable vantages from
+    /// active disagreements.
+    fn corroborate_detailed<'a>(
+        &'a self,
+        request: &'a CorroborationRequest,
+    ) -> BoxFuture<'a, DetailedCorroborationOutcome> {
+        Box::pin(async move {
+            let outcome = self.corroborate(request).await;
+            DetailedCorroborationOutcome {
+                outcome,
+                unreachable: 0,
+            }
+        })
+    }
 }
 
 /// PQ mTLS HTTP/1.1 multi-perspective corroborator (`POST /v1/corroborate`).
@@ -171,28 +210,51 @@ impl Corroborator for PqMtlsCorroborator {
         &'a self,
         request: &'a CorroborationRequest,
     ) -> BoxFuture<'a, CorroborationOutcome> {
+        Box::pin(async move { self.corroborate_inner(request).await.outcome })
+    }
+
+    fn corroborate_detailed<'a>(
+        &'a self,
+        request: &'a CorroborationRequest,
+    ) -> BoxFuture<'a, DetailedCorroborationOutcome> {
         Box::pin(async move { self.corroborate_inner(request).await })
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VantageVote {
+    Agreed,
+    Disagreed,
+    Unreachable,
+}
+
 impl PqMtlsCorroborator {
-    async fn corroborate_inner(&self, request: &CorroborationRequest) -> CorroborationOutcome {
+    async fn corroborate_inner(
+        &self,
+        request: &CorroborationRequest,
+    ) -> DetailedCorroborationOutcome {
         let attempted = self.vantages.len();
         let required = self.quorum;
         if required == 0 || attempted < required {
-            return CorroborationOutcome {
-                corroborated: false,
-                agreed: 0,
-                attempted,
-                required,
+            return DetailedCorroborationOutcome {
+                outcome: CorroborationOutcome {
+                    corroborated: false,
+                    agreed: 0,
+                    attempted,
+                    required,
+                },
+                unreachable: 0,
             };
         }
         let Ok(payload) = serde_json::to_vec(request) else {
-            return CorroborationOutcome {
-                corroborated: false,
-                agreed: 0,
-                attempted,
-                required,
+            return DetailedCorroborationOutcome {
+                outcome: CorroborationOutcome {
+                    corroborated: false,
+                    agreed: 0,
+                    attempted,
+                    required,
+                },
+                unreachable: 0,
             };
         };
         let payload = Bytes::from(payload);
@@ -205,16 +267,24 @@ impl PqMtlsCorroborator {
             set.spawn(async move { query_vantage(&vantage, tls, body, limit).await });
         }
         let mut agreed = 0usize;
+        let mut unreachable = 0usize;
         while let Some(res) = set.join_next().await {
-            if matches!(res, Ok(true)) {
-                agreed = agreed.saturating_add(1);
+            match res {
+                Ok(VantageVote::Agreed) => agreed = agreed.saturating_add(1),
+                Ok(VantageVote::Disagreed) => {}
+                Ok(VantageVote::Unreachable) | Err(_) => {
+                    unreachable = unreachable.saturating_add(1);
+                }
             }
         }
-        CorroborationOutcome {
-            corroborated: agreed >= required,
-            agreed,
-            attempted,
-            required,
+        DetailedCorroborationOutcome {
+            outcome: CorroborationOutcome {
+                corroborated: agreed >= required,
+                agreed,
+                attempted,
+                required,
+            },
+            unreachable,
         }
     }
 }
@@ -224,7 +294,7 @@ async fn query_vantage(
     tls: Arc<ClientConfig>,
     body: Bytes,
     limit: Duration,
-) -> bool {
+) -> VantageVote {
     let target = format!("{}/v1/corroborate", vantage.base_path);
     let Ok(request) = Request::builder()
         .method(Method::POST)
@@ -235,7 +305,7 @@ async fn query_vantage(
         .header(CONTENT_LENGTH, body.len())
         .body(Full::new(body))
     else {
-        return false;
+        return VantageVote::Disagreed;
     };
 
     let result = tokio::time::timeout(limit, async {
@@ -262,9 +332,19 @@ async fn query_vantage(
                 return None;
             }
         };
-        if response.status() != http::StatusCode::OK {
+        let status = response.status();
+        if status != http::StatusCode::OK {
             conn_task.abort();
-            return None;
+            // 4xx (except 408/429) indicates a rejected/malformed request rather than
+            // a transient outage; 5xx/408/429 indicate unreachable/overloaded vantage.
+            return if status.is_client_error()
+                && status != http::StatusCode::REQUEST_TIMEOUT
+                && status != http::StatusCode::TOO_MANY_REQUESTS
+            {
+                Some(VantageVote::Disagreed)
+            } else {
+                None
+            };
         }
         if let Some(len) = response
             .headers()
@@ -293,11 +373,18 @@ async fn query_vantage(
         }
         conn_task.abort();
         let parsed: CorroborationResponse = serde_json::from_slice(&bytes).ok()?;
-        Some(parsed.corroborated)
+        Some(if parsed.corroborated {
+            VantageVote::Agreed
+        } else {
+            VantageVote::Disagreed
+        })
     })
     .await;
 
-    matches!(result, Ok(Some(true)))
+    match result {
+        Ok(Some(vote)) => vote,
+        Ok(None) | Err(_) => VantageVote::Unreachable,
+    }
 }
 
 #[cfg(test)]

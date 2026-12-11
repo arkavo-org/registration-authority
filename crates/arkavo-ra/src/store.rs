@@ -6,10 +6,13 @@
 //! serial because the returned PEM is not parsed. Challenge tokens are stored
 //! and are not written to tracing.
 
+use std::collections::{HashMap, VecDeque};
 use std::fs::{OpenOptions, Permissions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use aws_lc_rs::constant_time::verify_slices_are_equal;
+use aws_lc_rs::hmac;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -98,9 +101,52 @@ CREATE INDEX IF NOT EXISTS order_replaces_cert ON order_replaces(cert_id);
 
 const ORDER_TTL: i64 = 7 * 24 * 60 * 60;
 const NONCE_TTL: i64 = 60 * 60;
+const NONCE_CLOCK_SKEW: i64 = 5;
 const ORDER_WINDOW: i64 = 60 * 60;
 const ORDER_LIMIT: i64 = 10;
-const DEFAULT_MAX_NONCES: usize = 10_000;
+const DEFAULT_MAX_NONCES: usize = 100_000;
+const MAX_RETIRED_NONCE_GENS: usize = 2;
+const NONCE_BYTES_LEN: usize = 8 + 16 + 16;
+
+struct NonceGeneration {
+    key: hmac::Key,
+    spent: HashMap<[u8; 16], i64>,
+    max_expires: i64,
+}
+
+impl NonceGeneration {
+    fn new() -> Result<Self, StoreError> {
+        Ok(Self {
+            key: random_hmac_key()?,
+            spent: HashMap::new(),
+            max_expires: 0,
+        })
+    }
+}
+
+struct NonceState {
+    active: NonceGeneration,
+    retired: VecDeque<NonceGeneration>,
+    max_spent: usize,
+}
+
+impl NonceState {
+    fn new(max_spent: usize) -> Result<Self, StoreError> {
+        Ok(Self {
+            active: NonceGeneration::new()?,
+            retired: VecDeque::new(),
+            max_spent: max_spent.max(1),
+        })
+    }
+}
+
+fn random_hmac_key() -> Result<hmac::Key, StoreError> {
+    let mut secret = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut secret)
+        .map_err(|_| StoreError::Rng)?;
+    Ok(hmac::Key::new(hmac::HMAC_SHA256, &secret))
+}
 
 const EXPIRED_ORDER_ERROR: &str = "urn:ietf:params:acme:error:orderNotReady";
 const EXPIRED_AUTHZ_ERROR: &str = "urn:ietf:params:acme:error:unauthorized";
@@ -138,7 +184,7 @@ pub enum StoreError {
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
     path: PathBuf,
-    max_nonces: usize,
+    nonces: Arc<Mutex<NonceState>>,
 }
 
 /// Account row.
@@ -402,6 +448,20 @@ pub enum KeyChangeOutcome {
     Conflict { existing_account_id: String },
 }
 
+/// Outcome of atomically claiming a `pending` challenge for validation.
+pub enum ClaimChallenge {
+    /// Challenge transitioned `pending -> processing` and caller owns validation.
+    Claimed(ChallengeView),
+    /// Challenge and authorization are already `valid`.
+    AlreadyValid(ChallengeView),
+    /// Another request is already validating this challenge (`status = processing`).
+    AlreadyProcessing(ChallengeView),
+    /// Challenge/authorization/order had expired and was marked `invalid`.
+    Expired,
+    /// Challenge/authorization/order is not in `pending` state.
+    NotPending,
+}
+
 /// Outcome of atomically claiming a `ready` order for finalization.
 pub enum ClaimFinalize {
     /// Order transitioned `ready -> processing`, CSR saved, and validated names returned.
@@ -410,6 +470,9 @@ pub enum ClaimFinalize {
     Expired,
     /// Order was not in `ready` state (e.g., concurrent finalize already claimed it).
     NotReady(String),
+    /// Retry after a transient CA transport error presented a different CSR than the
+    /// one already submitted under this order's `request_id`.
+    CsrMismatch,
 }
 
 impl Store {
@@ -441,26 +504,51 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
         ensure_orders_column(&conn, "landmark_certificate_pem", "TEXT")?;
+        // Reset any challenges left in `processing` by an abrupt prior process exit.
+        conn.execute(
+            "UPDATE challenges SET status = 'pending' WHERE status = 'processing'",
+            [],
+        )?;
+        let nonces = Arc::new(Mutex::new(NonceState::new(DEFAULT_MAX_NONCES)?));
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
-            max_nonces: DEFAULT_MAX_NONCES,
+            nonces,
         };
         store.restrict()?;
         Ok(store)
     }
 
+    /// Runs a blocking SQLite operation on Tokio's blocking thread pool so async
+    /// worker threads are not stalled on the database mutex or disk I/O.
+    pub(crate) async fn blocking<F, T>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&Store) -> Result<T, StoreError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || f(&store))
+            .await
+            .map_err(|_| StoreError::Poison)?
+    }
+
     #[cfg(test)]
-    pub(crate) fn with_max_nonces(mut self, cap: usize) -> Self {
-        self.max_nonces = cap.max(1);
+    pub(crate) fn with_max_nonces(self, cap: usize) -> Self {
+        if let Ok(mut guard) = self.nonces.lock() {
+            guard.max_spent = cap.max(1);
+        }
         self
     }
 
     #[cfg(test)]
     pub(crate) fn nonce_count(&self) -> Result<i64, StoreError> {
-        let conn = self.lock()?;
-        conn.query_row("SELECT COUNT(*) FROM nonces", [], |row| row.get(0))
-            .map_err(StoreError::from)
+        let guard = self.nonces.lock().map_err(|_| StoreError::Poison)?;
+        let total = guard
+            .active
+            .spent
+            .len()
+            .saturating_add(guard.retired.iter().map(|g| g.spent.len()).sum());
+        Ok(i64::try_from(total).unwrap_or(i64::MAX))
     }
 
     #[cfg(test)]
@@ -546,59 +634,122 @@ impl Store {
         Ok(())
     }
 
-    /// Inserts a fresh nonce and returns it. Active nonces are capped at
-    /// `max_nonces` (oldest evicted first) so unauthenticated floods cannot
-    /// grow SQLite unboundedly within `NONCE_TTL`.
+    /// Mints a fresh HMAC-authenticated nonce without touching SQLite or disk.
+    ///
+    /// Issuing nonces is lock-free with respect to the SQLite connection and
+    /// never evicts live nonces under unauthenticated `new-nonce` floods.
     ///
     /// # Errors
-    /// Returns an error when the clock, RNG, permissions, or database fail.
+    /// Returns an error when the clock, RNG, or nonce state lock fails.
     pub fn issue_nonce(&self) -> Result<String, StoreError> {
         let now = now_i64()?;
-        let mut conn = self.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("DELETE FROM nonces WHERE expires <= ?1", params![now])?;
-        let count: i64 = tx.query_row("SELECT COUNT(*) FROM nonces", [], |row| row.get(0))?;
-        let cap = i64::try_from(self.max_nonces).unwrap_or(i64::MAX);
-        if count >= cap {
-            let evict = count.saturating_sub(cap).saturating_add(1);
-            tx.execute(
-                "DELETE FROM nonces WHERE rowid IN (SELECT rowid FROM nonces ORDER BY expires ASC, rowid ASC LIMIT ?1)",
-                params![evict],
-            )?;
-        }
-        for _ in 0..8 {
-            let nonce = random_token()?;
-            let inserted = tx.execute(
-                "INSERT OR IGNORE INTO nonces (nonce, expires) VALUES (?1, ?2)",
-                params![nonce, now + NONCE_TTL],
-            )?;
-            if inserted == 1 {
-                tx.commit()?;
-                drop(conn);
-                self.restrict()?;
-                return Ok(nonce);
-            }
-        }
-        Err(StoreError::Rng)
+        let expires_i64 = now.saturating_add(NONCE_TTL);
+        let expires = u64::try_from(expires_i64).map_err(|_| StoreError::Clock)?;
+        let mut id = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut id)
+            .map_err(|_| StoreError::Rng)?;
+        let mut msg = [0u8; 24];
+        msg[..8].copy_from_slice(&expires.to_be_bytes());
+        msg[8..].copy_from_slice(&id);
+        let tag = {
+            let mut guard = self.nonces.lock().map_err(|_| StoreError::Poison)?;
+            guard.active.max_expires = guard.active.max_expires.max(expires_i64);
+            hmac::sign(&guard.active.key, &msg)
+        };
+        let mut raw = [0u8; NONCE_BYTES_LEN];
+        raw[..24].copy_from_slice(&msg);
+        raw[24..].copy_from_slice(&tag.as_ref()[..16]);
+        Ok(URL_SAFE_NO_PAD.encode(raw))
     }
 
-    /// Consumes a nonce that has not expired.
+    /// Verifies and single-use consumes an HMAC-authenticated nonce without
+    /// writing to SQLite.
+    ///
+    /// Because the HMAC key is process-ephemeral, process restarts automatically
+    /// invalidate all prior nonces. When the active generation's spent set
+    /// reaches `max_spent`, the active `(key, spent)` generation is retired
+    /// into a bounded queue (`MAX_RETIRED_NONCE_GENS`) while a fresh active key
+    /// is installed. Outstanding live nonces held by other clients therefore
+    /// remain valid across rotations without weakening single-use replay
+    /// protection or allowing unbounded memory growth.
     ///
     /// # Errors
-    /// Returns an error when the clock, permissions, or database fail.
-    /// `Ok(false)` is an unknown, expired, or evicted nonce.
+    /// Returns an error when the clock, RNG, or nonce state lock fails.
+    /// `Ok(false)` is an unknown, forged, expired, or replayed nonce.
     pub fn consume_nonce(&self, nonce: &str) -> Result<bool, StoreError> {
         let now = now_i64()?;
-        let conn = self.lock()?;
-        let n = conn.execute(
-            "DELETE FROM nonces WHERE nonce = ?1 AND expires > ?2",
-            params![nonce, now],
-        )?;
-        drop(conn);
-        if n > 0 {
-            self.restrict()?;
+        let Ok(raw) = URL_SAFE_NO_PAD.decode(nonce.as_bytes()) else {
+            return Ok(false);
+        };
+        if raw.len() != NONCE_BYTES_LEN {
+            return Ok(false);
         }
-        Ok(n == 1)
+        let mut exp_bytes = [0u8; 8];
+        exp_bytes.copy_from_slice(&raw[..8]);
+        let Ok(expires) = i64::try_from(u64::from_be_bytes(exp_bytes)) else {
+            return Ok(false);
+        };
+        if expires <= now || expires > now.saturating_add(NONCE_TTL + NONCE_CLOCK_SKEW) {
+            return Ok(false);
+        }
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&raw[8..24]);
+        let presented_tag = &raw[24..40];
+
+        let mut guard = self.nonces.lock().map_err(|_| StoreError::Poison)?;
+        guard.retired.retain(|entry| entry.max_expires > now);
+
+        let active_tag = hmac::sign(&guard.active.key, &raw[..24]);
+        if verify_slices_are_equal(&active_tag.as_ref()[..16], presented_tag).is_ok() {
+            if guard.active.spent.contains_key(&id) {
+                return Ok(false);
+            }
+            guard.active.spent.insert(id, expires);
+            guard.active.max_expires = guard.active.max_expires.max(expires);
+            if guard.active.spent.len() >= guard.max_spent {
+                // Prune expired entries before deciding whether to retire the active key.
+                guard.active.spent.retain(|_, exp| *exp > now);
+                if guard.active.spent.len() >= guard.max_spent {
+                    let retired = std::mem::replace(&mut guard.active, NonceGeneration::new()?);
+                    guard.retired.push_back(retired);
+                    while guard.retired.len() > MAX_RETIRED_NONCE_GENS {
+                        guard.retired.pop_front();
+                    }
+                }
+            }
+            return Ok(true);
+        }
+
+        let matched_idx = guard.retired.iter().rposition(|entry| {
+            let tag = hmac::sign(&entry.key, &raw[..24]);
+            verify_slices_are_equal(&tag.as_ref()[..16], presented_tag).is_ok()
+        });
+        let Some(idx) = matched_idx else {
+            return Ok(false);
+        };
+        let retired_cap = guard.max_spent.saturating_mul(2);
+        let drop_gen = {
+            let Some(entry) = guard.retired.get_mut(idx) else {
+                return Ok(false);
+            };
+            if entry.spent.contains_key(&id) {
+                return Ok(false);
+            }
+            if entry.spent.len() >= retired_cap {
+                entry.spent.retain(|_, exp| *exp > now);
+            }
+            if entry.spent.len() >= retired_cap {
+                true
+            } else {
+                entry.spent.insert(id, expires);
+                false
+            }
+        };
+        if drop_gen {
+            guard.retired.remove(idx);
+        }
+        Ok(true)
     }
 
     /// Returns the account for this thumbprint, or inserts one.
@@ -606,7 +757,7 @@ impl Store {
     /// The boolean is `true` when the row was created.
     ///
     /// # Errors
-    /// Returns an error when the clock, permissions, or database fail.
+    /// Returns an error when the clock or database fail.
     pub fn insert_account(
         &self,
         thumbprint: &str,
@@ -624,8 +775,6 @@ impl Store {
             params![id, thumbprint, jwk_json, contacts_json, now],
         )?;
         let row = account_by_id(&conn, &id)?.ok_or(StoreError::Data)?;
-        drop(conn);
-        self.restrict()?;
         Ok((row, true))
     }
 
@@ -653,37 +802,33 @@ impl Store {
     /// Sets account status.
     ///
     /// # Errors
-    /// Returns an error when permissions or the database fail.
+    /// Returns an error when the database fails.
     pub fn set_account_status(&self, id: &str, status: &str) -> Result<(), StoreError> {
         let conn = self.lock()?;
         conn.execute(
             "UPDATE accounts SET status = ?1 WHERE id = ?2",
             params![status, id],
         )?;
-        drop(conn);
-        self.restrict()?;
         Ok(())
     }
 
     /// Replaces contact URIs.
     ///
     /// # Errors
-    /// Returns an error when permissions or the database fail.
+    /// Returns an error when the database fails.
     pub fn set_account_contacts(&self, id: &str, contacts_json: &str) -> Result<(), StoreError> {
         let conn = self.lock()?;
         conn.execute(
             "UPDATE accounts SET contacts_json = ?1 WHERE id = ?2",
             params![contacts_json, id],
         )?;
-        drop(conn);
-        self.restrict()?;
         Ok(())
     }
 
     /// Atomically replaces the account key after a key change.
     ///
     /// # Errors
-    /// Returns an error when permissions or the database fail.
+    /// Returns an error when the database fails.
     pub fn set_account_key(
         &self,
         id: &str,
@@ -704,8 +849,6 @@ impl Store {
             params![thumbprint, jwk_json, id],
         )?;
         tx.commit()?;
-        drop(conn);
-        self.restrict()?;
         Ok(KeyChangeOutcome::Updated)
     }
 
@@ -781,8 +924,6 @@ impl Store {
             if active_replacement.is_some() {
                 if mutated {
                     tx.commit()?;
-                    drop(conn);
-                    self.restrict()?;
                 }
                 return Ok(InsertOrder::AlreadyReplaced);
             }
@@ -796,8 +937,6 @@ impl Store {
         if count >= ORDER_LIMIT {
             if mutated {
                 tx.commit()?;
-                drop(conn);
-                self.restrict()?;
             }
             return Ok(InsertOrder::RateLimited);
         }
@@ -832,8 +971,6 @@ impl Store {
             authz_ids.push(authz_id);
         }
         tx.commit()?;
-        drop(conn);
-        self.restrict()?;
         Ok(InsertOrder::Created(CreatedOrder {
             id,
             expires,
@@ -845,18 +982,14 @@ impl Store {
     /// `pending`/`ready` orders and authorizations `invalid`).
     ///
     /// # Errors
-    /// Returns an error when the clock, permissions, or database fail.
+    /// Returns an error when the clock or database fail.
     pub fn order(&self, id: &str) -> Result<Option<OrderRow>, StoreError> {
         let now = now_i64()?;
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mutated = expire_order_tx(&tx, id, now)?;
+        let _ = expire_order_tx(&tx, id, now)?;
         let row = order_by_id(&tx, id)?;
         tx.commit()?;
-        drop(conn);
-        if mutated {
-            self.restrict()?;
-        }
         Ok(row)
     }
 
@@ -913,10 +1046,6 @@ impl Store {
             Some(view)
         };
         tx.commit()?;
-        drop(conn);
-        if mutated {
-            self.restrict()?;
-        }
         Ok(fresh)
     }
 
@@ -924,7 +1053,7 @@ impl Store {
     /// against the current time.
     ///
     /// # Errors
-    /// Returns an error when the clock, permissions, or database fail.
+    /// Returns an error when the clock or database fail.
     pub fn challenge(&self, id: &str) -> Result<Option<ChallengeView>, StoreError> {
         let now = now_i64()?;
         let mut conn = self.lock()?;
@@ -939,22 +1068,92 @@ impl Store {
             Some(view)
         };
         tx.commit()?;
-        drop(conn);
-        if mutated {
-            self.restrict()?;
-        }
         Ok(fresh)
+    }
+
+    /// Atomically transitions a `pending` challenge to `processing` so concurrent
+    /// POST requests to the same challenge cannot run duplicate DCV/MPIC fan-outs.
+    ///
+    /// # Errors
+    /// Returns an error when the clock or database fail.
+    pub fn claim_challenge(&self, id: &str) -> Result<ClaimChallenge, StoreError> {
+        let now = now_i64()?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(view) = challenge_by_id(&tx, id)? else {
+            return Ok(ClaimChallenge::NotPending);
+        };
+        let expired = expire_order_tx(&tx, &view.order_id, now)?;
+        let Some(current) = challenge_by_id(&tx, id)? else {
+            tx.commit()?;
+            return Ok(ClaimChallenge::NotPending);
+        };
+        if expired || current.authz_expires <= now || current.order_expires <= now {
+            tx.commit()?;
+            return Ok(ClaimChallenge::Expired);
+        }
+        if current.challenge_status == "valid" && current.authz_status == "valid" {
+            tx.commit()?;
+            return Ok(ClaimChallenge::AlreadyValid(current));
+        }
+        if current.authz_status != "pending" || current.order_status != "pending" {
+            tx.commit()?;
+            return Ok(ClaimChallenge::NotPending);
+        }
+        if current.challenge_status == "processing" {
+            tx.commit()?;
+            return Ok(ClaimChallenge::AlreadyProcessing(current));
+        }
+        if current.challenge_status != "pending" {
+            tx.commit()?;
+            return Ok(ClaimChallenge::NotPending);
+        }
+        let updated = tx.execute(
+            "UPDATE challenges SET status = 'processing' WHERE id = ?1 AND status = 'pending'",
+            params![id],
+        )?;
+        if updated != 1 {
+            let fresh = challenge_by_id(&tx, id)?;
+            tx.commit()?;
+            return Ok(match fresh {
+                Some(v) if v.challenge_status == "processing" => {
+                    ClaimChallenge::AlreadyProcessing(v)
+                }
+                Some(v) if v.challenge_status == "valid" && v.authz_status == "valid" => {
+                    ClaimChallenge::AlreadyValid(v)
+                }
+                _ => ClaimChallenge::NotPending,
+            });
+        }
+        let claimed = challenge_by_id(&tx, id)?.ok_or(StoreError::Data)?;
+        tx.commit()?;
+        Ok(ClaimChallenge::Claimed(claimed))
+    }
+
+    /// Reverts a `processing` challenge back to `pending` (e.g. when remote MPIC
+    /// vantages are transiently unreachable or the request task was dropped before
+    /// recording a verdict).
+    ///
+    /// # Errors
+    /// Returns an error when the database fails.
+    pub fn revert_challenge_pending(&self, challenge_id: &str) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE challenges SET status = 'pending' WHERE id = ?1 AND status = 'processing'",
+            params![challenge_id],
+        )?;
+        Ok(())
     }
 
     /// Marks a challenge and cascades authorization and order status.
     ///
     /// Re-checks expiry inside the transaction so a record that expired during
-    /// `http-01` validation fails closed and is marked `invalid` instead of
-    /// becoming `valid`/`ready`. Returns `Ok(false)` when the record was
-    /// expired or no longer `pending`.
+    /// DCV fails closed and is marked `invalid` instead of becoming
+    /// `valid`/`ready`. Returns `Ok(false)` when the record was expired or no
+    /// longer `pending`/`processing`.
     ///
     /// # Errors
-    /// Returns an error when the clock, permissions, or database fail.
+    /// Returns an error when the clock or database fail.
     pub fn mark_challenge(
         &self,
         view: &ChallengeView,
@@ -966,30 +1165,30 @@ impl Store {
         let expired = expire_order_tx(&tx, &view.order_id, now)?;
         let Some(current) = challenge_by_id(&tx, &view.challenge_id)? else {
             tx.commit()?;
-            drop(conn);
-            if expired {
-                self.restrict()?;
-            }
             return Ok(false);
         };
         if expired
             || current.authz_expires <= now
             || current.order_expires <= now
-            || current.challenge_status != "pending"
+            || !matches!(current.challenge_status.as_str(), "pending" | "processing")
             || current.authz_status != "pending"
             || current.order_status != "pending"
         {
-            tx.commit()?;
-            drop(conn);
-            if expired {
-                self.restrict()?;
+            // Release a `processing` challenge if a sibling challenge or authz
+            // deactivation completed first so it never stays stranded in `processing`.
+            if current.challenge_status == "processing" {
+                tx.execute(
+                    "UPDATE challenges SET status = 'pending' WHERE id = ?1 AND status = 'processing'",
+                    params![view.challenge_id],
+                )?;
             }
+            tx.commit()?;
             return Ok(false);
         }
         match &mark {
             ChallengeMark::Valid { at } => {
                 tx.execute(
-                    "UPDATE challenges SET status = 'valid', validated_at = ?1, error_type = NULL, error_detail = NULL WHERE id = ?2 AND status = 'pending'",
+                    "UPDATE challenges SET status = 'valid', validated_at = ?1, error_type = NULL, error_detail = NULL WHERE id = ?2 AND status IN ('pending', 'processing')",
                     params![at, view.challenge_id],
                 )?;
                 tx.execute(
@@ -1024,35 +1223,33 @@ impl Store {
             }
         }
         tx.commit()?;
-        drop(conn);
-        self.restrict()?;
         Ok(true)
     }
 
     /// Sets an unexpired authorization to deactivated.
     ///
     /// # Errors
-    /// Returns an error when the clock, permissions, or database fail.
+    /// Returns an error when the clock or database fail.
     pub fn deactivate_authz(&self, authz_id: &str, order_id: &str) -> Result<bool, StoreError> {
         let now = now_i64()?;
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let expired = expire_order_tx(&tx, order_id, now)?;
+        let _ = expire_order_tx(&tx, order_id, now)?;
         let updated = tx.execute(
             "UPDATE authorizations SET status = 'deactivated' WHERE id = ?1 AND status IN ('pending', 'valid') AND expires > ?2",
             params![authz_id, now],
         )?;
         if updated == 1 {
             tx.execute(
+                "UPDATE challenges SET status = 'pending' WHERE authz_id = ?1 AND status = 'processing'",
+                params![authz_id],
+            )?;
+            tx.execute(
                 "UPDATE orders SET status = 'invalid', error_type = ?1, error_detail = 'deactivated' WHERE id = ?2 AND status IN ('pending', 'ready')",
                 params!["urn:ietf:params:acme:error:unauthorized", order_id],
             )?;
         }
         tx.commit()?;
-        drop(conn);
-        if expired || updated == 1 {
-            self.restrict()?;
-        }
         Ok(updated == 1)
     }
 
@@ -1061,10 +1258,13 @@ impl Store {
     ///
     /// Guards against concurrent duplicate `/finalize` races on the same order
     /// so CSR bytes cannot be overwritten mid-flight and the CA is called at
-    /// most once.
+    /// most once. When retrying after a transient CA transport error (where
+    /// `csr_der` was preserved), rejects a differing CSR with
+    /// [`ClaimFinalize::CsrMismatch`] so the CA's idempotent deduplication key
+    /// never sees a conflicting body.
     ///
     /// # Errors
-    /// Returns an error when the clock, permissions, or database fail.
+    /// Returns an error when the clock or database fail.
     pub fn claim_finalize(&self, order_id: &str, csr: &[u8]) -> Result<ClaimFinalize, StoreError> {
         let now = now_i64()?;
         let mut conn = self.lock()?;
@@ -1076,15 +1276,17 @@ impl Store {
         };
         if expired || order.expires <= now {
             tx.commit()?;
-            drop(conn);
-            if expired {
-                self.restrict()?;
-            }
             return Ok(ClaimFinalize::Expired);
         }
         if order.status != "ready" {
             tx.commit()?;
             return Ok(ClaimFinalize::NotReady(order.status));
+        }
+        if let Some(prev_csr) = order.csr_der.as_deref()
+            && prev_csr != csr
+        {
+            tx.commit()?;
+            return Ok(ClaimFinalize::CsrMismatch);
         }
         let total_authzs: i64 = tx.query_row(
             "SELECT COUNT(*) FROM authorizations WHERE order_id = ?1",
@@ -1101,26 +1303,22 @@ impl Store {
             params![csr, order_id, now],
         )?;
         tx.commit()?;
-        drop(conn);
         if updated != 1 {
             return Ok(ClaimFinalize::NotReady("processing".to_string()));
         }
-        self.restrict()?;
         Ok(ClaimFinalize::Claimed(validated))
     }
 
     /// Records the CA issuance handle on a `processing` order.
     ///
     /// # Errors
-    /// Returns an error when permissions or the database fail.
+    /// Returns an error when the database fails.
     pub fn set_issuance_id(&self, order_id: &str, issuance_id: &str) -> Result<(), StoreError> {
         let conn = self.lock()?;
         conn.execute(
             "UPDATE orders SET issuance_id = ?1 WHERE id = ?2 AND status = 'processing'",
             params![issuance_id, order_id],
         )?;
-        drop(conn);
-        self.restrict()?;
         Ok(())
     }
 
@@ -1171,23 +1369,19 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        drop(conn);
-        self.restrict()?;
         Ok(())
     }
 
     /// Persists the landmark-relative MTC PEM for a `valid` order (`PLANTS-09` §9.1).
     ///
     /// # Errors
-    /// Returns an error when permissions or the database fail.
+    /// Returns an error when the database fails.
     pub fn set_landmark_cert(&self, order_id: &str, landmark_pem: &str) -> Result<(), StoreError> {
         let conn = self.lock()?;
         conn.execute(
             "UPDATE orders SET landmark_certificate_pem = ?1 WHERE id = ?2 AND status = 'valid'",
             params![landmark_pem, order_id],
         )?;
-        drop(conn);
-        self.restrict()?;
         Ok(())
     }
 
@@ -1225,7 +1419,7 @@ impl Store {
     /// Marks a non-valid order invalid.
     ///
     /// # Errors
-    /// Returns an error when permissions or the database fail.
+    /// Returns an error when the database fails.
     pub fn set_invalid(
         &self,
         order_id: &str,
@@ -1237,31 +1431,172 @@ impl Store {
             "UPDATE orders SET status = 'invalid', error_type = ?1, error_detail = ?2 WHERE id = ?3 AND status != 'valid'",
             params![error_type, detail, order_id],
         )?;
-        drop(conn);
-        self.restrict()?;
         Ok(())
     }
 
     /// Puts a `processing` order with no recorded CA `issuance_id` back to `ready`
-    /// so the client can retry with a corrected CSR or after a transient CA error.
+    /// and clears `csr_der` so the client can retry with a corrected CSR after
+    /// an explicit CSR rejection.
     ///
     /// # Errors
-    /// Returns an error when permissions or the database fail.
+    /// Returns an error when the database fails.
     pub fn revert_ready(&self, order_id: &str) -> Result<(), StoreError> {
         let conn = self.lock()?;
         conn.execute(
             "UPDATE orders SET status = 'ready', csr_der = NULL, error_type = NULL, error_detail = NULL WHERE id = ?1 AND status = 'processing' AND issuance_id IS NULL",
             params![order_id],
         )?;
-        drop(conn);
-        self.restrict()?;
         Ok(())
+    }
+
+    /// Puts a `processing` order with no recorded CA `issuance_id` back to `ready`
+    /// while preserving `csr_der` so a client retry after a transient CA transport
+    /// failure must resubmit the identical CSR (matching CA idempotency deduplication).
+    ///
+    /// # Errors
+    /// Returns an error when the database fails.
+    pub fn revert_ready_keeping_csr(&self, order_id: &str) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE orders SET status = 'ready', error_type = NULL, error_detail = NULL WHERE id = ?1 AND status = 'processing' AND issuance_id IS NULL",
+            params![order_id],
+        )?;
+        Ok(())
+    }
+
+    /// Returns `processing` orders that have a saved `csr_der` but no `issuance_id`
+    /// (e.g. interrupted by process restart or shutdown drain abort).
+    ///
+    /// # Errors
+    /// Returns an error when the clock or database fail.
+    pub fn stuck_processing_orders(&self) -> Result<Vec<OrderRow>, StoreError> {
+        let now = now_i64()?;
+        let conn = self.lock()?;
+        let sql = format!(
+            "SELECT {ORDER_COLS}
+             FROM orders o
+             LEFT JOIN order_replaces r ON r.order_id = o.id
+             WHERE o.status = 'processing'
+               AND o.issuance_id IS NULL
+               AND o.csr_der IS NOT NULL
+               AND o.expires > ?1
+             ORDER BY o.created_at ASC
+             LIMIT 100"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![now], order_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Returns validated names for an order (used to rebuild an identical CA
+    /// `IssueRequest` when recovering an interrupted `processing` finalize).
+    ///
+    /// # Errors
+    /// Returns an error when the clock or database fail.
+    pub fn validated_names(&self, order_id: &str) -> Result<Vec<ValidatedName>, StoreError> {
+        let now = now_i64()?;
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT a.identifier_value, c.type, c.validated_at
+             FROM authorizations a
+             JOIN challenges c ON c.authz_id = a.id
+             WHERE a.order_id = ?1
+               AND a.status = 'valid'
+               AND a.expires > ?2
+               AND c.status = 'valid'
+               AND c.validated_at IS NOT NULL
+             ORDER BY a.identifier_value ASC",
+        )?;
+        let rows = stmt.query_map(params![order_id, now], |row| {
+            Ok(ValidatedName {
+                value: row.get(0)?,
+                method: row.get(1)?,
+                validated_at: row.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Prunes expired/invalid orders, their authorizations/challenges/replaces,
+    /// old `ca_calls`, and expired ARI certificate rows older than
+    /// `retention_secs` past expiry to prevent unbounded SQLite growth.
+    ///
+    /// # Errors
+    /// Returns an error when the clock or database fail.
+    pub fn prune_expired(&self, retention_secs: i64) -> Result<usize, StoreError> {
+        let now = now_i64()?;
+        let cutoff = now.saturating_sub(retention_secs.max(0));
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // First mark any overdue pending/ready/unsubmitted-processing orders invalid.
+        tx.execute(
+            "UPDATE orders
+             SET status = 'invalid', error_type = ?1, error_detail = 'order expired'
+             WHERE (status IN ('pending', 'ready') OR (status = 'processing' AND issuance_id IS NULL))
+               AND expires <= ?2",
+            params![EXPIRED_ORDER_ERROR, now],
+        )?;
+        // Clean legacy SQLite nonces table if any rows remain from older versions.
+        tx.execute("DELETE FROM nonces WHERE expires <= ?1", params![now])?;
+        // Delete expired ARI entries older than retention.
+        let mut removed = tx.execute(
+            "DELETE FROM issued_certificates
+             WHERE not_after <= ?1
+               AND cert_id NOT IN (SELECT cert_id FROM order_replaces)",
+            params![cutoff],
+        )?;
+        // Delete old CA audit records for prunable invalid orders (or orphaned rows).
+        removed += tx.execute(
+            "DELETE FROM ca_calls
+             WHERE created_at <= ?1
+               AND (order_id IS NULL OR order_id IN (
+                   SELECT id FROM orders WHERE status = 'invalid' AND expires <= ?1
+               ))",
+            params![cutoff],
+        )?;
+        // Delete child rows of expired invalid orders before deleting the orders themselves.
+        removed += tx.execute(
+            "DELETE FROM order_replaces
+             WHERE order_id IN (SELECT id FROM orders WHERE status = 'invalid' AND expires <= ?1)",
+            params![cutoff],
+        )?;
+        removed += tx.execute(
+            "DELETE FROM challenges
+             WHERE authz_id IN (
+                 SELECT a.id FROM authorizations a
+                 JOIN orders o ON o.id = a.order_id
+                 WHERE o.status = 'invalid' AND o.expires <= ?1
+             )",
+            params![cutoff],
+        )?;
+        removed += tx.execute(
+            "DELETE FROM authorizations
+             WHERE order_id IN (SELECT id FROM orders WHERE status = 'invalid' AND expires <= ?1)",
+            params![cutoff],
+        )?;
+        removed += tx.execute(
+            "DELETE FROM orders
+             WHERE status = 'invalid'
+               AND expires <= ?1
+               AND id NOT IN (SELECT order_id FROM issued_certificates)",
+            params![cutoff],
+        )?;
+        tx.commit()?;
+        Ok(removed)
     }
 
     /// Records the hash of a CA request body.
     ///
     /// # Errors
-    /// Returns an error when the clock, permissions, or database fail.
+    /// Returns an error when the clock or database fail.
     pub fn record_ca_call(
         &self,
         order_id: &str,
@@ -1275,8 +1610,6 @@ impl Store {
             "INSERT INTO ca_calls (order_id, request_sha256, issuance_id, http_status, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![order_id, request_sha256, issuance_id, http_status, now],
         )?;
-        drop(conn);
-        self.restrict()?;
         Ok(())
     }
 }
@@ -1291,7 +1624,10 @@ fn expire_order_tx(tx: &Transaction<'_>, order_id: &str, now: i64) -> Result<boo
         .query_row(
             "SELECT 1 FROM orders o
              WHERE o.id = ?1
-               AND o.status IN ('pending', 'ready')
+               AND (
+                   o.status IN ('pending', 'ready')
+                   OR (o.status = 'processing' AND o.issuance_id IS NULL)
+               )
                AND (
                    o.expires <= ?2
                    OR EXISTS (SELECT 1 FROM authorizations a WHERE a.order_id = o.id AND a.expires <= ?2)
@@ -1302,7 +1638,9 @@ fn expire_order_tx(tx: &Transaction<'_>, order_id: &str, now: i64) -> Result<boo
         .optional()?;
     if expired_order.is_some() {
         let changed = tx.execute(
-            "UPDATE orders SET status = 'invalid', error_type = ?1, error_detail = 'order expired' WHERE id = ?2 AND status IN ('pending', 'ready')",
+            "UPDATE orders SET status = 'invalid', error_type = ?1, error_detail = 'order expired'
+             WHERE id = ?2
+               AND (status IN ('pending', 'ready') OR (status = 'processing' AND issuance_id IS NULL))",
             params![EXPIRED_ORDER_ERROR, order_id],
         )?;
         if changed > 0 {
@@ -1317,7 +1655,7 @@ fn expire_order_tx(tx: &Transaction<'_>, order_id: &str, now: i64) -> Result<boo
         }
         let changed = tx.execute(
             "UPDATE challenges SET status = 'invalid', error_type = ?1, error_detail = 'authorization expired'
-             WHERE authz_id IN (SELECT id FROM authorizations WHERE order_id = ?2) AND status = 'pending'",
+             WHERE authz_id IN (SELECT id FROM authorizations WHERE order_id = ?2) AND status IN ('pending', 'processing')",
             params![EXPIRED_AUTHZ_ERROR, order_id],
         )?;
         if changed > 0 {
@@ -1333,7 +1671,7 @@ fn expire_order_tx(tx: &Transaction<'_>, order_id: &str, now: i64) -> Result<boo
             mutated = true;
             tx.execute(
                 "UPDATE challenges SET status = 'invalid', error_type = ?1, error_detail = 'authorization expired'
-                 WHERE authz_id IN (SELECT id FROM authorizations WHERE order_id = ?2 AND status = 'invalid') AND status = 'pending'",
+                 WHERE authz_id IN (SELECT id FROM authorizations WHERE order_id = ?2 AND status = 'invalid') AND status IN ('pending', 'processing')",
                 params![EXPIRED_AUTHZ_ERROR, order_id],
             )?;
         }
@@ -1726,21 +2064,42 @@ mod tests {
         let store = Store::open(&dir.path().join("ra.db"))
             .map_err(|e| e.to_string())?
             .with_max_nonces(3);
+        // Issuing many nonces does not write to storage or evict live nonces.
         let n1 = store.issue_nonce().map_err(|e| e.to_string())?;
         let n2 = store.issue_nonce().map_err(|e| e.to_string())?;
         let n3 = store.issue_nonce().map_err(|e| e.to_string())?;
-        assert_eq!(store.nonce_count().map_err(|e| e.to_string())?, 3);
         let n4 = store.issue_nonce().map_err(|e| e.to_string())?;
         let n5 = store.issue_nonce().map_err(|e| e.to_string())?;
-        assert_eq!(store.nonce_count().map_err(|e| e.to_string())?, 3);
-        // Oldest two were evicted; newest three remain valid and single-use.
-        assert!(!store.consume_nonce(&n1).map_err(|e| e.to_string())?);
-        assert!(!store.consume_nonce(&n2).map_err(|e| e.to_string())?);
-        assert!(store.consume_nonce(&n3).map_err(|e| e.to_string())?);
-        assert!(!store.consume_nonce(&n3).map_err(|e| e.to_string())?);
-        assert!(store.consume_nonce(&n4).map_err(|e| e.to_string())?);
-        assert!(store.consume_nonce(&n5).map_err(|e| e.to_string())?);
         assert_eq!(store.nonce_count().map_err(|e| e.to_string())?, 0);
+
+        // Consuming 3 nonces saturates gen 0 and retires it while rotating active key.
+        assert!(store.consume_nonce(&n1).map_err(|e| e.to_string())?);
+        assert!(!store.consume_nonce(&n1).map_err(|e| e.to_string())?);
+        assert!(store.consume_nonce(&n2).map_err(|e| e.to_string())?);
+        assert!(store.consume_nonce(&n3).map_err(|e| e.to_string())?);
+        assert_eq!(store.nonce_count().map_err(|e| e.to_string())?, 3);
+
+        // Outstanding live nonce `n4` from retired gen 0 STILL succeeds across rotation,
+        // while replaying `n1` or `n4` is still rejected.
+        assert!(store.consume_nonce(&n4).map_err(|e| e.to_string())?);
+        assert!(!store.consume_nonce(&n4).map_err(|e| e.to_string())?);
+        assert!(!store.consume_nonce(&n1).map_err(|e| e.to_string())?);
+
+        // Drive two more full generations to evict gen 0 beyond MAX_RETIRED_NONCE_GENS (2).
+        for _ in 0..2 {
+            for _ in 0..3 {
+                let g = store.issue_nonce().map_err(|e| e.to_string())?;
+                assert!(store.consume_nonce(&g).map_err(|e| e.to_string())?);
+            }
+        }
+        // Gen 0 was evicted once 2 newer generations retired; neither n5 nor n1 can be used.
+        assert!(!store.consume_nonce(&n5).map_err(|e| e.to_string())?);
+        assert!(!store.consume_nonce(&n1).map_err(|e| e.to_string())?);
+
+        // Newly issued nonces under the current active key work normally.
+        let fresh = store.issue_nonce().map_err(|e| e.to_string())?;
+        assert!(store.consume_nonce(&fresh).map_err(|e| e.to_string())?);
+        assert!(!store.consume_nonce(&fresh).map_err(|e| e.to_string())?);
         Ok(())
     }
 
@@ -1843,6 +2202,86 @@ mod tests {
             .map_err(|e| e.to_string())?
             .ok_or("exp_order")?;
         assert_eq!(exp_row.status, "invalid");
+        Ok(())
+    }
+
+    #[test]
+    fn claim_challenge_processing_lock_csr_preservation_and_prune_expired() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let store = Store::open(&dir.path().join("ra.db")).map_err(|e| e.to_string())?;
+        let (acct, _) = store
+            .insert_account("thumb-lock", r#"{"kty":"EC"}"#, "[]")
+            .map_err(|e| e.to_string())?;
+        let InsertOrder::Created(order) = store
+            .insert_order(&acct.id, "mtc-tls-server", &["lock.test".to_string()], None)
+            .map_err(|e| e.to_string())?
+        else {
+            return Err("unexpected rate limit".into());
+        };
+        let authz = store
+            .authz(&order.authz_ids[0])
+            .map_err(|e| e.to_string())?
+            .ok_or("authz")?;
+        let cid = &authz.challenges[0].id;
+
+        // First claim acquires processing lock; second concurrent claim sees AlreadyProcessing.
+        let claimed = match store.claim_challenge(cid).map_err(|e| e.to_string())? {
+            super::ClaimChallenge::Claimed(v) => v,
+            _ => return Err("expected Claimed".into()),
+        };
+        assert_eq!(claimed.challenge_status, "processing");
+        assert!(matches!(
+            store.claim_challenge(cid).map_err(|e| e.to_string())?,
+            super::ClaimChallenge::AlreadyProcessing(_)
+        ));
+        // Revert to pending and re-claim works (transient MPIC retry path).
+        store
+            .revert_challenge_pending(cid)
+            .map_err(|e| e.to_string())?;
+        let reclaimed = match store.claim_challenge(cid).map_err(|e| e.to_string())? {
+            super::ClaimChallenge::Claimed(v) => v,
+            _ => return Err("expected re-Claimed".into()),
+        };
+        assert!(
+            store
+                .mark_challenge(&reclaimed, ChallengeMark::Valid { at: 1_700_000_000 })
+                .map_err(|e| e.to_string())?
+        );
+
+        // Transport-error revert keeps csr_der and rejects mismatched CSR on retry.
+        assert!(matches!(
+            store
+                .claim_finalize(&order.id, b"csr-orig")
+                .map_err(|e| e.to_string())?,
+            ClaimFinalize::Claimed(_)
+        ));
+        store
+            .revert_ready_keeping_csr(&order.id)
+            .map_err(|e| e.to_string())?;
+        assert!(matches!(
+            store
+                .claim_finalize(&order.id, b"csr-different")
+                .map_err(|e| e.to_string())?,
+            ClaimFinalize::CsrMismatch
+        ));
+        assert!(matches!(
+            store
+                .claim_finalize(&order.id, b"csr-orig")
+                .map_err(|e| e.to_string())?,
+            ClaimFinalize::Claimed(_)
+        ));
+        // Stuck processing order is listed for recovery.
+        let stuck = store.stuck_processing_orders().map_err(|e| e.to_string())?;
+        assert_eq!(stuck.len(), 1);
+        assert_eq!(stuck[0].id, order.id);
+
+        // Expiring and pruning removes old invalid orders, authzs, and challenges.
+        store
+            .set_order_expires_for_test(&order.id, 1)
+            .map_err(|e| e.to_string())?;
+        let removed = store.prune_expired(60).map_err(|e| e.to_string())?;
+        assert!(removed > 0);
+        assert!(store.order(&order.id).map_err(|e| e.to_string())?.is_none());
         Ok(())
     }
 }

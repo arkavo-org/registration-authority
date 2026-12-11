@@ -23,6 +23,8 @@ pub(crate) const TLS: &str = "urn:ietf:params:acme:error:tls";
 pub(crate) const INCORRECT_RESPONSE: &str = "urn:ietf:params:acme:error:incorrectResponse";
 pub(crate) const PROFILE_UNAVAILABLE: &str = "urn:arkavo:ra:error:profile-unavailable";
 pub(crate) const ALREADY_REPLACED: &str = "urn:ietf:params:acme:error:alreadyReplaced";
+pub(crate) const INVALID_CONTACT: &str = "urn:ietf:params:acme:error:invalidContact";
+pub(crate) const UNSUPPORTED_CONTACT: &str = "urn:ietf:params:acme:error:unsupportedContact";
 
 /// JWS `alg` values accepted for account requests (RFC 9964 ML-DSA, plus ES256).
 pub(crate) const ACCOUNT_JWS_ALGS: &[&str] = &["ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "ES256"];
@@ -108,6 +110,14 @@ impl AcmeProblem {
         Self::new(ALREADY_REPLACED, "certificate already replaced")
     }
 
+    pub(crate) fn invalid_contact(detail: &'static str) -> Self {
+        Self::new(INVALID_CONTACT, detail)
+    }
+
+    pub(crate) fn unsupported_contact() -> Self {
+        Self::new(UNSUPPORTED_CONTACT, "only mailto: contacts are supported")
+    }
+
     pub(crate) fn into_response(self) -> Response {
         match self.algorithms {
             Some(algorithms) => {
@@ -149,6 +159,19 @@ fn problem_body(status: StatusCode, body: &Value, location: Option<&str>) -> Res
         Ok(response) => response,
         Err(_) => Response::new(Body::empty()),
     }
+}
+
+pub(crate) fn service_unavailable(detail: &str, retry_after: &str) -> Response {
+    let mut resp = problem_with_status(
+        StatusCode::SERVICE_UNAVAILABLE,
+        SERVER_INTERNAL,
+        detail,
+        None,
+    );
+    if let Ok(val) = http::HeaderValue::from_str(retry_after) {
+        resp.headers_mut().insert(http::header::RETRY_AFTER, val);
+    }
+    resp
 }
 
 pub(crate) fn into_response(result: Result<Response, AcmeProblem>) -> Response {

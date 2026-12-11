@@ -48,10 +48,11 @@ pub use http01::{
 pub use metrics::{CaCallOutcome, CaOp, OrderOutcome, RaMetrics, VantageMetrics, VantageOutcome};
 pub use mpic::{
     CorroborationOutcome, CorroborationRequest, CorroborationResponse, Corroborator,
-    MIN_PUBLIC_MPIC_QUORUM, PqMtlsCorroborator,
+    DetailedCorroborationOutcome, MIN_PUBLIC_MPIC_QUORUM, PqMtlsCorroborator,
 };
 pub use serve::{
-    App, MAX_ACME_CONNECTIONS, ShutdownSignals, serve, serve_with_shutdown, shutdown_signal,
+    App, MAX_ACME_CONNECTIONS, MAX_ACME_CONNECTIONS_PER_IP, MAX_VANTAGE_CONNECTIONS_PER_IP,
+    ShutdownSignals, serve, serve_with_shutdown, shutdown_signal,
 };
 pub use store::{ChallengeSummary, IssuedCertRow, Store, StoreError};
 pub use tai::{
@@ -89,15 +90,29 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
     let server_chain = pqtls::load_certs(&cfg.server_cert)?;
     let client_chain = pqtls::load_certs(&cfg.client_cert)?;
     let ca_server_roots = pqtls::load_certs(&cfg.ca_server_root)?;
-    validate_startup_keys(
+    let mpic_roots = match &cfg.mpic_root {
+        Some(path) => Some(pqtls::load_certs(path)?),
+        None => None,
+    };
+    let mpic_client_chain = match &cfg.mpic_client_cert {
+        Some(path) => Some(pqtls::load_certs(path)?),
+        None => None,
+    };
+    validate_startup_keys_full(
         cose.public_key(),
         &server_chain,
         &client_chain,
         &ca_server_roots,
+        mpic_roots.as_deref(),
+        mpic_client_chain.as_deref(),
     )?;
 
     let server_key = pqtls::load_private_key(&cfg.server_key)?;
     let client_key = pqtls::load_private_key(&cfg.client_key)?;
+    let mpic_client_key = match &cfg.mpic_client_key {
+        Some(path) => Some(pqtls::load_private_key(path)?),
+        None => None,
+    };
     let server_tls = serve::server_config_from(server_chain, server_key)?;
     let ca_tls = serve::ca_client_config_from(
         &ca_server_roots,
@@ -155,11 +170,24 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
 
     if !cfg.mpic_vantage.is_empty() {
         let quorum = cfg.mpic_quorum.unwrap_or(cfg.mpic_vantage.len());
-        let mpic_roots = match &cfg.mpic_root {
-            Some(path) => pqtls::load_certs(path)?,
-            None => ca_server_roots,
+        let Some(mpic_roots) = mpic_roots else {
+            return Err(RaError::Config(
+                "mpic_vantage requires --mpic-root (dedicated vantage trust root)".into(),
+            ));
         };
-        let mpic_tls = serve::ca_client_config_from(&mpic_roots, client_chain, client_key)?;
+        let (vantage_client_chain, vantage_client_key) =
+            match (mpic_client_chain, mpic_client_key) {
+                (Some(chain), Some(key)) => (chain, key),
+                _ => {
+                    tracing::warn!(
+                        target: "arkavo_ra",
+                        "reusing CA mTLS client certificate for MPIC vantages; configure --mpic-client-cert and --mpic-client-key for separate vantage identity"
+                    );
+                    (client_chain, client_key)
+                }
+            };
+        let mpic_tls =
+            serve::ca_client_config_from(&mpic_roots, vantage_client_chain, vantage_client_key)?;
         let corroborator = PqMtlsCorroborator::new(&cfg.mpic_vantage, quorum, mpic_tls)?;
         app = app.with_corroborator(Arc::new(corroborator));
     } else if cfg.mpic_quorum.is_some() {
@@ -227,6 +255,48 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
         None
     };
 
+    let maint_app = app.clone();
+    let maint_store = store.clone();
+    let mut maint_shutdown = main_shutdown_rx.clone();
+    let maint_handle = tokio::spawn(async move {
+        const EXPIRED_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
+        let mut recover_tick = tokio::time::interval(Duration::from_secs(60));
+        recover_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut prune_tick = tokio::time::interval(Duration::from_secs(3600));
+        prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                _ = maint_shutdown.changed() => break,
+                _ = recover_tick.tick() => {
+                    acme::recover_stuck_orders(&maint_app).await;
+                }
+                _ = prune_tick.tick() => {
+                    match maint_store
+                        .blocking(move |s| s.prune_expired(EXPIRED_RETENTION_SECS))
+                        .await
+                    {
+                        Ok(removed) if removed > 0 => {
+                            tracing::info!(
+                                target: "arkavo_ra",
+                                removed,
+                                "store.pruned_expired"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "arkavo_ra",
+                                error = %err,
+                                "store.prune_failed"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    });
+
     let mut main_task = tokio::spawn(serve_with_shutdown(
         listener,
         server_tls,
@@ -240,6 +310,7 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
             draining.store(true, Ordering::Release);
             let _ = main_shutdown_tx.send(true);
             let _ = admin_shutdown_tx.send(true);
+            let _ = maint_handle.await;
             if let Some(admin) = admin_handle {
                 let _ = admin.await;
             }
@@ -255,6 +326,7 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
             draining.store(true, Ordering::Release);
             let _ = main_shutdown_tx.send(true);
             let main_res = main_task.await;
+            let _ = maint_handle.await;
             let _ = admin_shutdown_tx.send(true);
             if let Some(admin) = admin_handle {
                 let _ = admin.await;
@@ -280,12 +352,15 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
 }
 
 /// Enforces pairwise key distinctness across the RA COSE identity, ACME TLS
-/// server leaf, mTLS client leaf, and CA server root(s).
-pub(crate) fn validate_startup_keys(
+/// server leaf, mTLS client leaf, CA server root(s), and optional MPIC trust
+/// root(s) / dedicated MPIC client leaf.
+pub(crate) fn validate_startup_keys_full(
     cose_public: &MlDsaPublicKey,
     server_chain: &[CertificateDer<'_>],
     client_chain: &[CertificateDer<'_>],
     ca_server_roots: &[CertificateDer<'_>],
+    mpic_roots: Option<&[CertificateDer<'_>]>,
+    mpic_client_chain: Option<&[CertificateDer<'_>]>,
 ) -> Result<(), RaError> {
     let server_leaf = first_cert(server_chain, "server_cert")?;
     let client_leaf = first_cert(client_chain, "client_cert")?;
@@ -300,6 +375,24 @@ pub(crate) fn validate_startup_keys(
     for root in ca_server_roots {
         root_spkis.push(certificate_spki(root, "ca_server_root")?);
     }
+    let mut mpic_root_spkis = Vec::new();
+    if let Some(roots) = mpic_roots {
+        if roots.is_empty() {
+            return Err(RaError::Config("mpic_root has no certificates".into()));
+        }
+        for root in roots {
+            mpic_root_spkis.push(certificate_spki(root, "mpic_root")?);
+        }
+    }
+    let mpic_client_spki = match mpic_client_chain {
+        Some(chain) => {
+            let leaf = first_cert(chain, "mpic_client_cert")?;
+            let spki = certificate_spki(leaf, "mpic_client_cert")?;
+            let _ = MlDsaPublicKey::from_spki_der(&spki)?;
+            Some(spki)
+        }
+        None => None,
+    };
     let cose_spki = cose_public.spki_der();
     let mut distinct: Vec<(&str, &[u8])> = vec![
         ("cose_key", cose_spki.as_slice()),
@@ -309,7 +402,30 @@ pub(crate) fn validate_startup_keys(
     for spki in &root_spkis {
         distinct.push(("ca_server_root", spki.as_slice()));
     }
+    for spki in &mpic_root_spkis {
+        distinct.push(("mpic_root", spki.as_slice()));
+    }
+    if let Some(ref spki) = mpic_client_spki {
+        distinct.push(("mpic_client_cert", spki.as_slice()));
+    }
     require_distinct_spkis(distinct)
+}
+
+#[cfg(test)]
+pub(crate) fn validate_startup_keys(
+    cose_public: &MlDsaPublicKey,
+    server_chain: &[CertificateDer<'_>],
+    client_chain: &[CertificateDer<'_>],
+    ca_server_roots: &[CertificateDer<'_>],
+) -> Result<(), RaError> {
+    validate_startup_keys_full(
+        cose_public,
+        server_chain,
+        client_chain,
+        ca_server_roots,
+        None,
+        None,
+    )
 }
 
 /// Refuses to start when any two configured roles share a SubjectPublicKeyInfo.
@@ -444,6 +560,44 @@ mod startup_tests {
                 std::slice::from_ref(&server_cert),
                 std::slice::from_ref(&client_cert),
                 std::slice::from_ref(&cose_cert),
+            )
+            .is_err()
+        );
+
+        // MPIC root must be distinct from CA server root, and MPIC client cert
+        // must be distinct from CA client cert.
+        let mpic_root_key = KeyPair::generate_for(&PKCS_ML_DSA_87).map_err(|e| e.to_string())?;
+        let mpic_client_key = KeyPair::generate_for(&PKCS_ML_DSA_65).map_err(|e| e.to_string())?;
+        let mpic_root_cert = self_signed_ml_dsa_cert("mpic-root", &mpic_root_key, true)?;
+        let mpic_client_cert = self_signed_ml_dsa_cert("mpic-client", &mpic_client_key, false)?;
+        super::validate_startup_keys_full(
+            cose.public_key(),
+            std::slice::from_ref(&server_cert),
+            std::slice::from_ref(&client_cert),
+            std::slice::from_ref(&root_cert),
+            Some(std::slice::from_ref(&mpic_root_cert)),
+            Some(std::slice::from_ref(&mpic_client_cert)),
+        )
+        .map_err(|e| e.to_string())?;
+        assert!(
+            super::validate_startup_keys_full(
+                cose.public_key(),
+                std::slice::from_ref(&server_cert),
+                std::slice::from_ref(&client_cert),
+                std::slice::from_ref(&root_cert),
+                Some(std::slice::from_ref(&root_cert)),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_startup_keys_full(
+                cose.public_key(),
+                std::slice::from_ref(&server_cert),
+                std::slice::from_ref(&client_cert),
+                std::slice::from_ref(&root_cert),
+                Some(std::slice::from_ref(&mpic_root_cert)),
+                Some(std::slice::from_ref(&client_cert)),
             )
             .is_err()
         );
