@@ -18,7 +18,7 @@ use crate::csr::{self, CsrError};
 use crate::metrics::{CaCallOutcome, CaOp};
 use crate::serve::App;
 use crate::store::{ClaimFinalize, OrderRow, ValidatedName};
-use crate::util::{b64url, b64url_decode};
+use crate::util::{b64url, b64url_decode, try_unix_now_i64};
 
 use super::auth::{self, PostMode};
 use super::json;
@@ -625,21 +625,35 @@ fn apply_status_error(
             let _ = app.store.set_invalid(order_id, SERVER_INTERNAL, "CA error");
             problem::problem_response(SERVER_INTERNAL, "CA error")
         }
-        CaClass::Transport | CaClass::Internal => {
-            // Never permanently invalidate an order that already has a CA `issuance_id`
-            // on transient (0, 408, 429, 5xx) or ambiguous unclassified status errors
-            // (e.g. a temporary 401/403 credential or proxy glitch); keep `processing`
-            // so the client can poll again and retrieve the logged certificate.
-            let order = reload(app, order_id)?;
-            let mut resp = json::order_response(app, &order, StatusCode::OK, false)?;
-            resp.headers_mut().insert(
-                http::header::RETRY_AFTER,
-                http::HeaderValue::from_static("1"),
-            );
-            return Ok(resp);
+        CaClass::Transport => return retry_or_expire_processing(app, order_id),
+        CaClass::Internal if matches!(err.http_status, 401 | 403) => {
+            return retry_or_expire_processing(app, order_id);
+        }
+        CaClass::Internal => {
+            // Deterministic unclassified 4xx (e.g. 400/422) terminates the order.
+            let _ = app.store.set_invalid(order_id, SERVER_INTERNAL, "CA error");
+            problem::problem_response(SERVER_INTERNAL, "CA error")
         }
     };
     Ok(response)
+}
+
+/// Preserves `processing` with `Retry-After: 1` on transient CA status errors
+/// (0, 408, 429, 5xx) and temporary auth/policy glitches (unmapped 401/403)
+/// while the order is unexpired, and terminates the order once `order.expires`
+/// has passed.
+fn retry_or_expire_processing(app: &App, order_id: &str) -> Result<Response, AcmeProblem> {
+    let order = reload(app, order_id)?;
+    if try_unix_now_i64().is_some_and(|now| order.expires <= now) {
+        let _ = app.store.set_invalid(order_id, SERVER_INTERNAL, "CA error");
+        return Ok(problem::problem_response(SERVER_INTERNAL, "CA error"));
+    }
+    let mut resp = json::order_response(app, &order, StatusCode::OK, false)?;
+    resp.headers_mut().insert(
+        http::header::RETRY_AFTER,
+        http::HeaderValue::from_static("1"),
+    );
+    Ok(resp)
 }
 
 fn reload(app: &App, order_id: &str) -> Result<OrderRow, AcmeProblem> {

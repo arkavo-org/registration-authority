@@ -4471,5 +4471,63 @@ mod protocol_tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         let recovered = store.order(ord4_id).expect("order").expect("row");
         assert_eq!(recovered.status, "valid");
+
+        // Deterministic unmapped 400 on status poll terminates the order as `invalid`.
+        struct BadStatus400Ca;
+        impl CaClient for BadStatus400Ca {
+            fn issue<'a>(
+                &'a self,
+                request: IssueRequest,
+            ) -> CaFuture<'a, Result<IssueResponse, CaError>> {
+                Box::pin(async move {
+                    Ok(IssueResponse {
+                        issuance_id: format!("iss-400-{}", request.request_id),
+                        state: IssuanceState::Logged,
+                        serial: "0x45".into(),
+                        log_number: Some(1),
+                        index: Some(0),
+                        retry_after: 0,
+                    })
+                })
+            }
+
+            fn status<'a>(
+                &'a self,
+                _request: StatusRequest,
+            ) -> CaFuture<'a, Result<StatusResponse, CaError>> {
+                Box::pin(async {
+                    Err(CaError {
+                        http_status: 400,
+                        problem_type: "urn:arkavo:ca:error:bad-request".into(),
+                        detail: "malformed status request".into(),
+                    })
+                })
+            }
+        }
+        let bad400_router = crate::acme::router(App::new(
+            BASE.into(),
+            store,
+            Arc::new(BadStatus400Ca),
+            mock_http01.clone() as Arc<dyn Http01Client>,
+        ));
+        let (ord5_url, ord5_json) = create_order(&bad400_router, &key, &kid, "bad400.example.test").await;
+        pass_single_http01(&bad400_router, &mock_http01, &key, &kid, &ord5_json).await;
+        let fin5_url = ord5_json["finalize"].as_str().expect("fin5");
+        let csr5 = build_csr("bad400.example.test");
+        let nonce = get_nonce(&bad400_router).await;
+        let b5 = key.sign_jws_kid(
+            &kid,
+            fin5_url,
+            Some(&nonce),
+            Some(&json!({ "csr": URL_SAFE_NO_PAD.encode(&csr5) })),
+        );
+        let (status, _, _) = post_jose(&bad400_router, path_of(fin5_url), b5).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let nonce = get_nonce(&bad400_router).await;
+        let poll5 = key.sign_jws_kid(&kid, &ord5_url, Some(&nonce), None);
+        let (status, _, bytes) = post_jose(&bad400_router, path_of(&ord5_url), poll5).await;
+        assert_eq!(status, StatusCode::OK);
+        let ord5_final: Value = serde_json::from_slice(&bytes).expect("ord5");
+        assert_eq!(ord5_final["status"], "invalid");
     }
 }
