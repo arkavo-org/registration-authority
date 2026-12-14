@@ -1,5 +1,7 @@
 # arkavo-ra
 
+This is the registration authority (arkavo-ra) for Arkavo MTC, Arkavo's experimental post-quantum certificate authority for Merkle Tree Certificates (MTC), as specified in draft-ietf-plants-merkle-tree-certs-09 from the IETF [PLANTS (PKI, Logs, And Tree Signatures) working group](https://datatracker.ietf.org/wg/plants/about/). It is an ACME (RFC 8555) server that validates domain control and passes certificate requests to the CA in [certificate-authority](https://github.com/arkavo-org/certificate-authority); the CA's log is mirrored and cosigned by activity-mtcd in [activity](https://github.com/arkavo-org/activity). Arkavo MTC is not a browser-trusted root: relying parties trust an Arkavo bundle distributed out of band, and v0 does not claim compliance with the [Chrome Quantum-resistant Root Program (CQRP)](https://googlechrome.github.io/chromerootprogram/cqrp/policy/).
+
 ACME registration authority (`RFC 8555`, `RFC 9773` ARI, `TAI-08` / `PLANTS-09` `CertificatePropertyList`, `http-01` / `dns-01` / `tls-alpn-01` DCV with MPIC) for the Arkavo MTC-only post-quantum PKI.
 
 `arkavo-ra` terminates ACME over post-quantum TLS 1.3 (`X25519MLKEM768` / `MLKEM1024`, ML-DSA leaf certificates), validates domain control (`http-01`, `dns-01`, `tls-alpn-01`) with Multi-Perspective Issuance Corroboration (MPIC), verifies subscriber ML-DSA PKCS#10 CSRs, and submits issuance requests to `arkavo-ca` over mutual TLS + ML-DSA-87 `COSE_Sign1` (`arkavo-ca-api`).
