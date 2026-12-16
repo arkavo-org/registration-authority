@@ -7,6 +7,7 @@ mod acme;
 pub mod admin;
 mod ari;
 mod ca;
+mod ca_gate;
 mod cli;
 mod csr;
 mod dns01;
@@ -21,6 +22,7 @@ mod store;
 mod tai;
 mod tls_alpn01;
 mod util;
+mod validators;
 pub mod vantage;
 
 use std::io;
@@ -59,6 +61,8 @@ pub use tai::{
     CertificateProperty, CertificatePropertyList, TaiError, TrustAnchorId, TrustAnchorIdPattern,
 };
 pub use tls_alpn01::{TcpTlsAlpn01, TlsAlpn01Client, TlsAlpn01Error};
+
+use validators::Validators;
 
 #[cfg(test)]
 mod tests;
@@ -141,19 +145,16 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
         cfg.ca_audience,
     )?);
     let store = Store::open(&cfg.sqlite)?;
-    let http01 = Arc::new(TcpHttp01::new(OverrideResolver::with_blocked_cidrs(
-        resolves.clone(),
-        cfg.blocked_cidrs.clone(),
-    )));
-    let tls_alpn01 = Arc::new(TcpTlsAlpn01::new(OverrideResolver::with_blocked_cidrs(
+    let Validators {
+        http01,
+        dns01,
+        tls_alpn01,
+    } = Validators::new(
         resolves,
         cfg.blocked_cidrs,
-    )));
-    let dns01 = Arc::new(if cfg.dns_resolver.is_empty() {
-        UdpTcpDnsResolver::from_system_resolv_conf(cfg.require_dnssec_ad)
-    } else {
-        UdpTcpDnsResolver::new(cfg.dns_resolver, cfg.require_dnssec_ad)
-    });
+        cfg.dns_resolver,
+        cfg.require_dnssec_ad,
+    );
     let mut app = App::new(
         external_base,
         store.clone(),

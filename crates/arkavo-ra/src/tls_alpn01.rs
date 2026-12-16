@@ -2,9 +2,9 @@
 //! and ALPN `acme-tls/1`.
 //!
 //! Reuses `http01::ResolveName` (including `SystemResolver` SSRF non-global IP
-//! blocking and `OverrideResolver` for local testbeds), `spawn_blocking` DNS
-//! with timeout, and an overall 15 s deadline. Never logs tokens, key
-//! authorizations, or challenge digests.
+//! blocking and `OverrideResolver` for local testbeds and a configured DNS
+//! resolver), a DNS timeout, and an overall 15 s deadline. Never logs tokens,
+//! key authorizations, or challenge digests.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -142,14 +142,10 @@ impl<R: ResolveName + 'static> TcpTlsAlpn01<R> {
         let dns_limit = DNS_TIMEOUT.min(overall);
         let port = self.port;
         timeout(overall, async {
-            let resolver = Arc::clone(&self.resolver);
-            let host = domain.to_owned();
-            let resolve_fut = tokio::task::spawn_blocking(move || resolver.resolve(&host));
-            let ip = match timeout(dns_limit, resolve_fut).await {
-                Ok(Ok(Ok(ip))) => ip,
-                Ok(Ok(Err(Http01Error::Timeout))) => return Err(TlsAlpn01Error::Timeout),
-                Ok(Ok(Err(_))) | Ok(Err(_)) => return Err(TlsAlpn01Error::Resolve),
-                Err(_) => return Err(TlsAlpn01Error::Timeout),
+            let ip = match timeout(dns_limit, self.resolver.resolve(domain)).await {
+                Ok(Ok(ip)) => ip,
+                Ok(Err(Http01Error::Timeout)) | Err(_) => return Err(TlsAlpn01Error::Timeout),
+                Ok(Err(_)) => return Err(TlsAlpn01Error::Resolve),
             };
             let tcp = TcpStream::connect(SocketAddr::new(ip, port))
                 .await

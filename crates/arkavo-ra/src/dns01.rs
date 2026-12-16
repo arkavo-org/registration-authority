@@ -1,5 +1,7 @@
-//! Minimal async `dns-01` (`RFC 8555` §8.4) TXT resolver over UDP with
-//! `RFC 1035` §4.2.2 TCP fallback on truncation (`TC=1`) and EDNS0 `DO=1`.
+//! Minimal async DNS resolver over UDP with `RFC 1035` §4.2.2 TCP fallback on
+//! truncation (`TC=1`) and EDNS0 `DO=1`. It looks up TXT records for `dns-01`
+//! (`RFC 8555` §8.4) and, when configured, the addresses that `http-01` and
+//! `tls-alpn-01` connect to.
 //!
 //! Avoids heavy DNS frameworks while remaining strictly non-blocking,
 //! pointer-loop-safe, and bounded. Challenge tokens, key authorizations, and
@@ -24,14 +26,18 @@ use crate::util::b64url;
 /// Boxed send future used by [`Dns01Resolver`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+const QTYPE_A: u16 = 1;
 const QTYPE_CNAME: u16 = 5;
 const QTYPE_TXT: u16 = 16;
+const QTYPE_AAAA: u16 = 28;
 const QTYPE_OPT: u16 = 41;
 const QCLASS_IN: u16 = 1;
 const EDNS_UDP_PAYLOAD_SIZE: u16 = 1232;
 
 const OVERALL_TIMEOUT: Duration = Duration::from_secs(15);
 const PER_SERVER_TIMEOUT: Duration = Duration::from_secs(5);
+/// Total time for an address lookup, shared between the configured servers.
+const ADDRESS_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_UDP_RESPONSE: usize = 4096;
 const MAX_TCP_RESPONSE: usize = 64 * 1024;
 const MAX_RESOLV_CONF_BYTES: u64 = 64 * 1024;
@@ -81,7 +87,7 @@ pub trait Dns01Resolver: Send + Sync {
     fn lookup_txt<'a>(&'a self, fqdn: &'a str) -> BoxFuture<'a, Result<Vec<String>, Dns01Error>>;
 }
 
-/// Production async UDP + TCP-fallback DNS TXT resolver.
+/// Production async UDP + TCP-fallback DNS resolver for TXT and address records.
 pub struct UdpTcpDnsResolver {
     servers: Vec<SocketAddr>,
     require_ad: bool,
@@ -119,20 +125,60 @@ impl UdpTcpDnsResolver {
 
 impl Dns01Resolver for UdpTcpDnsResolver {
     fn lookup_txt<'a>(&'a self, fqdn: &'a str) -> BoxFuture<'a, Result<Vec<String>, Dns01Error>> {
-        Box::pin(async move { self.lookup_inner(fqdn).await })
+        Box::pin(async move {
+            let per_server = self.per_server_timeout.min(self.overall_timeout);
+            let records = self
+                .lookup(fqdn, QTYPE_TXT, self.overall_timeout, per_server)
+                .await?;
+            decode_txt(&records)
+        })
     }
 }
 
 impl UdpTcpDnsResolver {
-    async fn lookup_inner(&self, fqdn: &str) -> Result<Vec<String>, Dns01Error> {
+    /// Returns every address of `fqdn`, IPv4 first, or an empty list if the name
+    /// has none.
+    ///
+    /// # Errors
+    /// Fails unless both the A and the AAAA lookup are answered, so a blocked
+    /// address can't be hidden by making one of them fail. With `require_ad`,
+    /// both answers must be authenticated.
+    pub(crate) async fn lookup_addresses(&self, fqdn: &str) -> Result<Vec<IpAddr>, Dns01Error> {
+        let overall = ADDRESS_TIMEOUT.min(self.overall_timeout);
+        let servers = u32::try_from(self.servers.len()).unwrap_or(u32::MAX).max(1);
+        let per_server = self.per_server_timeout.min(overall / servers);
+        let (v4, v6) = tokio::try_join!(
+            self.lookup(fqdn, QTYPE_A, overall, per_server),
+            self.lookup(fqdn, QTYPE_AAAA, overall, per_server),
+        )?;
+        let mut out = Vec::with_capacity(v4.len() + v6.len());
+        for rdata in v4 {
+            let octets = <[u8; 4]>::try_from(rdata).map_err(|_| Dns01Error::Protocol)?;
+            out.push(IpAddr::from(octets));
+        }
+        for rdata in v6 {
+            let octets = <[u8; 16]>::try_from(rdata).map_err(|_| Dns01Error::Protocol)?;
+            out.push(IpAddr::from(octets));
+        }
+        Ok(out)
+    }
+
+    /// Asks each server in turn for the `qtype` records of `fqdn` and returns
+    /// their record data.
+    async fn lookup(
+        &self,
+        fqdn: &str,
+        qtype: u16,
+        overall: Duration,
+        per_server: Duration,
+    ) -> Result<Vec<Vec<u8>>, Dns01Error> {
         if self.servers.is_empty() {
             return Err(Dns01Error::Config);
         }
         let target_norm = normalize_qname(fqdn)?;
-        let per_server = self.per_server_timeout.min(self.overall_timeout);
         let require_ad = self.require_ad;
 
-        timeout(self.overall_timeout, async {
+        timeout(overall, async {
             let mut last_err = Dns01Error::Config;
             for &server in &self.servers {
                 // Plain UDP/TCP DNS transport cannot authenticate the DNSSEC AD bit
@@ -143,10 +189,10 @@ impl UdpTcpDnsResolver {
                     continue;
                 }
                 let txid = random_txid()?;
-                let query = build_txt_query(txid, &target_norm)?;
+                let query = build_query(txid, &target_norm, qtype)?;
                 match timeout(
                     per_server,
-                    query_server(server, txid, &query, &target_norm, require_ad),
+                    query_server(server, txid, &query, &target_norm, qtype, require_ad),
                 )
                 .await
                 {
@@ -202,15 +248,16 @@ async fn query_server(
     txid: u16,
     query: &[u8],
     target_norm: &str,
+    qtype: u16,
     require_ad: bool,
-) -> Result<Vec<String>, Dns01Error> {
+) -> Result<Vec<Vec<u8>>, Dns01Error> {
     let udp_resp = exchange_udp(server, query).await?;
     let packet = if is_truncated_matching_txid(&udp_resp, txid) {
         exchange_tcp(server, query).await?
     } else {
         udp_resp
     };
-    parse_txt_response(&packet, txid, target_norm, require_ad)
+    parse_response(&packet, txid, target_norm, qtype, require_ad)
 }
 
 async fn exchange_udp(server: SocketAddr, query: &[u8]) -> Result<Vec<u8>, Dns01Error> {
@@ -295,7 +342,7 @@ fn normalize_qname(fqdn: &str) -> Result<String, Dns01Error> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
-fn build_txt_query(txid: u16, norm_fqdn: &str) -> Result<Vec<u8>, Dns01Error> {
+fn build_query(txid: u16, norm_fqdn: &str, qtype: u16) -> Result<Vec<u8>, Dns01Error> {
     let mut out = Vec::with_capacity(64);
     out.extend_from_slice(&txid.to_be_bytes());
     // QR=0, OPCODE=0, RD=1 (0x0100), AD=1 (0x0020)
@@ -306,7 +353,7 @@ fn build_txt_query(txid: u16, norm_fqdn: &str) -> Result<Vec<u8>, Dns01Error> {
     out.extend_from_slice(&1u16.to_be_bytes()); // ARCOUNT = 1 (EDNS0 OPT)
 
     encode_qname(norm_fqdn, &mut out)?;
-    out.extend_from_slice(&QTYPE_TXT.to_be_bytes());
+    out.extend_from_slice(&qtype.to_be_bytes());
     out.extend_from_slice(&QCLASS_IN.to_be_bytes());
 
     // EDNS0 OPT RR (RFC 6891): root label 0x00, TYPE=41, CLASS=1232, TTL=0x00008000 (DO=1), RDLEN=0
@@ -332,13 +379,15 @@ fn encode_qname(norm_fqdn: &str, out: &mut Vec<u8>) -> Result<(), Dns01Error> {
 }
 
 /// Parses an RFC 1035 DNS response packet, validating TXID, flags, question match,
-/// optional DNSSEC `AD` bit, CNAME chain inside Answer section, and TXT `<character-string>`s.
-pub(crate) fn parse_txt_response(
+/// optional DNSSEC `AD` bit, and CNAME chain inside Answer section. Returns the data
+/// of every `expected_qtype` record at the end of that chain.
+fn parse_response(
     packet: &[u8],
     expected_txid: u16,
     expected_qname: &str,
+    expected_qtype: u16,
     require_ad: bool,
-) -> Result<Vec<String>, Dns01Error> {
+) -> Result<Vec<Vec<u8>>, Dns01Error> {
     if packet.len() < 12 {
         return Err(Dns01Error::Protocol);
     }
@@ -370,7 +419,10 @@ pub(crate) fn parse_txt_response(
     let qtype = u16::from_be_bytes([packet[pos], packet[pos + 1]]);
     let qclass = u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]);
     pos += 4;
-    if !qname.eq_ignore_ascii_case(expected_qname) || qtype != QTYPE_TXT || qclass != QCLASS_IN {
+    if !qname.eq_ignore_ascii_case(expected_qname)
+        || qtype != expected_qtype
+        || qclass != QCLASS_IN
+    {
         return Err(Dns01Error::Protocol);
     }
 
@@ -389,7 +441,7 @@ pub(crate) fn parse_txt_response(
     }
 
     let mut cnames: Vec<(String, String)> = Vec::new();
-    let mut txts: Vec<(String, String)> = Vec::new();
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
     for _ in 0..ancount {
         let (owner, after_name) = read_name(packet, pos)?;
         if after_name + 10 > packet.len() {
@@ -413,11 +465,9 @@ pub(crate) fn parse_txt_response(
                     return Err(Dns01Error::Protocol);
                 }
                 cnames.push((owner.to_ascii_lowercase(), target.to_ascii_lowercase()));
-            } else if rtype == QTYPE_TXT {
-                let joined = parse_txt_rdata(&packet[rdata_start..rdata_end])?;
-                if let Some(text) = joined {
-                    txts.push((owner.to_ascii_lowercase(), text));
-                }
+            } else if rtype == expected_qtype {
+                let rdata = packet[rdata_start..rdata_end].to_vec();
+                records.push((owner.to_ascii_lowercase(), rdata));
             }
         }
         pos = rdata_end;
@@ -436,11 +486,18 @@ pub(crate) fn parse_txt_response(
         }
     }
 
-    let mut out = Vec::new();
-    for (owner, value) in txts {
-        if owner == target {
-            out.push(value);
-        }
+    Ok(records
+        .into_iter()
+        .filter(|(owner, _)| *owner == target)
+        .map(|(_, rdata)| rdata)
+        .collect())
+}
+
+/// Decodes TXT records, skipping any that are not UTF-8.
+fn decode_txt(records: &[Vec<u8>]) -> Result<Vec<String>, Dns01Error> {
+    let mut out = Vec::with_capacity(records.len());
+    for rdata in records {
+        out.extend(parse_txt_rdata(rdata)?);
     }
     Ok(out)
 }
@@ -550,8 +607,17 @@ mod tests {
 
     use super::{
         Dns01Error, Dns01Resolver, QCLASS_IN, QTYPE_CNAME, QTYPE_TXT, UdpTcpDnsResolver,
-        challenge_fqdn, encode_qname, expected_txt_value, parse_txt_response,
+        challenge_fqdn, decode_txt, encode_qname, expected_txt_value, parse_response,
     };
+
+    fn parse_txt_response(
+        packet: &[u8],
+        txid: u16,
+        qname: &str,
+        require_ad: bool,
+    ) -> Result<Vec<String>, Dns01Error> {
+        decode_txt(&parse_response(packet, txid, qname, QTYPE_TXT, require_ad)?)
+    }
 
     fn build_response(
         txid: u16,

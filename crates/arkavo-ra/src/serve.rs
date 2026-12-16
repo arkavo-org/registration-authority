@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,6 +22,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::acme;
 use crate::ari::AriPolicy;
 use crate::ca::CaClient;
+use crate::ca_gate::CaGate;
 use crate::dns01::{Dns01Resolver, UdpTcpDnsResolver};
 use crate::error::RaError;
 use crate::http01::{Http01Client, IpCidr, SystemResolver};
@@ -37,6 +38,13 @@ pub const MAX_ACME_CONNECTIONS: usize = 128;
 pub const MAX_ACME_CONNECTIONS_PER_IP: usize = 16;
 /// Maximum concurrent PQ mTLS connections accepted from a single source IP on a vantage listener.
 pub const MAX_VANTAGE_CONNECTIONS_PER_IP: usize = 32;
+/// ACME connections per source address once half of [`MAX_ACME_CONNECTIONS`] are
+/// open, so a few addresses cannot hold every slot.
+const MAX_ACME_CONNECTIONS_PER_IP_WHEN_BUSY: usize = 2;
+/// How long a connection may stay open, however active it is.
+const MAX_CONNECTION_LIFETIME: Duration = Duration::from_secs(300);
+/// Time a request in progress gets to finish once its connection is too old.
+const CONNECTION_CLOSE_GRACE: Duration = Duration::from_secs(30);
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -87,6 +95,15 @@ pub(crate) fn canonical_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// The address that limits count a client by: one IPv4 address, or one IPv6 /64,
+/// because an ordinary IPv6 network can use any address in its /64.
+fn limit_key(ip: IpAddr) -> IpAddr {
+    match canonical_ip(ip) {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX))),
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
 /// Per-IP active slot tracker with RAII drop guards.
 #[derive(Clone)]
 pub(crate) struct PerIpLimiter {
@@ -108,10 +125,14 @@ impl PerIpLimiter {
     }
 
     pub(crate) fn try_acquire(&self, ip: IpAddr) -> Option<PerIpPermit> {
-        let ip = canonical_ip(ip);
+        self.try_acquire_up_to(ip, self.max_per_ip)
+    }
+
+    fn try_acquire_up_to(&self, ip: IpAddr, max: usize) -> Option<PerIpPermit> {
+        let ip = limit_key(ip);
         let mut guard = self.counts.lock().ok()?;
         let current = guard.get(&ip).copied().unwrap_or(0);
-        if current >= self.max_per_ip {
+        if current >= max {
             return None;
         }
         guard.insert(ip, current + 1);
@@ -140,25 +161,34 @@ impl Drop for PerIpPermit {
 struct SlidingWindowLimiter {
     window: Duration,
     max_hits: usize,
+    max_tracked: usize,
     entries: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
 }
 
 impl SlidingWindowLimiter {
     fn new(window: Duration, max_hits: usize) -> Self {
+        Self::with_capacity(window, max_hits, MAX_TRACKED_RATE_LIMIT_IPS)
+    }
+
+    fn with_capacity(window: Duration, max_hits: usize, max_tracked: usize) -> Self {
         Self {
             window,
             max_hits: max_hits.max(1),
+            max_tracked: max_tracked.max(1),
             entries: Mutex::new(HashMap::new()),
         }
     }
 
     fn allow(&self, ip: IpAddr) -> bool {
-        let ip = canonical_ip(ip);
-        let now = Instant::now();
+        self.allow_at(ip, Instant::now())
+    }
+
+    fn allow_at(&self, ip: IpAddr, now: Instant) -> bool {
+        let ip = limit_key(ip);
         let Ok(mut map) = self.entries.lock() else {
             return false;
         };
-        if map.len() >= MAX_TRACKED_RATE_LIMIT_IPS && !map.contains_key(&ip) {
+        if map.len() >= self.max_tracked && !map.contains_key(&ip) {
             map.retain(|_, hits| {
                 while hits
                     .front()
@@ -168,9 +198,8 @@ impl SlidingWindowLimiter {
                 }
                 !hits.is_empty()
             });
-            if map.len() >= MAX_TRACKED_RATE_LIMIT_IPS {
-                // Fail closed on table saturation so an IP-spray cannot exhaust RAM.
-                return false;
+            if map.len() >= self.max_tracked {
+                evict_least_recent(&mut map, self.max_tracked);
             }
         }
         let hits = map.entry(ip).or_default();
@@ -185,6 +214,23 @@ impl SlidingWindowLimiter {
         }
         hits.push_back(now);
         true
+    }
+}
+
+/// Forgets the least recently counted clients. Refusing new clients instead would
+/// let anyone with enough addresses lock everyone else out. Drops a sixteenth of
+/// the table at a time so a full table isn't scanned for every new client.
+fn evict_least_recent(map: &mut HashMap<IpAddr, VecDeque<Instant>>, max_tracked: usize) {
+    let mut clients: Vec<_> = map
+        .iter()
+        .map(|(ip, hits)| (hits.back().copied(), *ip))
+        .collect();
+    let count = (max_tracked / 16).max(1).min(clients.len());
+    if count < clients.len() {
+        clients.select_nth_unstable(count);
+    }
+    for (_, ip) in &clients[..count] {
+        map.remove(ip);
     }
 }
 
@@ -252,6 +298,7 @@ pub struct App {
     pub(crate) metrics: Arc<RaMetrics>,
     pub(crate) ip_limits: Arc<AcmeIpLimits>,
     pub(crate) active_finalizes: Arc<Mutex<HashSet<String>>>,
+    pub(crate) ca_gate: CaGate,
 }
 
 impl App {
@@ -278,7 +325,15 @@ impl App {
             metrics: Arc::new(RaMetrics::new()),
             ip_limits: Arc::new(AcmeIpLimits::new()),
             active_finalizes: Arc::new(Mutex::new(HashSet::new())),
+            ca_gate: CaGate::new(Duration::from_secs(DEFAULT_LANDMARK_RETRY_AFTER)),
         }
+    }
+
+    /// Lets tests poll the CA about one order without waiting between requests.
+    #[cfg(test)]
+    pub(crate) fn without_ca_poll_delay(mut self) -> Self {
+        self.ca_gate = CaGate::with_intervals(Duration::ZERO, Duration::ZERO);
+        self
     }
 
     /// Returns the shared Prometheus metrics registry for this application.
@@ -350,6 +405,7 @@ impl App {
     #[must_use]
     pub fn with_landmark_retry_after(mut self, secs: u64) -> Self {
         self.landmark_retry_after = secs.clamp(1, MAX_LANDMARK_RETRY_AFTER);
+        self.ca_gate = CaGate::new(Duration::from_secs(self.landmark_retry_after));
         self
     }
 
@@ -425,6 +481,36 @@ pub async fn shutdown_signal() -> io::Result<()> {
     ShutdownSignals::install()?.wait().await
 }
 
+/// Connection limits of one listener.
+#[derive(Clone, Copy)]
+pub(crate) struct ConnectionLimits {
+    pub(crate) max: usize,
+    pub(crate) per_ip: usize,
+    /// Replaces `per_ip` while at least half of `max` connections are open.
+    pub(crate) per_ip_when_busy: usize,
+    pub(crate) lifetime: Duration,
+}
+
+impl ConnectionLimits {
+    const ACME: Self = Self {
+        max: MAX_ACME_CONNECTIONS,
+        per_ip: MAX_ACME_CONNECTIONS_PER_IP,
+        per_ip_when_busy: MAX_ACME_CONNECTIONS_PER_IP_WHEN_BUSY,
+        lifetime: MAX_CONNECTION_LIFETIME,
+    };
+
+    /// Limits of a vantage listener. Its clients are a few known RAs that send
+    /// one request per connection, so the limit per address never changes.
+    pub(crate) const fn vantage(max: usize) -> Self {
+        Self {
+            max,
+            per_ip: MAX_VANTAGE_CONNECTIONS_PER_IP,
+            per_ip_when_busy: MAX_VANTAGE_CONNECTIONS_PER_IP,
+            lifetime: MAX_CONNECTION_LIFETIME,
+        }
+    }
+}
+
 /// Serves ACME on `listener` until the task stops.
 ///
 /// # Errors
@@ -455,8 +541,7 @@ pub async fn serve_with_shutdown(
         listener,
         tls,
         acme::router(app),
-        MAX_ACME_CONNECTIONS,
-        MAX_ACME_CONNECTIONS_PER_IP,
+        ConnectionLimits::ACME,
         &[],
         Some(active),
         shutdown,
@@ -476,8 +561,7 @@ pub(crate) async fn serve_router(
         listener,
         tls,
         router,
-        MAX_ACME_CONNECTIONS,
-        MAX_VANTAGE_CONNECTIONS_PER_IP,
+        ConnectionLimits::vantage(MAX_ACME_CONNECTIONS),
         &[],
         None,
         rx,
@@ -491,8 +575,7 @@ pub(crate) async fn serve_router_with_shutdown(
     listener: std::net::TcpListener,
     tls: Arc<ServerConfig>,
     router: Router,
-    max_connections: usize,
-    max_connections_per_ip: usize,
+    limits: ConnectionLimits,
     allow_client_cidrs: &[IpCidr],
     active_connections: Option<Arc<AtomicU64>>,
     mut shutdown: watch::Receiver<bool>,
@@ -501,8 +584,8 @@ pub(crate) async fn serve_router_with_shutdown(
     listener.set_nonblocking(true)?;
     let listener = TcpListener::from_std(listener)?;
     let acceptor = TlsAcceptor::from(tls);
-    let permits = Arc::new(Semaphore::new(max_connections));
-    let per_ip = PerIpLimiter::new(max_connections_per_ip);
+    let permits = Arc::new(Semaphore::new(limits.max));
+    let per_ip = PerIpLimiter::new(limits.per_ip);
     let allow_cidrs = allow_client_cidrs.to_vec();
     let mut tasks = JoinSet::new();
 
@@ -533,7 +616,12 @@ pub(crate) async fn serve_router_with_shutdown(
             drop(stream);
             continue;
         }
-        let Some(ip_permit) = per_ip.try_acquire(peer_ip) else {
+        let max_for_ip = if permits.available_permits() <= limits.max / 2 {
+            limits.per_ip_when_busy
+        } else {
+            limits.per_ip
+        };
+        let Some(ip_permit) = per_ip.try_acquire_up_to(peer_ip, max_for_ip) else {
             drop(stream);
             continue;
         };
@@ -588,6 +676,10 @@ pub(crate) async fn serve_router_with_shutdown(
                     conn.as_mut().graceful_shutdown();
                     let _ = conn.await;
                 }
+                () = tokio::time::sleep(limits.lifetime) => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = tokio::time::timeout(CONNECTION_CLOSE_GRACE, conn).await;
+                }
             }
         });
     }
@@ -628,4 +720,132 @@ pub(crate) fn is_transient_accept_error(err: &io::Error) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().expect("ip")
+    }
+
+    #[test]
+    fn ipv6_clients_are_counted_by_network() {
+        assert_eq!(limit_key(ip("2001:db8:1:2::1")), ip("2001:db8:1:2::"));
+        assert_eq!(limit_key(ip("2001:db8:1:2:ffff::9")), ip("2001:db8:1:2::"));
+        assert_eq!(limit_key(ip("2001:db8:1:3::1")), ip("2001:db8:1:3::"));
+        assert_eq!(limit_key(ip("192.0.2.7")), ip("192.0.2.7"));
+        assert_eq!(limit_key(ip("::ffff:192.0.2.7")), ip("192.0.2.7"));
+
+        let rate = SlidingWindowLimiter::new(HOUR, 2);
+        assert!(rate.allow(ip("2001:db8:1:2::1")));
+        assert!(rate.allow(ip("2001:db8:1:2::2")));
+        assert!(!rate.allow(ip("2001:db8:1:2::3")));
+        assert!(rate.allow(ip("2001:db8:1:3::1")));
+
+        let slots = PerIpLimiter::new(1);
+        let held = slots.try_acquire(ip("2001:db8:1:2::1"));
+        assert!(held.is_some());
+        assert!(slots.try_acquire(ip("2001:db8:1:2::2")).is_none());
+        drop(held);
+        assert!(slots.try_acquire(ip("2001:db8:1:2::2")).is_some());
+    }
+
+    #[test]
+    fn a_full_rate_limit_table_still_accepts_new_clients() {
+        let limiter = SlidingWindowLimiter::with_capacity(HOUR, 1, 64);
+        let start = Instant::now();
+        for client in 0..200_u32 {
+            let at = start + Duration::from_secs(u64::from(client));
+            assert!(
+                limiter.allow_at(IpAddr::from(client.to_be_bytes()), at),
+                "client {client} was refused"
+            );
+            assert!(limiter.entries.lock().expect("entries").len() <= 64);
+        }
+        // The most recent clients are still remembered.
+        let at = start + Duration::from_secs(200);
+        assert!(!limiter.allow_at(IpAddr::from(199_u32.to_be_bytes()), at));
+    }
+
+    type ClientStream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
+
+    async fn serve_with(limits: ConnectionLimits) -> (std::net::SocketAddr, ClientConfig) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (server_tls, client_tls) = crate::tests::test_tls();
+        let router = Router::new().route("/", axum::routing::get(|| async { "ok" }));
+        tokio::spawn(async move {
+            let (_tx, rx) = watch::channel(false);
+            let drain = Duration::from_secs(1);
+            let _ = serve_router_with_shutdown(
+                listener,
+                server_tls,
+                router,
+                limits,
+                &[],
+                None,
+                rx,
+                drain,
+            )
+            .await;
+        });
+        (addr, client_tls)
+    }
+
+    async fn open(addr: std::net::SocketAddr, tls: &ClientConfig) -> Option<ClientStream> {
+        let tcp = tokio::net::TcpStream::connect(addr).await.ok()?;
+        let name = rustls_pki_types::ServerName::from(addr.ip());
+        let mut stream = tokio_rustls::TlsConnector::from(Arc::new(tls.clone()))
+            .connect(name, tcp)
+            .await
+            .ok()?;
+        get(&mut stream).await.then_some(stream)
+    }
+
+    /// Sends one request on an open connection. `false` once the server closed it.
+    async fn get(stream: &mut ClientStream) -> bool {
+        let request = b"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n";
+        let mut response = [0_u8; 1024];
+        stream.write_all(request).await.is_ok()
+            && stream.read(&mut response).await.is_ok_and(|read| read > 0)
+    }
+
+    #[tokio::test]
+    async fn an_active_connection_is_closed_after_its_lifetime() {
+        let (addr, tls) = serve_with(ConnectionLimits {
+            lifetime: Duration::from_millis(500),
+            ..ConnectionLimits::ACME
+        })
+        .await;
+        let mut stream = open(addr, &tls).await.expect("connection");
+        let closed = tokio::time::timeout(Duration::from_secs(10), async {
+            while get(&mut stream).await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        assert!(closed.await.is_ok(), "the connection stayed open");
+        assert!(open(addr, &tls).await.is_some(), "a new one is accepted");
+    }
+
+    #[tokio::test]
+    async fn one_address_gets_fewer_connections_when_half_are_open() {
+        let (addr, tls) = serve_with(ConnectionLimits {
+            max: 8,
+            per_ip: 8,
+            per_ip_when_busy: 2,
+            lifetime: Duration::from_secs(60),
+        })
+        .await;
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(open(addr, &tls).await.expect("connection"));
+        }
+        assert!(open(addr, &tls).await.is_none());
+    }
 }

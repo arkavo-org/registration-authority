@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::ari::AriCertId;
 use crate::ca;
+use crate::ca_gate::CaUse;
 use crate::metrics::{CaCallOutcome, CaOp, OrderOutcome};
 use crate::names::normalize_dns;
 use crate::serve::{App, MAX_LANDMARK_RETRY_AFTER, PeerIp};
@@ -76,12 +77,6 @@ async fn create_order(app: App, request: Request) -> Result<Response, AcmeProble
         .account
         .ok_or_else(|| AcmeProblem::unauthorized("account"))?;
     auth::require_active(&account)?;
-    if let Some(PeerIp(ip)) = peer_ip
-        && !app.ip_limits.allow_new_order(ip)
-    {
-        app.metrics.record_order(OrderOutcome::RateLimited);
-        return Err(AcmeProblem::rate_limited());
-    }
     let parsed = match parse_new_order(&post.payload) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -89,6 +84,12 @@ async fn create_order(app: App, request: Request) -> Result<Response, AcmeProble
             return Err(err);
         }
     };
+    if let Some(PeerIp(ip)) = peer_ip
+        && !app.ip_limits.allow_new_order(ip)
+    {
+        app.metrics.record_order(OrderOutcome::RateLimited);
+        return Err(AcmeProblem::rate_limited());
+    }
     let account_id = account.id.clone();
     let wire = parsed.wire;
     let names_for_db = parsed.names.clone();
@@ -252,6 +253,13 @@ async fn read_landmark_certificate(
         ));
     };
 
+    let Some(_permit) = app
+        .ca_gate
+        .try_start(&order.id, &order.account_id, CaUse::LandmarkStatus)
+    else {
+        let retry_after = app.landmark_retry_after.to_string();
+        return Ok(problem::empty(StatusCode::ACCEPTED, Some(&retry_after)));
+    };
     let status_req = StatusRequest {
         issuance_id: issuance_id.to_owned(),
     };
