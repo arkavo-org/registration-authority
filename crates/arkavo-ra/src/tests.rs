@@ -409,7 +409,7 @@ impl Harness {
     }
 }
 
-fn test_tls() -> (Arc<ServerConfig>, ClientConfig) {
+pub(crate) fn test_tls() -> (Arc<ServerConfig>, ClientConfig) {
     let root_key = KeyPair::generate_for(&PKCS_ML_DSA_87).expect("root key");
     let mut root_params = CertificateParams::default();
     let now = time::OffsetDateTime::now_utc();
@@ -2168,6 +2168,32 @@ mod protocol_tests {
     }
 
     #[tokio::test]
+    async fn malformed_new_orders_do_not_use_up_the_address_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(&dir.path().join("ra.db")).expect("store");
+        let app = App::new(
+            BASE.into(),
+            store,
+            Arc::new(FakeCa::new()),
+            Arc::new(MockHttp01::new()),
+        );
+        let router = crate::acme::router(app);
+        let key = TestKey::es256();
+        let kid = create_account(&router, &key).await;
+        let from_one_address = router.layer(axum::Extension(crate::serve::PeerIp(
+            std::net::IpAddr::from([192, 0, 2, 7]),
+        )));
+        let url = format!("{BASE}/acme/new-order");
+        for _ in 0..70 {
+            let nonce = get_nonce(&from_one_address).await;
+            let body = key.sign_jws_kid(&kid, &url, Some(&nonce), Some(&json!({})));
+            let (status, _, _) = post_jose(&from_one_address, "/acme/new-order", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        create_order(&from_one_address, &key, &kid, "valid.example.test").await;
+    }
+
+    #[tokio::test]
     async fn http_ca_rejects_oversized_response_body() {
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         std_listener.set_nonblocking(true).expect("nonblock");
@@ -3665,7 +3691,8 @@ mod protocol_tests {
                 mock_http01.clone() as Arc<dyn Http01Client>,
             )
             .with_landmark_alternate(true)
-            .with_landmark_retry_after(45),
+            .with_landmark_retry_after(45)
+            .without_ca_poll_delay(),
         );
 
         let nonce = get_nonce(&enabled_router).await;
@@ -4255,12 +4282,15 @@ mod protocol_tests {
             status_calls: AtomicUsize::new(0),
             pem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".into(),
         });
-        let ca_router = crate::acme::router(App::new(
-            BASE.into(),
-            store.clone(),
-            flaky_ca.clone() as Arc<dyn CaClient>,
-            mock_http01.clone() as Arc<dyn Http01Client>,
-        ));
+        let ca_router = crate::acme::router(
+            App::new(
+                BASE.into(),
+                store.clone(),
+                flaky_ca.clone() as Arc<dyn CaClient>,
+                mock_http01.clone() as Arc<dyn Http01Client>,
+            )
+            .without_ca_poll_delay(),
+        );
 
         let (ord2_url, ord2_json) = create_order(&ca_router, &key, &kid, "flaky.example.test").await;
         pass_single_http01(&ca_router, &mock_http01, &key, &kid, &ord2_json).await;
@@ -4529,5 +4559,239 @@ mod protocol_tests {
         assert_eq!(status, StatusCode::OK);
         let ord5_final: Value = serde_json::from_slice(&bytes).expect("ord5");
         assert_eq!(ord5_final["status"], "invalid");
+    }
+
+    /// Counts calls. Issues only when told to, and can refuse submissions with
+    /// the 401 an older CA sends when its replay memory is full.
+    struct CountingCa {
+        issue_calls: AtomicUsize,
+        status_calls: AtomicUsize,
+        refuse_issue: std::sync::atomic::AtomicBool,
+        issued: std::sync::atomic::AtomicBool,
+    }
+
+    impl CountingCa {
+        fn new(refuse_issue: bool) -> Arc<Self> {
+            Arc::new(Self {
+                issue_calls: AtomicUsize::new(0),
+                status_calls: AtomicUsize::new(0),
+                refuse_issue: refuse_issue.into(),
+                issued: false.into(),
+            })
+        }
+    }
+
+    impl CaClient for CountingCa {
+        fn issue<'a>(
+            &'a self,
+            request: IssueRequest,
+        ) -> CaFuture<'a, Result<IssueResponse, CaError>> {
+            self.issue_calls.fetch_add(1, Ordering::SeqCst);
+            let refuse = self.refuse_issue.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if refuse {
+                    return Err(CaError {
+                        http_status: 401,
+                        problem_type: "urn:arkavo:ca:error:replay".into(),
+                        detail: "replay".into(),
+                    });
+                }
+                Ok(IssueResponse {
+                    issuance_id: format!("iss-{}", request.request_id),
+                    state: IssuanceState::Logged,
+                    serial: "0x42".into(),
+                    log_number: Some(1),
+                    index: Some(0),
+                    retry_after: 0,
+                })
+            })
+        }
+
+        fn status<'a>(
+            &'a self,
+            _request: StatusRequest,
+        ) -> CaFuture<'a, Result<StatusResponse, CaError>> {
+            self.status_calls.fetch_add(1, Ordering::SeqCst);
+            let issued = self.issued.load(Ordering::SeqCst);
+            let now = u64::try_from(crate::util::try_unix_now_i64().expect("now")).expect("now");
+            Box::pin(async move {
+                // Keep the call open so concurrent polls overlap.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(StatusResponse {
+                    state: if issued {
+                        IssuanceState::Issued
+                    } else {
+                        IssuanceState::Logged
+                    },
+                    serial: "0x42".into(),
+                    certificate_pem: issued.then(|| {
+                        "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".into()
+                    }),
+                    landmark_certificate_pem: None,
+                    not_before: Some(now),
+                    not_after: Some(now + 600_000),
+                    detail: None,
+                })
+            })
+        }
+    }
+
+    async fn post_kid(
+        router: &Router,
+        key: &TestKey,
+        kid: &str,
+        url: &str,
+        payload: Option<&Value>,
+    ) -> (StatusCode, http::HeaderMap, Vec<u8>) {
+        let nonce = get_nonce(router).await;
+        let body = key.sign_jws_kid(kid, url, Some(&nonce), payload);
+        let (status, headers, bytes) = post_jose(router, path_of(url), body).await;
+        (status, headers, bytes.to_vec())
+    }
+
+    /// Sends ten signed polls for `url` concurrently.
+    async fn poll_at_once(
+        router: &Router,
+        key: &TestKey,
+        kid: &str,
+        url: &str,
+    ) -> Vec<(StatusCode, http::HeaderMap, Vec<u8>)> {
+        let mut polls = tokio::task::JoinSet::new();
+        for _ in 0..10 {
+            let nonce = get_nonce(router).await;
+            let body = key.sign_jws_kid(kid, url, Some(&nonce), None);
+            let (router, path) = (router.clone(), path_of(url).to_owned());
+            polls.spawn(async move {
+                let (status, headers, bytes) = post_jose(&router, &path, body).await;
+                (status, headers, bytes.to_vec())
+            });
+        }
+        polls.join_all().await
+    }
+
+    #[tokio::test]
+    async fn repeated_polling_does_not_multiply_ca_calls() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(&dir.path().join("ra.db")).expect("store");
+        let http01 = Arc::new(MockHttp01::new());
+        let ca = CountingCa::new(false);
+        let router = crate::acme::router(
+            App::new(
+                BASE.into(),
+                store,
+                ca.clone() as Arc<dyn CaClient>,
+                http01.clone() as Arc<dyn Http01Client>,
+            )
+            .with_landmark_alternate(true),
+        );
+        let key = TestKey::es256();
+        let kid = create_account(&router, &key).await;
+        let (order_url, order) = create_order(&router, &key, &kid, "poll.example.test").await;
+        pass_single_http01(&router, &http01, &key, &kid, &order).await;
+        let finalize_url = order["finalize"].as_str().expect("finalize");
+        let csr = json!({ "csr": URL_SAFE_NO_PAD.encode(build_csr("poll.example.test")) });
+        let (status, headers, bytes) =
+            post_kid(&router, &key, &kid, finalize_url, Some(&csr)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.contains_key(http::header::RETRY_AFTER));
+        let body: Value = serde_json::from_slice(&bytes).expect("order");
+        assert_eq!(body["status"], "processing");
+        let after_finalize = ca.status_calls.load(Ordering::SeqCst);
+        assert_eq!(after_finalize, 5);
+
+        for (status, headers, bytes) in poll_at_once(&router, &key, &kid, &order_url).await {
+            assert_eq!(status, StatusCode::OK);
+            assert!(headers.contains_key(http::header::RETRY_AFTER));
+            let body: Value = serde_json::from_slice(&bytes).expect("order");
+            assert_eq!(body["status"], "processing");
+        }
+        assert_eq!(
+            ca.status_calls.load(Ordering::SeqCst),
+            after_finalize,
+            "polls within a second of the last call must not reach the CA"
+        );
+
+        tokio::time::sleep(Duration::from_millis(1_050)).await;
+        poll_at_once(&router, &key, &kid, &order_url).await;
+        assert_eq!(
+            ca.status_calls.load(Ordering::SeqCst),
+            after_finalize + 1,
+            "concurrent polls share one CA call"
+        );
+
+        // A client that waits as told still gets its certificate.
+        ca.issued.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(1_050)).await;
+        let (_, headers, bytes) = post_kid(&router, &key, &kid, &order_url, None).await;
+        let body: Value = serde_json::from_slice(&bytes).expect("order");
+        assert_eq!(body["status"], "valid");
+        assert!(!headers.contains_key(http::header::RETRY_AFTER));
+
+        // Landmark downloads for the issued certificate share one call too.
+        let before = ca.status_calls.load(Ordering::SeqCst);
+        let landmark_url = format!("{}/landmark", body["certificate"].as_str().expect("cert"));
+        for (status, headers, _) in poll_at_once(&router, &key, &kid, &landmark_url).await {
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert!(headers.contains_key(http::header::RETRY_AFTER));
+        }
+        assert_eq!(ca.status_calls.load(Ordering::SeqCst), before + 1);
+    }
+
+    #[tokio::test]
+    async fn ca_401_on_submission_keeps_the_order_and_limits_retries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(&dir.path().join("ra.db")).expect("store");
+        let http01 = Arc::new(MockHttp01::new());
+        let ca = CountingCa::new(true);
+        let app = App::new(
+            BASE.into(),
+            store.clone(),
+            ca.clone() as Arc<dyn CaClient>,
+            http01.clone() as Arc<dyn Http01Client>,
+        );
+        let router = crate::acme::router(app.clone());
+        let key = TestKey::es256();
+        let kid = create_account(&router, &key).await;
+        let (order_url, order) = create_order(&router, &key, &kid, "refused.example.test").await;
+        pass_single_http01(&router, &http01, &key, &kid, &order).await;
+        let finalize_url = order["finalize"].as_str().expect("finalize");
+        let der = build_csr("refused.example.test");
+        let csr = json!({ "csr": URL_SAFE_NO_PAD.encode(&der) });
+
+        let (status, _, _) = post_kid(&router, &key, &kid, finalize_url, Some(&csr)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let id = id_of(&order_url);
+        let row = store.order(id).expect("order").expect("row");
+        assert_eq!(row.status, "ready", "the order must survive a CA 401");
+
+        // Retrying at once must not reach the CA again.
+        let (status, headers, _) = post_kid(&router, &key, &kid, finalize_url, Some(&csr)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(headers.contains_key(http::header::RETRY_AFTER));
+        assert_eq!(ca.issue_calls.load(Ordering::SeqCst), 1);
+
+        // An interrupted submission stays `processing` through a 401, and order
+        // polls don't resubmit it more than once a second.
+        assert!(matches!(
+            store.claim_finalize(id, &der).expect("claim"),
+            crate::store::ClaimFinalize::Claimed(_)
+        ));
+        tokio::time::sleep(Duration::from_millis(1_050)).await;
+        for _ in 0..5 {
+            let (status, headers, bytes) = post_kid(&router, &key, &kid, &order_url, None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(headers.contains_key(http::header::RETRY_AFTER));
+            let body: Value = serde_json::from_slice(&bytes).expect("order");
+            assert_eq!(body["status"], "processing");
+        }
+        assert_eq!(ca.issue_calls.load(Ordering::SeqCst), 2);
+
+        // The certificate is issued once the CA accepts requests again.
+        ca.refuse_issue.store(false, Ordering::SeqCst);
+        ca.issued.store(true, Ordering::SeqCst);
+        crate::acme::recover_stuck_orders(&app).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let row = store.order(id).expect("order").expect("row");
+        assert_eq!(row.status, "valid");
     }
 }

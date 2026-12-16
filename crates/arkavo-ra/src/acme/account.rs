@@ -211,10 +211,11 @@ async fn change_key(app: App, request: Request) -> Result<Response, AcmeProblem>
     let jwk_json = jws::stored_jwk(&inner.jwk).map_err(|_| AcmeProblem::bad_public_key())?;
     match app
         .store
-        .set_account_key(&account.id, &inner.thumb, &jwk_json)
+        .set_account_key(&account.id, &account.thumbprint, &inner.thumb, &jwk_json)
         .map_err(auth::store_problem)?
     {
         KeyChangeOutcome::Updated => {}
+        KeyChangeOutcome::Stale => return Err(AcmeProblem::unauthorized("old key")),
         KeyChangeOutcome::Conflict {
             existing_account_id,
         } => {

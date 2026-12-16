@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS ca_calls (
     http_status INTEGER NOT NULL,
     created_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS ca_calls_created ON ca_calls(created_at);
 CREATE TABLE IF NOT EXISTS issued_certificates (
     cert_id TEXT PRIMARY KEY,
     issuer_aki BLOB NOT NULL,
@@ -446,6 +447,8 @@ pub enum KeyChangeOutcome {
     Updated,
     /// Another account already holds the requested new key.
     Conflict { existing_account_id: String },
+    /// The old key is no longer the account key, or the account is not `valid`.
+    Stale,
 }
 
 /// Outcome of atomically claiming a `pending` challenge for validation.
@@ -827,11 +830,16 @@ impl Store {
 
     /// Atomically replaces the account key after a key change.
     ///
+    /// Changes nothing unless `old_thumbprint` is still the account key and the
+    /// account is `valid`. Another request may have changed either since the
+    /// caller checked the old key's signature.
+    ///
     /// # Errors
     /// Returns an error when the database fails.
     pub fn set_account_key(
         &self,
         id: &str,
+        old_thumbprint: &str,
         thumbprint: &str,
         jwk_json: &str,
     ) -> Result<KeyChangeOutcome, StoreError> {
@@ -844,10 +852,14 @@ impl Store {
                 existing_account_id: other.id,
             });
         }
-        tx.execute(
-            "UPDATE accounts SET jwk_thumbprint = ?1, jwk_json = ?2 WHERE id = ?3",
-            params![thumbprint, jwk_json, id],
+        let changed = tx.execute(
+            "UPDATE accounts SET jwk_thumbprint = ?1, jwk_json = ?2
+             WHERE id = ?3 AND jwk_thumbprint = ?4 AND status = 'valid'",
+            params![thumbprint, jwk_json, id, old_thumbprint],
         )?;
+        if changed != 1 {
+            return Ok(KeyChangeOutcome::Stale);
+        }
         tx.commit()?;
         Ok(KeyChangeOutcome::Updated)
     }
@@ -1553,12 +1565,13 @@ impl Store {
                AND cert_id NOT IN (SELECT cert_id FROM order_replaces)",
             params![cutoff],
         )?;
-        // Delete old CA audit records for prunable invalid orders (or orphaned rows).
+        // Delete old CA audit records. A valid order keeps only the accepted
+        // submission (202), so status polling cannot grow the table for good.
         removed += tx.execute(
             "DELETE FROM ca_calls
              WHERE created_at <= ?1
-               AND (order_id IS NULL OR order_id IN (
-                   SELECT id FROM orders WHERE status = 'invalid' AND expires <= ?1
+               AND NOT (http_status = 202 AND order_id IN (
+                   SELECT id FROM orders WHERE status = 'valid'
                ))",
             params![cutoff],
         )?;
@@ -2008,7 +2021,7 @@ fn challenge_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChallengeView
 
 #[cfg(test)]
 mod tests {
-    use super::{ChallengeMark, ClaimFinalize, InsertOrder, Store};
+    use super::{ChallengeMark, ClaimFinalize, InsertOrder, KeyChangeOutcome, Store};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
@@ -2100,6 +2113,41 @@ mod tests {
         let fresh = store.issue_nonce().map_err(|e| e.to_string())?;
         assert!(store.consume_nonce(&fresh).map_err(|e| e.to_string())?);
         assert!(!store.consume_nonce(&fresh).map_err(|e| e.to_string())?);
+        Ok(())
+    }
+
+    #[test]
+    fn key_change_needs_the_current_key_and_a_valid_account() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let store = Store::open(&dir.path().join("ra.db")).map_err(|e| e.to_string())?;
+        let (acct, _) = store
+            .insert_account("old", r#"{"kty":"EC"}"#, "[]")
+            .map_err(|e| e.to_string())?;
+        let change = |old: &str, new: &str| {
+            store
+                .set_account_key(&acct.id, old, new, r#"{"kty":"EC"}"#)
+                .map_err(|e| e.to_string())
+        };
+        let current = || -> Result<String, String> {
+            Ok(store
+                .account_by_id(&acct.id)
+                .map_err(|e| e.to_string())?
+                .ok_or("account")?
+                .thumbprint)
+        };
+
+        // Two changes were both signed by "old" while it was still current. The
+        // owner's lands first, so the other one must not replace it.
+        assert!(matches!(change("old", "owner")?, KeyChangeOutcome::Updated));
+        assert!(matches!(change("old", "other")?, KeyChangeOutcome::Stale));
+        assert_eq!(current()?, "owner");
+
+        // An account deactivated in the meantime keeps its key.
+        store
+            .set_account_status(&acct.id, "deactivated")
+            .map_err(|e| e.to_string())?;
+        assert!(matches!(change("owner", "next")?, KeyChangeOutcome::Stale));
+        assert_eq!(current()?, "owner");
         Ok(())
     }
 
@@ -2283,5 +2331,55 @@ mod tests {
         assert!(removed > 0);
         assert!(store.order(&order.id).map_err(|e| e.to_string())?.is_none());
         Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::expect_used, clippy::panic)]
+    fn prune_drops_old_status_calls_of_valid_orders_and_keeps_the_submission() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(&dir.path().join("ra.db")).expect("store");
+        let (account, _) = store
+            .insert_account("thumb-calls", r#"{"kty":"EC"}"#, "[]")
+            .expect("account");
+        let InsertOrder::Created(order) = store
+            .insert_order(&account.id, "mtc-tls-server", &["calls.test".into()], None)
+            .expect("order")
+        else {
+            panic!("unexpected rate limit");
+        };
+        store
+            .lock()
+            .expect("lock")
+            .execute("UPDATE orders SET status = 'valid'", [])
+            .expect("valid");
+        let add = |status, age| {
+            store
+                .record_ca_call(&order.id, "sha", Some("iss"), status)
+                .expect("record");
+            store
+                .lock()
+                .expect("lock")
+                .execute(
+                    "UPDATE ca_calls SET created_at = created_at - ?1
+                     WHERE id = (SELECT MAX(id) FROM ca_calls)",
+                    [age],
+                )
+                .expect("age");
+        };
+        add(202, 1_000);
+        add(200, 1_000);
+        add(503, 1_000);
+        add(200, 0);
+        store.prune_expired(60).expect("prune");
+        let conn = store.lock().expect("lock");
+        let mut statement = conn
+            .prepare("SELECT http_status FROM ca_calls ORDER BY id")
+            .expect("prepare");
+        let left: Vec<i64> = statement
+            .query_map([], |row| row.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        assert_eq!(left, [202, 200]);
     }
 }

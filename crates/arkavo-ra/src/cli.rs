@@ -83,10 +83,10 @@ pub struct Cli {
     /// Reject classical ES256 account JWS and require RFC 9964 ML-DSA (AKP) account keys.
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub require_pq_account_jws: Option<bool>,
-    /// Upstream DNS resolver socket address for dns-01 TXT queries. Repeatable; defaults to /etc/resolv.conf.
+    /// Upstream DNS resolver socket address for dns-01, http-01 and tls-alpn-01 lookups. Repeatable; defaults to /etc/resolv.conf.
     #[arg(long = "dns-resolver", value_name = "ADDR")]
     pub dns_resolver: Vec<SocketAddr>,
-    /// Require the DNSSEC Authenticated Data (AD) flag on dns-01 TXT responses.
+    /// Require the DNSSEC Authenticated Data (AD) flag on dns-01, http-01 and tls-alpn-01 lookups.
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub require_dnssec_ad: Option<bool>,
     /// Remote MPIC vantage-point https:// base URL (authenticated over PQ mTLS). Repeatable.

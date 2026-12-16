@@ -3,7 +3,7 @@
 //! The token is placed in the request target and is not written to tracing.
 //! `SystemResolver` blocks non-global IP addresses (SSRF protection) while
 //! `OverrideResolver` allows explicit `--resolve HOST=IP` overrides for local
-//! testbeds.
+//! testbeds and can use the configured DNS resolver instead of the system one.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -18,7 +18,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
-/// Boxed send future used by [`Http01Client`].
+use crate::dns01::{Dns01Error, UdpTcpDnsResolver};
+
+/// Boxed send future used by [`Http01Client`] and [`ResolveName`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const HTTP01_PORT: u16 = 80;
@@ -277,9 +279,11 @@ pub(crate) fn is_allowed_ip(ip: IpAddr, blocked_cidrs: &[IpCidr]) -> bool {
     is_global_ip(ip) && !blocked_cidrs.iter().any(|cidr| cidr.contains(ip))
 }
 
-fn resolve_system_with_blocklist(
+/// Looks up `name` with `dns`, or with the system resolver if there is none.
+async fn resolve_with_blocklist(
     name: &str,
     blocked_cidrs: &[IpCidr],
+    dns: Option<&UdpTcpDnsResolver>,
 ) -> Result<IpAddr, Http01Error> {
     if let Ok(ip) = name.parse::<IpAddr>() {
         return if is_allowed_ip(ip, blocked_cidrs) {
@@ -296,20 +300,33 @@ fn resolve_system_with_blocklist(
         return Err(Http01Error::Resolve);
     }
     let fqdn = format!("{trimmed}.");
-    let addrs = (fqdn.as_str(), HTTP01_PORT)
-        .to_socket_addrs()
-        .map_err(|_| Http01Error::Resolve)?;
-    let mut chosen = None;
-    for addr in addrs {
-        let ip = addr.ip();
-        if !is_allowed_ip(ip, blocked_cidrs) {
-            return Err(Http01Error::Resolve);
-        }
-        if chosen.is_none() {
-            chosen = Some(ip);
-        }
+    let addresses = match dns {
+        Some(dns) => dns
+            .lookup_addresses(&fqdn)
+            .await
+            .map_err(|err| match err {
+                Dns01Error::Timeout => Http01Error::Timeout,
+                _ => Http01Error::Resolve,
+            })?,
+        None => lookup_system(fqdn).await?,
+    };
+    if addresses.iter().any(|ip| !is_allowed_ip(*ip, blocked_cidrs)) {
+        return Err(Http01Error::Resolve);
     }
-    chosen.ok_or(Http01Error::Resolve)
+    addresses.first().copied().ok_or(Http01Error::Resolve)
+}
+
+async fn lookup_system(fqdn: String) -> Result<Vec<IpAddr>, Http01Error> {
+    let found = tokio::task::spawn_blocking(move || {
+        (fqdn.as_str(), HTTP01_PORT)
+            .to_socket_addrs()
+            .map(|addrs| addrs.map(|addr| addr.ip()).collect())
+    })
+    .await;
+    match found {
+        Ok(Ok(addresses)) => Ok(addresses),
+        Ok(Err(_)) | Err(_) => Err(Http01Error::Resolve),
+    }
 }
 
 /// Resolves the DNS name used as the URL host. The connection port is always 80.
@@ -318,7 +335,7 @@ pub trait ResolveName: Send + Sync {
     ///
     /// # Errors
     /// Returns an error when the name cannot be resolved to an allowed address.
-    fn resolve(&self, name: &str) -> Result<IpAddr, Http01Error>;
+    fn resolve<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<IpAddr, Http01Error>>;
 }
 
 /// Uses the system resolver, blocking all non-global IP addresses (SSRF protection).
@@ -326,8 +343,8 @@ pub trait ResolveName: Send + Sync {
 pub struct SystemResolver;
 
 impl ResolveName for SystemResolver {
-    fn resolve(&self, name: &str) -> Result<IpAddr, Http01Error> {
-        resolve_system_with_blocklist(name, &[])
+    fn resolve<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<IpAddr, Http01Error>> {
+        Box::pin(resolve_with_blocklist(name, &[], None))
     }
 }
 
@@ -348,21 +365,24 @@ impl MapResolver {
 }
 
 impl ResolveName for MapResolver {
-    fn resolve(&self, name: &str) -> Result<IpAddr, Http01Error> {
-        if name.eq_ignore_ascii_case(&self.name) {
+    fn resolve<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<IpAddr, Http01Error>> {
+        let found = if name.eq_ignore_ascii_case(&self.name) {
             Ok(self.ip)
         } else {
             Err(Http01Error::Resolve)
-        }
+        };
+        Box::pin(std::future::ready(found))
     }
 }
 
 /// Applies explicit `host=ip` overrides (allowing local testbed loopback), then
-/// falls back to the system resolver blocking all non-global IP addresses plus
-/// any operator-configured [`IpCidr`] deny list.
+/// looks the name up, blocking all non-global IP addresses plus any
+/// operator-configured [`IpCidr`] deny list. Uses the system resolver unless
+/// [`with_dns`](Self::with_dns) sets another one.
 pub struct OverrideResolver {
     overrides: HashMap<String, IpAddr>,
     blocked_cidrs: Vec<IpCidr>,
+    dns: Option<Arc<UdpTcpDnsResolver>>,
 }
 
 impl OverrideResolver {
@@ -386,12 +406,19 @@ impl OverrideResolver {
         Self {
             overrides,
             blocked_cidrs,
+            dns: None,
         }
     }
-}
 
-impl ResolveName for OverrideResolver {
-    fn resolve(&self, name: &str) -> Result<IpAddr, Http01Error> {
+    /// Looks names up with `dns`, including its DNSSEC requirement, instead of
+    /// the system resolver. Overrides and blocked addresses still apply.
+    #[must_use]
+    pub fn with_dns(mut self, dns: Arc<UdpTcpDnsResolver>) -> Self {
+        self.dns = Some(dns);
+        self
+    }
+
+    async fn resolve_inner(&self, name: &str) -> Result<IpAddr, Http01Error> {
         let key = name.trim_end_matches('.').to_ascii_lowercase();
         if let Some(ip) = self.overrides.get(&key) {
             // Only `.test` testbed overrides may bypass the global-IP / blocked_cidrs
@@ -402,7 +429,13 @@ impl ResolveName for OverrideResolver {
             }
             return Ok(*ip);
         }
-        resolve_system_with_blocklist(name, &self.blocked_cidrs)
+        resolve_with_blocklist(name, &self.blocked_cidrs, self.dns.as_deref()).await
+    }
+}
+
+impl ResolveName for OverrideResolver {
+    fn resolve<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<IpAddr, Http01Error>> {
+        Box::pin(self.resolve_inner(name))
     }
 }
 
@@ -454,15 +487,9 @@ impl<R: ResolveName + 'static> TcpHttp01<R> {
         let overall = self.overall_timeout;
         let dns_limit = DNS_TIMEOUT.min(overall);
         timeout(overall, async {
-            let resolver = Arc::clone(&self.resolver);
-            let host = name.to_owned();
-            let resolve_fut = tokio::task::spawn_blocking(move || resolver.resolve(&host));
-            let ip = match timeout(dns_limit, resolve_fut).await {
-                Ok(Ok(Ok(ip))) => ip,
-                Ok(Ok(Err(err))) => return Err(err),
-                Ok(Err(_)) => return Err(Http01Error::Resolve),
-                Err(_) => return Err(Http01Error::Timeout),
-            };
+            let ip = timeout(dns_limit, self.resolver.resolve(name))
+                .await
+                .map_err(|_| Http01Error::Timeout)??;
             let addr = SocketAddr::new(ip, HTTP01_PORT);
             fetch_connected(addr, &request).await
         })
@@ -829,7 +856,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::{
-        BODY_LIMIT, Http01Client, Http01Error, Http01Outcome, IpCidr, OverrideResolver,
+        BODY_LIMIT, BoxFuture, Http01Client, Http01Error, Http01Outcome, IpCidr, OverrideResolver,
         ResolveName, SystemResolver, TcpHttp01, fetch_connected, fetch_connected_with_timeout,
         is_allowed_ip, is_global_ip, request_bytes, status_code,
     };
@@ -900,8 +927,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn custom_blocked_cidrs_parse_and_reject_ipv4_ipv6_and_mapped_addrs() -> Result<(), String> {
+    #[tokio::test]
+    async fn custom_blocked_cidrs_parse_and_reject_ipv4_ipv6_and_mapped_addrs() -> Result<(), String> {
         let v4_cidr = IpCidr::parse("34.118.224.5/20").map_err(str::to_owned)?;
         assert_eq!(v4_cidr.to_string(), "34.118.224.0/20");
         let v6_cidr = IpCidr::parse("2606:2800:220::1/48").map_err(str::to_owned)?;
@@ -970,31 +997,31 @@ mod tests {
         // Explicit --resolve testbed override takes precedence over blocked_cidrs,
         // while non-overridden lookups still enforce blocked_cidrs.
         assert_eq!(
-            resolver.resolve("mtc.example.test"),
+            resolver.resolve("mtc.example.test").await,
             Ok(IpAddr::V4(Ipv4Addr::new(34, 118, 224, 5)))
         );
-        assert_eq!(resolver.resolve("34.118.224.1"), Err(Http01Error::Resolve));
-        assert_eq!(resolver.resolve("168.63.129.16"), Err(Http01Error::Resolve));
-        assert_eq!(resolver.resolve("192.0.0.192"), Err(Http01Error::Resolve));
+        assert_eq!(resolver.resolve("34.118.224.1").await, Err(Http01Error::Resolve));
+        assert_eq!(resolver.resolve("168.63.129.16").await, Err(Http01Error::Resolve));
+        assert_eq!(resolver.resolve("192.0.0.192").await, Err(Http01Error::Resolve));
         assert_eq!(
-            resolver.resolve("2606:2800:220::1"),
+            resolver.resolve("2606:2800:220::1").await,
             Err(Http01Error::Resolve)
         );
         assert_eq!(
-            resolver.resolve("1.1.1.1"),
+            resolver.resolve("1.1.1.1").await,
             Ok(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)))
         );
         Ok(())
     }
 
-    #[test]
-    fn system_resolver_blocks_loopback_and_override_allows_explicit_host() {
-        assert_eq!(SystemResolver.resolve("127.0.0.1"), Err(Http01Error::Resolve));
-        assert_eq!(SystemResolver.resolve("168.63.129.16"), Err(Http01Error::Resolve));
-        assert_eq!(SystemResolver.resolve("169.254.169.254"), Err(Http01Error::Resolve));
-        assert_eq!(SystemResolver.resolve("192.0.0.192"), Err(Http01Error::Resolve));
-        assert_eq!(SystemResolver.resolve("::1"), Err(Http01Error::Resolve));
-        assert_eq!(SystemResolver.resolve("localhost"), Err(Http01Error::Resolve));
+    #[tokio::test]
+    async fn system_resolver_blocks_loopback_and_override_allows_explicit_host() {
+        assert_eq!(SystemResolver.resolve("127.0.0.1").await, Err(Http01Error::Resolve));
+        assert_eq!(SystemResolver.resolve("168.63.129.16").await, Err(Http01Error::Resolve));
+        assert_eq!(SystemResolver.resolve("169.254.169.254").await, Err(Http01Error::Resolve));
+        assert_eq!(SystemResolver.resolve("192.0.0.192").await, Err(Http01Error::Resolve));
+        assert_eq!(SystemResolver.resolve("::1").await, Err(Http01Error::Resolve));
+        assert_eq!(SystemResolver.resolve("localhost").await, Err(Http01Error::Resolve));
 
         let mut map = HashMap::new();
         map.insert(
@@ -1007,14 +1034,14 @@ mod tests {
         );
         let resolver = OverrideResolver::new(map);
         assert_eq!(
-            resolver.resolve("MTC.Example.Test"),
+            resolver.resolve("MTC.Example.Test").await,
             Ok(IpAddr::V4(Ipv4Addr::LOCALHOST))
         );
         // Non-.test override pointing to non-global IP must be blocked (SSRF defense).
-        assert_eq!(resolver.resolve("example.com"), Err(Http01Error::Resolve));
-        assert_eq!(resolver.resolve("127.0.0.1"), Err(Http01Error::Resolve));
-        assert_eq!(resolver.resolve("localhost"), Err(Http01Error::Resolve));
-        assert_eq!(resolver.resolve("intranet"), Err(Http01Error::Resolve));
+        assert_eq!(resolver.resolve("example.com").await, Err(Http01Error::Resolve));
+        assert_eq!(resolver.resolve("127.0.0.1").await, Err(Http01Error::Resolve));
+        assert_eq!(resolver.resolve("localhost").await, Err(Http01Error::Resolve));
+        assert_eq!(resolver.resolve("intranet").await, Err(Http01Error::Resolve));
     }
 
     #[test]
@@ -1050,8 +1077,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn validates_http1_status_line() {
+    #[tokio::test]
+    async fn validates_http1_status_line() {
         assert_eq!(status_code("HTTP/1.1 200 OK\r\nContent-Length: 0"), Some(200));
         assert_eq!(status_code("HTTP/1.0 200\r\n"), Some(200));
         assert_eq!(status_code("HTTP/1.1 302 Found\r\nLocation: /x"), Some(302));
@@ -1179,12 +1206,14 @@ mod tests {
         task.abort();
         assert_eq!(res, Err(Http01Error::Timeout));
 
-        // Blocking resolver runs on spawn_blocking and respects timeout without stalling Tokio.
+        // A slow lookup is cut off by the timeout.
         struct SlowResolver;
         impl ResolveName for SlowResolver {
-            fn resolve(&self, _name: &str) -> Result<IpAddr, Http01Error> {
-                std::thread::sleep(Duration::from_millis(400));
-                Ok(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            fn resolve<'a>(&'a self, _name: &'a str) -> BoxFuture<'a, Result<IpAddr, Http01Error>> {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    Ok(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                })
             }
         }
         let client = TcpHttp01::new(SlowResolver).with_timeout(Duration::from_millis(80));

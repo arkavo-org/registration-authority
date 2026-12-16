@@ -14,6 +14,7 @@ use http::StatusCode;
 use tokio::sync::oneshot;
 
 use crate::ca::{self, CaError};
+use crate::ca_gate::CaUse;
 use crate::csr::{self, CsrError};
 use crate::metrics::{CaCallOutcome, CaOp};
 use crate::serve::App;
@@ -91,9 +92,14 @@ pub(crate) async fn refresh(app: &App, order: &OrderRow) -> Result<Response, Acm
             }
             if let Some(fresh_issuance_id) = fresh.issuance_id {
                 drop(guard);
-                return poll_status(app, &fresh.id, &fresh_issuance_id).await;
+                return poll_status(app, &fresh.id, &fresh_issuance_id, 1).await;
             }
-            if let Some(csr) = fresh.csr_der.as_deref() {
+            if let Some(csr) = fresh.csr_der.as_deref()
+                && app
+                    .ca_gate
+                    .try_start(&fresh.id, &fresh.account_id, CaUse::Issue)
+                    .is_some()
+            {
                 let oid_v = fresh.id.clone();
                 let validated = app
                     .store
@@ -126,7 +132,7 @@ pub(crate) async fn refresh(app: &App, order: &OrderRow) -> Result<Response, Acm
         );
         return Ok(response);
     };
-    poll_status(app, &order.id, &issuance_id).await
+    poll_status(app, &order.id, &issuance_id, 1).await
 }
 
 /// Re-drives `processing` orders that have a persisted CSR but no `issuance_id`
@@ -226,6 +232,14 @@ async fn finalize_ready(
     let Some(guard) = ActiveFinalizeGuard::try_acquire(&app.active_finalizes, &order.id) else {
         return Err(AcmeProblem::order_not_ready());
     };
+    // A failed submission leaves the order `ready`, so retries need a limit too.
+    if app
+        .ca_gate
+        .try_start(&order.id, &order.account_id, CaUse::Issue)
+        .is_none()
+    {
+        return Ok(problem::service_unavailable("retry later", "1"));
+    }
     // Atomically transition ready -> processing and persist CSR so concurrent
     // duplicate finalize requests cannot overwrite CSR bytes or double-call CA.
     let order_id_claim = order.id.clone();
@@ -407,7 +421,7 @@ async fn on_issue(
     app.store
         .set_issuance_id(order_id, &response.issuance_id)
         .map_err(auth::store_problem)?;
-    poll_status(app, order_id, &response.issuance_id).await
+    poll_status(app, order_id, &response.issuance_id, SUBMIT_POLLS).await
 }
 
 fn on_issue_error(
@@ -419,7 +433,13 @@ fn on_issue_error(
 ) -> Result<Response, AcmeProblem> {
     record(app, order_id, sha, None, err.http_status);
     log_problem("issue", sha, &err.problem_type);
-    let response = match classify(err) {
+    let class = match classify(err) {
+        // The CA answers 401 when it can't accept the RA's signed request. That
+        // says nothing about the order, so treat it like an unreachable CA.
+        CaClass::Internal if err.http_status == 401 => CaClass::Transport,
+        class => class,
+    };
+    let response = match class {
         CaClass::BadCsr => {
             let _ = app.store.revert_ready(order_id);
             AcmeProblem::bad_csr().into_response()
@@ -475,21 +495,43 @@ fn on_issue_error(
     Ok(response)
 }
 
+/// Status calls made right after a submission, in case the CA issues at once.
+const SUBMIT_POLLS: u32 = 5;
+
+/// Asks the CA about a submitted order up to `attempts` times. Returns the
+/// stored order when the CA gate allows no call now.
 async fn poll_status(
     app: &App,
     order_id: &str,
     issuance_id: &str,
+    attempts: u32,
 ) -> Result<Response, AcmeProblem> {
-    for attempt in 0..5 {
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        if let Some(response) = poll_once(app, order_id, issuance_id).await? {
-            return Ok(response);
+    let account_id = reload(app, order_id)?.account_id;
+    if let Some(permit) = app
+        .ca_gate
+        .try_start(order_id, &account_id, CaUse::OrderStatus)
+    {
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if !permit.charge() {
+                    break;
+                }
+            }
+            if let Some(response) = poll_once(app, order_id, issuance_id).await? {
+                return Ok(response);
+            }
         }
     }
     let order = reload(app, order_id)?;
-    json::order_response(app, &order, StatusCode::OK, false)
+    let mut response = json::order_response(app, &order, StatusCode::OK, false)?;
+    if order.status == "processing" {
+        response.headers_mut().insert(
+            http::header::RETRY_AFTER,
+            http::HeaderValue::from_static("1"),
+        );
+    }
+    Ok(response)
 }
 
 async fn poll_once(

@@ -39,19 +39,16 @@ use crate::cli::{
     DEFAULT_SHUTDOWN_TIMEOUT_SECS, MAX_SHUTDOWN_TIMEOUT_SECS, parse_blocked_cidrs, parse_cidrs,
     read_toml_file, require_opt,
 };
-use crate::dns01::{self, Dns01Resolver, UdpTcpDnsResolver};
+use crate::dns01::{self, Dns01Resolver};
 use crate::error::RaError;
-use crate::http01::{
-    Http01Client, Http01Outcome, IpCidr, OverrideResolver, SystemResolver, TcpHttp01,
-};
+use crate::http01::{Http01Client, Http01Outcome, IpCidr, SystemResolver, TcpHttp01};
 use crate::metrics::{VantageMetrics, VantageOutcome};
 use crate::mpic::{CorroborationRequest, CorroborationResponse, is_test_domain};
 use crate::names::normalize_dns;
-use crate::serve::{
-    MAX_VANTAGE_CONNECTIONS_PER_IP, ShutdownSignals, serve_router_with_shutdown,
-};
+use crate::serve::{ConnectionLimits, ShutdownSignals, serve_router_with_shutdown};
 use crate::tls_alpn01::{TcpTlsAlpn01, TlsAlpn01Client};
 use crate::util::sha256_hex;
+use crate::validators::Validators;
 use crate::{certificate_spki, first_cert, parse_resolves, require_distinct_spkis};
 
 /// Default PQ mTLS bind address for `arkavo-mpic-vantage`.
@@ -89,10 +86,10 @@ pub struct VantageCli {
     /// Dedicated PEM trust root(s) authenticating RA mTLS clients.
     #[arg(long)]
     pub client_auth_root: Option<PathBuf>,
-    /// Upstream DNS resolver socket address for dns-01 TXT queries. Repeatable; defaults to /etc/resolv.conf.
+    /// Upstream DNS resolver socket address for dns-01, http-01 and tls-alpn-01 lookups. Repeatable; defaults to /etc/resolv.conf.
     #[arg(long = "dns-resolver", value_name = "ADDR")]
     pub dns_resolver: Vec<SocketAddr>,
-    /// Require the DNSSEC Authenticated Data (AD) flag on dns-01 TXT responses.
+    /// Require the DNSSEC Authenticated Data (AD) flag on dns-01, http-01 and tls-alpn-01 lookups.
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub require_dnssec_ad: Option<bool>,
     /// http-01 and tls-alpn-01 address override, host=ip. Repeatable. Restricted to `.test` domains.
@@ -582,8 +579,7 @@ pub async fn serve_with_shutdown_and_allowlist(
         listener,
         tls,
         router(app),
-        MAX_VANTAGE_CONNECTIONS,
-        MAX_VANTAGE_CONNECTIONS_PER_IP,
+        ConnectionLimits::vantage(MAX_VANTAGE_CONNECTIONS),
         allow_client_cidrs,
         Some(active),
         shutdown,
@@ -619,19 +615,16 @@ pub async fn run(cli: VantageCli) -> Result<(), RaError> {
     )?);
 
     let resolves = parse_resolves(&cfg.resolve)?;
-    let http01 = Arc::new(TcpHttp01::new(OverrideResolver::with_blocked_cidrs(
-        resolves.clone(),
-        cfg.blocked_cidrs.clone(),
-    )));
-    let tls_alpn01 = Arc::new(TcpTlsAlpn01::new(OverrideResolver::with_blocked_cidrs(
+    let Validators {
+        http01,
+        dns01,
+        tls_alpn01,
+    } = Validators::new(
         resolves,
         cfg.blocked_cidrs,
-    )));
-    let dns01 = Arc::new(if cfg.dns_resolver.is_empty() {
-        UdpTcpDnsResolver::from_system_resolv_conf(cfg.require_dnssec_ad)
-    } else {
-        UdpTcpDnsResolver::new(cfg.dns_resolver, cfg.require_dnssec_ad)
-    });
+        cfg.dns_resolver,
+        cfg.require_dnssec_ad,
+    );
 
     let app = VantageApp::new(http01, dns01, tls_alpn01);
     let signals = ShutdownSignals::install()?;
