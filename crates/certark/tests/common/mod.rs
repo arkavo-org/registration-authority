@@ -138,7 +138,10 @@ pub fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
         out.push(u8::try_from(len).expect("short"));
     } else {
         let bytes = len.to_be_bytes();
-        let first = bytes.iter().position(|b| *b != 0).unwrap_or(bytes.len() - 1);
+        let first = bytes
+            .iter()
+            .position(|b| *b != 0)
+            .unwrap_or(bytes.len() - 1);
         out.push(0x80 | u8::try_from(bytes.len() - first).expect("length of length"));
         out.extend_from_slice(&bytes[first..]);
     }
@@ -187,9 +190,10 @@ impl CertSpec {
     /// proof goes. The proof is not a real one.
     pub fn der(&self) -> Vec<u8> {
         let algorithm = match self.algorithm {
-            CertAlgorithm::MtcProof => {
-                der_tlv(0x30, &certark::chain::ID_ALG_MTC_PROOF.to_der().expect("oid"))
-            }
+            CertAlgorithm::MtcProof => der_tlv(
+                0x30,
+                &certark::chain::ID_ALG_MTC_PROOF.to_der().expect("oid"),
+            ),
             CertAlgorithm::MtcProofWithNull => {
                 let mut body = certark::chain::ID_ALG_MTC_PROOF.to_der().expect("oid");
                 body.extend_from_slice(&[0x05, 0x00]);
@@ -272,7 +276,12 @@ pub fn csr_spki(csr_der: &[u8]) -> Vec<u8> {
 
 /// The public key algorithm OID of a DER certificate request.
 pub fn csr_key_algorithm(csr_der: &[u8]) -> ObjectIdentifier {
-    CertReq::from_der(csr_der).expect("csr").info.public_key.algorithm.oid
+    CertReq::from_der(csr_der)
+        .expect("csr")
+        .info
+        .public_key
+        .algorithm
+        .oid
 }
 
 /// What the stub CA returns.
@@ -349,7 +358,10 @@ impl StubCa {
         }
         let mut pem = spec.pem();
         if self.mode == CaMode::AppendPrivateKey {
-            pem.push_str(&arkavo_ca_api::keys::pem_encode("PRIVATE KEY", &[0x30, 0x03, 0x02, 0x01, 0x00]));
+            pem.push_str(&arkavo_ca_api::keys::pem_encode(
+                "PRIVATE KEY",
+                &[0x30, 0x03, 0x02, 0x01, 0x00],
+            ));
         }
         pem
     }
@@ -473,9 +485,21 @@ impl Drop for Ra {
     }
 }
 
+/// A temporary directory closed to group and others, whatever the umask.
+/// certark refuses a configuration directory or a webroot below a
+/// directory that group or others can write to, and with a umask of 002
+/// `tempfile::tempdir()` makes exactly that.
+pub fn private_tempdir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .expect("tempdir")
+}
+
 impl Ra {
     pub async fn start(setup: RaSetup) -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = private_tempdir();
         let pki = Pki::post_quantum();
         let root_path = pki.write_root(dir.path());
         let ca = Arc::new(StubCa::new(setup.ca_mode, setup.logged_polls));
@@ -690,7 +714,11 @@ pub fn find_files(root: &Path, name: &str) -> Vec<PathBuf> {
 /// Permission bits of a path, not following a symlink.
 pub fn mode_of(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
-    path.symlink_metadata().expect("metadata").permissions().mode() & 0o7777
+    path.symlink_metadata()
+        .expect("metadata")
+        .permissions()
+        .mode()
+        & 0o7777
 }
 
 impl Pki {

@@ -202,10 +202,14 @@ pub fn validate(
         return Err(Error::Certificate("the validity period is empty".into()));
     }
     if leaf.not_after <= now {
-        return Err(Error::Certificate("the certificate has already expired".into()));
+        return Err(Error::Certificate(
+            "the certificate has already expired".into(),
+        ));
     }
     if leaf.not_before > now + CLOCK_SKEW {
-        return Err(Error::Certificate("the certificate is not valid yet".into()));
+        return Err(Error::Certificate(
+            "the certificate is not valid yet".into(),
+        ));
     }
     Ok(leaf)
 }
@@ -227,7 +231,9 @@ pub fn validate_for_install(
     let leaf = validate(pem, subscriber, names, now)?;
     let now = now.duration_since(UNIX_EPOCH).unwrap_or_default();
     if leaf.not_before > now {
-        return Err(Error::Certificate("the certificate is not valid yet".into()));
+        return Err(Error::Certificate(
+            "the certificate is not valid yet".into(),
+        ));
     }
     if leaf.not_after <= now + margin {
         return Err(Error::Certificate(
@@ -283,6 +289,9 @@ mod tests {
 
     #[test]
     fn times_print_as_rfc_3339() {
-        assert_eq!(format_time(Duration::from_secs(784_111_777)), "1994-11-06T08:49:37Z");
+        assert_eq!(
+            format_time(Duration::from_secs(784_111_777)),
+            "1994-11-06T08:49:37Z"
+        );
     }
 }

@@ -71,7 +71,12 @@ pub struct CertonlyArgs {
     pub http_01_address: Option<IpAddr>,
     /// Port for the standalone listener. The server always connects to
     /// port 80, so another port needs forwarding.
-    #[arg(long = "http-01-port", value_name = "PORT", default_value_t = 80, requires = "standalone")]
+    #[arg(
+        long = "http-01-port",
+        value_name = "PORT",
+        default_value_t = 80,
+        requires = "standalone"
+    )]
     pub http_01_port: u16,
     /// Document root of the web server that serves the names.
     #[arg(short = 'w', long, value_name = "DIR", requires = "webroot")]
@@ -186,15 +191,22 @@ mod tests {
     #[test]
     fn arkavo_example_parses() {
         let options = certonly(&[
-            "--config-dir", "/tmp/c",
-            "--server", "https://ra.example.net/acme/directory",
-            "--ca-root", "/etc/arkavo/ra-root.pem",
+            "--config-dir",
+            "/tmp/c",
+            "--server",
+            "https://ra.example.net/acme/directory",
+            "--ca-root",
+            "/etc/arkavo/ra-root.pem",
             "--standalone",
-            "-d", "svc.example.net",
-            "--key-type", "ml-dsa-87",
-            "--account-key-type", "ml-dsa-65",
+            "-d",
+            "svc.example.net",
+            "--key-type",
+            "ml-dsa-87",
+            "--account-key-type",
+            "ml-dsa-65",
             "--agree-tos",
-            "-m", "ops@example.net",
+            "-m",
+            "ops@example.net",
         ])
         .unwrap();
         assert_eq!(options.key_type, Some(SubscriberKeyType::MlDsa87));
@@ -202,16 +214,25 @@ mod tests {
         assert!(options.agree_tos);
         assert!(matches!(
             options.method,
-            Http01Method::Standalone { address: None, port: 80 }
+            Http01Method::Standalone {
+                address: None,
+                port: 80
+            }
         ));
     }
 
     #[test]
     fn lets_encrypt_example_parses() {
         let options = certonly(&[
-            "--server", "https://acme-staging-v02.api.letsencrypt.org/directory",
-            "--webroot", "-w", "/var/www/html",
-            "-d", "www.example.com", "-d", "example.com",
+            "--server",
+            "https://acme-staging-v02.api.letsencrypt.org/directory",
+            "--webroot",
+            "-w",
+            "/var/www/html",
+            "-d",
+            "www.example.com",
+            "-d",
+            "example.com",
             "--agree-tos",
         ])
         .unwrap();

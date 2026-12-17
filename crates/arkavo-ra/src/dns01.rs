@@ -419,9 +419,7 @@ fn parse_response(
     let qtype = u16::from_be_bytes([packet[pos], packet[pos + 1]]);
     let qclass = u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]);
     pos += 4;
-    if !qname.eq_ignore_ascii_case(expected_qname)
-        || qtype != expected_qtype
-        || qclass != QCLASS_IN
+    if !qname.eq_ignore_ascii_case(expected_qname) || qtype != expected_qtype || qclass != QCLASS_IN
     {
         return Err(Dns01Error::Protocol);
     }
@@ -785,12 +783,11 @@ mod tests {
         tcp_task.abort();
 
         // Non-loopback resolver with require_ad=true must fail closed with Config.
-        let remote: SocketAddr = "1.1.1.1:53".parse().map_err(|e: std::net::AddrParseError| e.to_string())?;
+        let remote: SocketAddr = "1.1.1.1:53"
+            .parse()
+            .map_err(|e: std::net::AddrParseError| e.to_string())?;
         let remote_ad = UdpTcpDnsResolver::new(vec![remote], true);
-        assert_eq!(
-            remote_ad.lookup_txt(fqdn).await,
-            Err(Dns01Error::Config)
-        );
+        assert_eq!(remote_ad.lookup_txt(fqdn).await, Err(Dns01Error::Config));
         Ok(())
     }
 }

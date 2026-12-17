@@ -95,11 +95,7 @@ pub(crate) fn router(app: App) -> Router {
 /// Runs OUTSIDE the global POST concurrency semaphore so slow-body POSTs
 /// cannot hold any of the 64 handler slots while dribbling request bytes, and
 /// caps per-IP concurrent POSTs.
-async fn buffer_and_limit_post(
-    State(app): State<App>,
-    request: Request,
-    next: Next,
-) -> Response {
+async fn buffer_and_limit_post(State(app): State<App>, request: Request, next: Next) -> Response {
     let _ip_permit = if let Some(PeerIp(ip)) = request.extensions().get::<PeerIp>().copied() {
         let Some(permit) = app.ip_limits.try_acquire_post(ip) else {
             return problem::service_unavailable("too many concurrent requests", "1");

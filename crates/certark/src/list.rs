@@ -65,7 +65,8 @@ pub fn certificates(config_dir: &Path, only: Option<&str>) -> Result<Vec<Certifi
     };
     let mut names = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|err| Error::io(format!("cannot read {}", live.display()), err))?;
+        let entry =
+            entry.map_err(|err| Error::io(format!("cannot read {}", live.display()), err))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') || only.is_some_and(|wanted| wanted != name) {
             continue;
@@ -73,7 +74,10 @@ pub fn certificates(config_dir: &Path, only: Option<&str>) -> Result<Vec<Certifi
         names.push(name);
     }
     names.sort();
-    Ok(names.into_iter().map(|name| summarize(&live, name)).collect())
+    Ok(names
+        .into_iter()
+        .map(|name| summarize(&live, name))
+        .collect())
 }
 
 fn summarize(live: &Path, name: String) -> CertificateSummary {
@@ -162,7 +166,11 @@ pub fn render_certificates(summaries: &[CertificateSummary], now: SystemTime) ->
                     format!("VALID: {} hours", left / 3600)
                 }
             };
-            let _ = writeln!(out, "  Expiry Date: {} ({state})", chain::format_time(not_after));
+            let _ = writeln!(
+                out,
+                "  Expiry Date: {} ({state})",
+                chain::format_time(not_after)
+            );
         }
         if let Some(directory) = &summary.directory {
             let _ = writeln!(out, "  Server: {}", printable(directory));

@@ -53,10 +53,7 @@ mod tests {
             normalize_dns("MTC.Example.Test").as_deref(),
             Some("mtc.example.test")
         );
-        assert_eq!(
-            normalize_dns("a.test").as_deref(),
-            Some("a.test")
-        );
+        assert_eq!(normalize_dns("a.test").as_deref(), Some("a.test"));
     }
 
     #[test]

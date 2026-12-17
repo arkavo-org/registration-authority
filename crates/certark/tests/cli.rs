@@ -18,12 +18,16 @@ const NAME: &str = "svc.example.test";
 
 fn certark() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_certark"));
-    command.env_remove("CERTARK_CONFIG_DIR").env_remove("SSL_CERT_FILE");
+    command
+        .env_remove("CERTARK_CONFIG_DIR")
+        .env_remove("SSL_CERT_FILE");
     command
 }
 
 async fn run(mut command: Command) -> Output {
-    tokio::task::spawn_blocking(move || command.output().unwrap()).await.unwrap()
+    tokio::task::spawn_blocking(move || command.output().unwrap())
+        .await
+        .unwrap()
 }
 
 fn text(output: &Output) -> String {
@@ -40,7 +44,10 @@ fn workspace_version() -> String {
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml"))
             .unwrap();
     let package = manifest.split("[workspace.package]").nth(1).unwrap();
-    let line = package.lines().find(|line| line.starts_with("version")).unwrap();
+    let line = package
+        .lines()
+        .find(|line| line.starts_with("version"))
+        .unwrap();
     line.split('"').nth(1).unwrap().to_owned()
 }
 
@@ -60,9 +67,15 @@ fn version_prints_the_workspace_version() {
 
 #[test]
 fn usage_errors_exit_non_zero_before_touching_anything() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::private_tempdir();
     let config = dir.path().join("config");
-    let base = ["certonly", "--server", "https://127.0.0.1:1/directory", "-d", NAME];
+    let base = [
+        "certonly",
+        "--server",
+        "https://127.0.0.1:1/directory",
+        "-d",
+        NAME,
+    ];
     for extra in [
         &[][..],
         &["--standalone", "--webroot", "-w", "/tmp"],
@@ -70,32 +83,73 @@ fn usage_errors_exit_non_zero_before_touching_anything() {
         &["--standalone", "--key-type", "rsa2048"],
         &["--standalone", "--account-key-type", "rs256"],
     ] {
-        let output = certark().arg("--config-dir").arg(&config).args(base).args(extra).output().unwrap();
+        let output = certark()
+            .arg("--config-dir")
+            .arg(&config)
+            .args(base)
+            .args(extra)
+            .output()
+            .unwrap();
         assert!(!output.status.success(), "{extra:?}");
-        assert!(!config.exists(), "{extra:?} created the configuration directory");
+        assert!(
+            !config.exists(),
+            "{extra:?} created the configuration directory"
+        );
     }
     // Names and URLs certark will not use.
     for arguments in [
-        ["certonly", "--standalone", "--server", "http://127.0.0.1/directory", "-d", NAME],
-        ["certonly", "--standalone", "--server", "https://127.0.0.1:1/directory", "-d", "*.example.test"],
-        ["certonly", "--standalone", "--server", "https://127.0.0.1:1/directory", "-d", "192.0.2.1"],
+        [
+            "certonly",
+            "--standalone",
+            "--server",
+            "http://127.0.0.1/directory",
+            "-d",
+            NAME,
+        ],
+        [
+            "certonly",
+            "--standalone",
+            "--server",
+            "https://127.0.0.1:1/directory",
+            "-d",
+            "*.example.test",
+        ],
+        [
+            "certonly",
+            "--standalone",
+            "--server",
+            "https://127.0.0.1:1/directory",
+            "-d",
+            "192.0.2.1",
+        ],
     ] {
-        let output = certark().arg("--config-dir").arg(&config).args(arguments).output().unwrap();
+        let output = certark()
+            .arg("--config-dir")
+            .arg(&config)
+            .args(arguments)
+            .output()
+            .unwrap();
         assert_eq!(output.status.code(), Some(1), "{arguments:?}");
-        assert!(!config.exists(), "{arguments:?} created the configuration directory");
+        assert!(
+            !config.exists(),
+            "{arguments:?} created the configuration directory"
+        );
     }
 }
 
 #[test]
 fn certificates_reports_an_empty_directory() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::private_tempdir();
     let output = certark()
         .arg("certificates")
         .env("CERTARK_CONFIG_DIR", dir.path().join("none"))
         .output()
         .unwrap();
     assert!(output.status.success());
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), "No certificates found.\n");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "No certificates found.\n"
+    );
     assert!(!dir.path().join("none").exists(), "listing creates nothing");
 }
 
@@ -133,7 +187,7 @@ fn key_material(pem: &str) -> Vec<String> {
 async fn nothing_secret_is_printed_at_debug_level() {
     let _port = PORT_80.lock().await;
     let ra = Ra::start(RaSetup::new(&[NAME])).await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::private_tempdir();
     let config = dir.path().join("config");
     let certonly = |extra: &[&str]| {
         let mut command = certark();
@@ -166,7 +220,10 @@ async fn nothing_secret_is_printed_at_debug_level() {
     assert!(failure_text.contains("certark: "), "{failure_text}");
 
     // The output is real debug output, not silence.
-    assert!(success_text.contains("answering the http-01 challenge"), "{success_text}");
+    assert!(
+        success_text.contains("answering the http-01 challenge"),
+        "{success_text}"
+    );
     assert!(success_text.contains("DEBUG"), "{success_text}");
     assert!(success_text.contains(&format!("Certificate for {NAME} installed")));
     assert!(success_text.contains("check that the key matches the certificate"));
@@ -190,7 +247,10 @@ async fn nothing_secret_is_printed_at_debug_level() {
     }
     for output in [&refused_text, &success_text, &failure_text] {
         for secret in &secrets {
-            assert!(!output.contains(secret.as_str()), "the output shows a secret:\n{output}");
+            assert!(
+                !output.contains(secret.as_str()),
+                "the output shows a secret:\n{output}"
+            );
         }
         assert!(!output.contains("PRIVATE KEY"), "{output}");
     }
@@ -201,21 +261,37 @@ async fn nothing_secret_is_printed_at_debug_level() {
     let listed = run(list).await;
     let listed_text = String::from_utf8(listed.stdout).unwrap();
     assert!(listed.status.success());
-    assert!(listed_text.contains(&format!("Certificate Name: {NAME}")), "{listed_text}");
-    assert!(listed_text.contains(&format!("Domains: {NAME}")), "{listed_text}");
+    assert!(
+        listed_text.contains(&format!("Certificate Name: {NAME}")),
+        "{listed_text}"
+    );
+    assert!(
+        listed_text.contains(&format!("Domains: {NAME}")),
+        "{listed_text}"
+    );
     assert!(listed_text.contains("Expiry Date: 20"), "{listed_text}");
     assert!(listed_text.contains("(VALID: 6 days)"), "{listed_text}");
-    assert!(listed_text.contains("Profile: mtc  Key Type: ml-dsa-65"), "{listed_text}");
+    assert!(
+        listed_text.contains("Profile: mtc  Key Type: ml-dsa-65"),
+        "{listed_text}"
+    );
     let mut other = certark();
-    other.arg("--config-dir").arg(&config).args(["certificates", "--cert-name", "other.example.test"]);
-    assert_eq!(String::from_utf8(run(other).await.stdout).unwrap(), "No certificates found.\n");
+    other.arg("--config-dir").arg(&config).args([
+        "certificates",
+        "--cert-name",
+        "other.example.test",
+    ]);
+    assert_eq!(
+        String::from_utf8(run(other).await.stdout).unwrap(),
+        "No certificates found.\n"
+    );
 }
 
 /// Without `--ca-root` certark trusts the operating system's roots, which
 /// `SSL_CERT_FILE` replaces.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_ca_root_the_system_roots_decide() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::private_tempdir();
     let pki = Pki::classical();
     let root = pki.write_root(dir.path());
     let directory = serde_json::json!({
@@ -230,15 +306,30 @@ async fn without_ca_root_the_system_roots_decide() {
         command
             .arg("--config-dir")
             .arg(dir.path().join("config"))
-            .args(["certonly", "--server", &format!("{}/directory", server.base)])
-            .args(["--standalone", "--http-01-port", "0", "-d", NAME, "--agree-tos"]);
+            .args([
+                "certonly",
+                "--server",
+                &format!("{}/directory", server.base),
+            ])
+            .args([
+                "--standalone",
+                "--http-01-port",
+                "0",
+                "-d",
+                NAME,
+                "--agree-tos",
+            ]);
         command
     };
 
     // The test root is not a system root.
     let untrusted = run(certonly()).await;
     assert_eq!(untrusted.status.code(), Some(1));
-    assert!(text(&untrusted).contains("certark: TLS: "), "{}", text(&untrusted));
+    assert!(
+        text(&untrusted).contains("certark: TLS: "),
+        "{}",
+        text(&untrusted)
+    );
 
     // With the root in SSL_CERT_FILE the directory is read. Its URLs are on
     // another origin, which certark refuses.
@@ -246,6 +337,10 @@ async fn without_ca_root_the_system_roots_decide() {
     trusted.env("SSL_CERT_FILE", &root);
     let trusted = run(trusted).await;
     assert_eq!(trusted.status.code(), Some(1));
-    assert!(text(&trusted).contains("another origin"), "{}", text(&trusted));
+    assert!(
+        text(&trusted).contains("another origin"),
+        "{}",
+        text(&trusted)
+    );
     assert!(find_files(dir.path(), "account_key.pem").is_empty());
 }

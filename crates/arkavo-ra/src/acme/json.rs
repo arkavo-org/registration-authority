@@ -190,10 +190,17 @@ pub(crate) fn contacts_from(object: &Map<String, Value>) -> Result<String, AcmeP
 
 fn validate_contact_uri(raw: &str) -> Result<(), AcmeProblem> {
     if raw.is_empty() || raw.len() > MAX_CONTACT_LEN || !raw.is_ascii() {
-        return Err(AcmeProblem::invalid_contact("invalid contact length or encoding"));
+        return Err(AcmeProblem::invalid_contact(
+            "invalid contact length or encoding",
+        ));
     }
-    if raw.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
-        return Err(AcmeProblem::invalid_contact("contact contains whitespace or control chars"));
+    if raw
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(AcmeProblem::invalid_contact(
+            "contact contains whitespace or control chars",
+        ));
     }
     let Some(prefix) = raw.get(..7) else {
         return Err(AcmeProblem::unsupported_contact());
@@ -212,7 +219,25 @@ fn validate_contact_uri(raw: &str) -> Result<(), AcmeProblem> {
         b.is_ascii_alphanumeric()
             || matches!(
                 b,
-                b'.' | b'_' | b'-' | b'+' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'/' | b'=' | b'?' | b'^' | b'`' | b'{' | b'|' | b'}' | b'~'
+                b'.' | b'_'
+                    | b'-'
+                    | b'+'
+                    | b'!'
+                    | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'/'
+                    | b'='
+                    | b'?'
+                    | b'^'
+                    | b'`'
+                    | b'{'
+                    | b'|'
+                    | b'}'
+                    | b'~'
             )
     }) {
         return Err(AcmeProblem::invalid_contact("invalid mailto local part"));

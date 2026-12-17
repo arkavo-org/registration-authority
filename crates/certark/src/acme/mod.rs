@@ -137,7 +137,11 @@ impl AcmeClient {
                 max_response: MAX_JSON,
             })
             .await?;
-        tracing::debug!(request = "directory", status = response.status.as_u16(), "ACME request");
+        tracing::debug!(
+            request = "directory",
+            status = response.status.as_u16(),
+            "ACME request"
+        );
         if response.status.as_u16() != 200 {
             return Err(Error::Protocol(format!(
                 "the directory request was answered with {}",
@@ -200,7 +204,14 @@ impl AcmeClient {
         let url = self.directory.new_account.clone();
         let payload = json!({ "onlyReturnExisting": true });
         let response = self
-            .post("newAccount (lookup)", key, &KeyId::Jwk, &url, Some(&payload), None)
+            .post(
+                "newAccount (lookup)",
+                key,
+                &KeyId::Jwk,
+                &url,
+                Some(&payload),
+                None,
+            )
             .await?;
         if response.status.as_u16() == 200 {
             require_valid_account(&response)?;
@@ -275,7 +286,9 @@ impl AcmeClient {
         account: &Account,
         url: &AcmeUrl,
     ) -> Result<(Order, Option<Duration>)> {
-        let response = self.post_as_get("order", account, url, None, MAX_JSON).await?;
+        let response = self
+            .post_as_get("order", account, url, None, MAX_JSON)
+            .await?;
         let response = self.success(response)?;
         Ok((parse_json(&response)?, retry_after(&response.headers)))
     }
@@ -469,7 +482,11 @@ impl AcmeClient {
                 })
                 .await?;
             self.nonce = nonce_from(&response.headers);
-            tracing::debug!(request = what, status = response.status.as_u16(), "ACME request");
+            tracing::debug!(
+                request = what,
+                status = response.status.as_u16(),
+                "ACME request"
+            );
             if response.status.is_redirection() {
                 return Err(Error::Protocol(format!(
                     "the server answered with a redirect ({}); certark does not follow redirects",
@@ -481,7 +498,11 @@ impl AcmeClient {
                 && problem_kind(&response).as_deref() == Some("badNonce")
             {
                 attempt += 1;
-                tracing::debug!(request = what, attempt, "the server refused the nonce; retrying");
+                tracing::debug!(
+                    request = what,
+                    attempt,
+                    "the server refused the nonce; retrying"
+                );
                 continue;
             }
             return Ok(response);
@@ -525,7 +546,9 @@ impl AcmeClient {
         Error::Acme {
             status: response.status.as_u16(),
             kind: error_kind(kind, &self.redactor),
-            detail: self.redactor.scrub(problem.detail.as_deref().unwrap_or("no detail")),
+            detail: self
+                .redactor
+                .scrub(problem.detail.as_deref().unwrap_or("no detail")),
         }
     }
 
@@ -535,10 +558,20 @@ impl AcmeClient {
         let Some(problem) = problem else {
             return "no reason given".into();
         };
-        let kind = problem.get("type").and_then(Value::as_str).unwrap_or("unknown");
+        let kind = problem
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
         let kind = kind.strip_prefix(ERROR_PREFIX).unwrap_or(kind);
-        let detail = problem.get("detail").and_then(Value::as_str).unwrap_or("no detail");
-        format!("{}: {}", self.redactor.scrub(kind), self.redactor.scrub(detail))
+        let detail = problem
+            .get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or("no detail");
+        format!(
+            "{}: {}",
+            self.redactor.scrub(kind),
+            self.redactor.scrub(detail)
+        )
     }
 
     fn location(&self, response: &HttpResponse) -> Result<AcmeUrl> {
@@ -661,9 +694,7 @@ fn nonce_from(headers: &HeaderMap) -> Option<String> {
     let value = headers.get("replay-nonce")?.to_str().ok()?;
     // The same decoder as for every other base64url value: no padding, and
     // no stray bits at the end.
-    let valid = !value.is_empty()
-        && value.len() <= 512
-        && URL_SAFE_NO_PAD.decode(value).is_ok();
+    let valid = !value.is_empty() && value.len() <= 512 && URL_SAFE_NO_PAD.decode(value).is_ok();
     valid.then(|| value.to_owned())
 }
 
@@ -773,7 +804,13 @@ mod tests {
             Some(Duration::ZERO),
             "a date in the past means now"
         );
-        for bad in ["", "soon", "-1", "Sun, 06 Nov 1994 08:49:37 PST", "06 Nov 1994"] {
+        for bad in [
+            "",
+            "soon",
+            "-1",
+            "Sun, 06 Nov 1994 08:49:37 PST",
+            "06 Nov 1994",
+        ] {
             assert_eq!(parse_retry_after(bad, now), None, "{bad}");
         }
     }

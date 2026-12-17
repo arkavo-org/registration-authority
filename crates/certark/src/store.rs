@@ -126,9 +126,8 @@ impl ConfigDir {
     /// Fails if a directory cannot be created or is not private.
     pub fn accounts(&self, server: &AcmeUrl) -> Result<AccountDir> {
         let accounts = self.private_subdir(&self.root, "accounts")?;
-        let issuer = arkavo_ca_api::keys::hex_lower(
-            digest(&SHA256, server.canonical().as_bytes()).as_ref(),
-        );
+        let issuer =
+            arkavo_ca_api::keys::hex_lower(digest(&SHA256, server.canonical().as_bytes()).as_ref());
         let dir = self.private_subdir(&accounts, &issuer)?;
         Ok(AccountDir {
             dir,
@@ -263,8 +262,12 @@ impl AccountSlot {
             &fsx::temporary_prefix(ACCOUNT_KEY_FILE),
             FileType::RegularFile,
         );
-        let Some(pem) =
-            fsx::read_private_file_at(&self.dir, ACCOUNT_KEY_FILE, MAX_KEY_FILE, "the account key")?
+        let Some(pem) = fsx::read_private_file_at(
+            &self.dir,
+            ACCOUNT_KEY_FILE,
+            MAX_KEY_FILE,
+            "the account key",
+        )?
         else {
             return Ok(None);
         };
@@ -410,7 +413,8 @@ impl Lineage {
         self.remove_leftovers()?;
         let name = format!(
             "{STAGING_PREFIX}{}",
-            fsx::random_suffix().map_err(|err| Error::io("cannot name a staging directory", err))?
+            fsx::random_suffix()
+                .map_err(|err| Error::io("cannot name a staging directory", err))?
         );
         rustix::fs::mkdirat(&self.archive, name.as_str(), Mode::RWXU)
             .map_err(|err| Error::io("cannot create a staging directory", err))?;
@@ -488,9 +492,12 @@ impl Lineage {
         let target = format!("../archive/{}/{}", self.name, published.version);
         rustix::fs::symlinkat(target.as_str(), &self.live, temporary.as_str())
             .map_err(|err| Error::io("cannot create the new live link", err))?;
-        if let Err(err) =
-            rustix::fs::renameat(&self.live, temporary.as_str(), &self.live, self.name.as_str())
-        {
+        if let Err(err) = rustix::fs::renameat(
+            &self.live,
+            temporary.as_str(),
+            &self.live,
+            self.name.as_str(),
+        ) {
             let _ = rustix::fs::unlinkat(&self.live, temporary.as_str(), AtFlags::empty());
             return Err(Error::io("cannot switch the live link", err));
         }
@@ -517,7 +524,8 @@ impl Lineage {
                     .map_err(|err| Error::io("cannot remove an old version", err))?;
             }
         }
-        fsx::sync_dir(&self.archive).map_err(|err| Error::io("cannot sync the archive directory", err))
+        fsx::sync_dir(&self.archive)
+            .map_err(|err| Error::io("cannot sync the archive directory", err))
     }
 
     /// Removes a published version that will not go live.
@@ -531,7 +539,8 @@ impl Lineage {
         }
         fsx::remove_flat_dir_at(&self.archive, published.version())
             .map_err(|err| Error::io("cannot remove the unused version", err))?;
-        fsx::sync_dir(&self.archive).map_err(|err| Error::io("cannot sync the archive directory", err))
+        fsx::sync_dir(&self.archive)
+            .map_err(|err| Error::io("cannot sync the archive directory", err))
     }
 }
 
