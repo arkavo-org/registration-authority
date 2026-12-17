@@ -149,7 +149,7 @@ certark certonly \
   --webroot -w /var/www/html -d www.example.com --agree-tos
 ```
 
-`certark` never prompts. A new account needs `--agree-tos`; without it `certark` prints the terms of service URL and exits with status 1. Every failure exits with status 1 and leaves the installed key and chain as they were.
+`certark` never prompts. A new account needs `--agree-tos`; without it `certark` prints the terms of service URL and exits with status 1. A failed run exits with status 1 (2 for a command line it cannot parse) and leaves the installed key and chain as they were.
 
 Run the same command again to renew: it reuses the account, creates a new key, and replaces the key and chain. `certark certificates` lists what is installed and when it expires. There is no `renew` command or timer yet.
 
