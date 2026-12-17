@@ -10,6 +10,7 @@
 
 mod error;
 pub mod http;
+pub mod keys;
 pub mod names;
 pub mod secret;
 pub mod tls;
