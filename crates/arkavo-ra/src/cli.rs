@@ -11,7 +11,9 @@ use clap::Parser;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::ca::{DEFAULT_CLIENT_KID, derive_ca_audience, validate_ca_audience, validate_client_kid};
+use crate::ca::{
+    DEFAULT_CLIENT_KID, derive_ca_audience, validate_ca_audience, validate_client_kid,
+};
 use crate::error::RaError;
 use crate::http01::IpCidr;
 use crate::serve::{DEFAULT_LANDMARK_RETRY_AFTER, MAX_LANDMARK_RETRY_AFTER};
@@ -286,11 +288,7 @@ impl ResolvedConfig {
             .require_dnssec_ad
             .or(file.require_dnssec_ad)
             .unwrap_or(false);
-        if require_dnssec_ad
-            && dns_resolver
-                .iter()
-                .any(|addr| !addr.ip().is_loopback())
-        {
+        if require_dnssec_ad && dns_resolver.iter().any(|addr| !addr.ip().is_loopback()) {
             return Err(RaError::Config(
                 "require_dnssec_ad requires loopback --dns-resolver addresses (plain UDP/TCP AD bit cannot be trusted over a remote network)".into(),
             ));

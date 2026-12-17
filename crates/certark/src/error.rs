@@ -43,7 +43,8 @@ pub enum Error {
     /// The downloaded certificate chain was refused.
     #[error("certificate: {0}")]
     Certificate(String),
-    /// The configuration directory is in a state certark will not touch.
+    /// The configuration directory or the webroot is in a state certark
+    /// will not touch.
     #[error("storage: {0}")]
     Store(String),
     /// A deadline passed.

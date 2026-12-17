@@ -163,9 +163,10 @@ const MAX_VALIDITY_WAIT: Duration = Duration::from_secs(6 * 60);
 
 async fn interrupted() {
     use tokio::signal::unix::{SignalKind, signal};
-    let (Ok(mut interrupt), Ok(mut terminate)) =
-        (signal(SignalKind::interrupt()), signal(SignalKind::terminate()))
-    else {
+    let (Ok(mut interrupt), Ok(mut terminate)) = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+    ) else {
         return std::future::pending().await;
     };
     tokio::select! {
@@ -199,7 +200,8 @@ async fn run(options: &CertonlyOptions, obtained: &AtomicBool) -> Result<Issued>
     check_same_lineage(&lineage, &cert_name, &server, &names)?;
 
     let redactor = Redactor::default();
-    let mut client = AcmeClient::connect(HttpClient::new(tls), server.clone(), redactor.clone()).await?;
+    let mut client =
+        AcmeClient::connect(HttpClient::new(tls), server.clone(), redactor.clone()).await?;
     let profile = resolve_profile(&client.directory().profiles, options.profile.as_deref())?;
     let key_type = resolve_key_type(&profile, options.key_type)?;
     tracing::info!(server = %server.canonical(), profile = %profile, key_type = key_type.as_str(), "requesting a certificate");
@@ -465,9 +467,10 @@ impl Pace {
     /// Waits before the next poll: what the server asked for, kept within
     /// the configured bounds, and never past the deadline.
     async fn wait(&self, retry_after: Option<Duration>, doing: &str) -> Result<()> {
-        let wait = retry_after
-            .unwrap_or(self.timing.default_poll)
-            .clamp(self.timing.min_poll, self.timing.max_poll.max(self.timing.min_poll));
+        let wait = retry_after.unwrap_or(self.timing.default_poll).clamp(
+            self.timing.min_poll,
+            self.timing.max_poll.max(self.timing.min_poll),
+        );
         if Instant::now() + wait >= self.deadline {
             return Err(Error::Timeout(format!("while {doing}")));
         }
@@ -531,7 +534,8 @@ async fn authorize(
                 ChallengeAnswer::Accepted => break,
                 ChallengeAnswer::RetryAfter(retry_after) => {
                     tracing::info!(name = %name, "the server could not validate yet; retrying");
-                    pace.wait(retry_after, "waiting for the server to validate").await?;
+                    pace.wait(retry_after, "waiting for the server to validate")
+                        .await?;
                 }
             }
         }
@@ -540,7 +544,8 @@ async fn authorize(
             match authorization.status.as_str() {
                 "valid" => break,
                 "pending" | "processing" => {
-                    pace.wait(retry_after, "waiting for the authorization").await?;
+                    pace.wait(retry_after, "waiting for the authorization")
+                        .await?;
                 }
                 _ => return Err(authorization_failed(client, &name, &authorization)),
             }
@@ -595,9 +600,10 @@ async fn finalize(
                     ));
                 }
                 attempts += 1;
-                let raw = order.finalize.as_deref().ok_or_else(|| {
-                    Error::Protocol("the order has no finalize URL".into())
-                })?;
+                let raw = order
+                    .finalize
+                    .as_deref()
+                    .ok_or_else(|| Error::Protocol("the order has no finalize URL".into()))?;
                 let finalize_url = client.check_url(raw)?;
                 tracing::info!("sending the certificate request");
                 match client.finalize(account, &finalize_url, csr).await {
@@ -612,7 +618,8 @@ async fn finalize(
                 }
             }
             "pending" | "processing" => {
-                pace.wait(retry_after, "waiting for the certificate").await?;
+                pace.wait(retry_after, "waiting for the certificate")
+                    .await?;
             }
             _ => {
                 return Err(Error::Protocol(format!(
@@ -642,7 +649,11 @@ mod tests {
 
     #[test]
     fn email_is_one_address() {
-        for good in ["ops@example.net", "mailto:ops@example.net", "a.b+c@sub.example.net"] {
+        for good in [
+            "ops@example.net",
+            "mailto:ops@example.net",
+            "a.b+c@sub.example.net",
+        ] {
             assert!(check_email(good).is_ok(), "{good}");
         }
         for bad in [

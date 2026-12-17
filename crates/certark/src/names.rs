@@ -49,7 +49,10 @@ fn normalize_dns(raw: &str) -> Option<String> {
         if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') {
             return None;
         }
-        if !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
             return None;
         }
         labels += 1;
@@ -96,8 +99,12 @@ mod tests {
 
     #[test]
     fn names_are_lowercased_and_deduplicated_in_order() -> Result<(), String> {
-        let names = normalize_names(&owned(&["B.Example.Test", "a.example.test", "b.example.test"]))
-            .map_err(|e| e.to_string())?;
+        let names = normalize_names(&owned(&[
+            "B.Example.Test",
+            "a.example.test",
+            "b.example.test",
+        ]))
+        .map_err(|e| e.to_string())?;
         assert_eq!(names, owned(&["b.example.test", "a.example.test"]));
         Ok(())
     }

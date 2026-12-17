@@ -138,11 +138,7 @@ impl Redactor {
         if secrets.overflow {
             return WITHHELD.to_owned();
         }
-        let clean = Zeroizing::new(
-            text.chars()
-                .filter(|c| !c.is_control())
-                .collect::<String>(),
-        );
+        let clean = Zeroizing::new(text.chars().filter(|c| !c.is_control()).collect::<String>());
         let mut rest = clean.as_str();
         let mut out = String::new();
         let mut shown = 0;
@@ -277,9 +273,17 @@ mod tests {
             redactor.add(secret);
         }
         let scrubbed = redactor.scrub(&"a".repeat(100_000));
-        assert_eq!(scrubbed.chars().count(), 400 + 1, "400 characters and the ellipsis");
+        assert_eq!(
+            scrubbed.chars().count(),
+            400 + 1,
+            "400 characters and the ellipsis"
+        );
         let exact = redactor.scrub(&format!("{}a", "x".repeat(399)));
-        assert_eq!(exact.chars().count(), 399 + 1, "a marker that does not fit is left out");
+        assert_eq!(
+            exact.chars().count(),
+            399 + 1,
+            "a marker that does not fit is left out"
+        );
         assert_eq!(redactor.scrub("xyz"), "xyz");
         assert_eq!(redactor.scrub("x-a-z"), "x-[redacted]-z");
         // A control character inside the text does not hide a secret.

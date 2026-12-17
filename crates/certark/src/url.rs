@@ -60,7 +60,11 @@ impl AcmeUrl {
             .path_and_query()
             .map_or("/", http::uri::PathAndQuery::as_str)
             .to_owned();
-        let target = if target.is_empty() { "/".to_owned() } else { target };
+        let target = if target.is_empty() {
+            "/".to_owned()
+        } else {
+            target
+        };
         Ok(Self {
             raw: raw.to_owned(),
             host,
@@ -143,7 +147,10 @@ mod tests {
     #[test]
     fn accepts_https_and_keeps_the_exact_string() {
         let url = AcmeUrl::parse("https://RA.Example.net:8444/acme/new-order?x=1").unwrap();
-        assert_eq!(url.as_str(), "https://RA.Example.net:8444/acme/new-order?x=1");
+        assert_eq!(
+            url.as_str(),
+            "https://RA.Example.net:8444/acme/new-order?x=1"
+        );
         assert_eq!(url.host(), "ra.example.net");
         assert_eq!(url.port(), 8444);
         assert_eq!(url.target(), "/acme/new-order?x=1");

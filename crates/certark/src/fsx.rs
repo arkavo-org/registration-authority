@@ -93,7 +93,7 @@ fn is_trusted(owner: u32, euid: u32) -> bool {
 /// Fails if a directory on the way belongs to another user or is writable
 /// by group or others, or if the path cannot be opened or created.
 pub(crate) fn create_trusted_dir(path: &Path, mode: u32, what: &str) -> Result<OwnedFd> {
-    walk_trusted(path, Some(mode), what)?
+    walk_trusted(path, Some(mode), false, what)?
         .ok_or_else(|| Error::Store(format!("{what} could not be created")))
 }
 
@@ -103,10 +103,85 @@ pub(crate) fn create_trusted_dir(path: &Path, mode: u32, what: &str) -> Result<O
 /// # Errors
 /// As [`create_trusted_dir`].
 pub(crate) fn find_trusted_dir(path: &Path, what: &str) -> Result<Option<OwnedFd>> {
-    walk_trusted(path, None, what)
+    walk_trusted(path, None, false, what)
 }
 
-fn walk_trusted(path: &Path, create: Option<u32>, what: &str) -> Result<Option<OwnedFd>> {
+/// Like [`find_trusted_dir`], but the last name may be a symlink too. It
+/// is followed under the same rule as every link before it: the link is
+/// read only in a directory that nobody but root and the running user can
+/// change.
+///
+/// # Errors
+/// As [`create_trusted_dir`].
+pub(crate) fn find_trusted_dir_through_links(path: &Path, what: &str) -> Result<Option<OwnedFd>> {
+    walk_trusted(path, None, true, what)
+}
+
+/// Requires that a name may be looked up or created in `dir` under the
+/// rule of [`create_trusted_dir`]: the directory belongs to root or to the
+/// running user and is not writable by group or others, or it is sticky.
+/// `Ok(true)` means it is sticky and shared, so only entries of root or of
+/// the running user may be used in it.
+///
+/// # Errors
+/// Fails if the directory belongs to another user or is writable by group
+/// or others without being sticky.
+pub(crate) fn check_trusted_dir(dir: &OwnedFd, what: &str) -> Result<bool> {
+    let stat =
+        rustix::fs::fstat(dir).map_err(|err| Error::io(format!("cannot inspect {what}"), err))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return Err(Error::Store(format!("{what} is not a directory")));
+    }
+    let euid = rustix::process::geteuid().as_raw();
+    match directory_rule(stat.st_uid, Mode::from_raw_mode(stat.st_mode), euid) {
+        Ok(sticky) => Ok(sticky),
+        Err(Refusal::ForeignDirectory) => {
+            Err(Error::Store(format!("{what} belongs to another user")))
+        }
+        Err(Refusal::Shared) => Err(Error::Store(format!(
+            "{what} is writable by group or others"
+        ))),
+    }
+}
+
+/// Opens the directory `name` in `dir`, creating it with `mode` if it is
+/// missing, under the rule of [`create_trusted_dir`]. `name` is never
+/// followed as a symlink. `parent` and `what` name `dir` and the directory
+/// opened in messages.
+///
+/// # Errors
+/// Fails if `dir` may not be used under the rule, if `name` is a symlink,
+/// or if `dir` is sticky and `name` belongs to another user.
+pub(crate) fn ensure_trusted_dir_at(
+    dir: &OwnedFd,
+    name: &str,
+    mode: u32,
+    parent: &str,
+    what: &str,
+) -> Result<OwnedFd> {
+    let entries_must_be_trusted = check_trusted_dir(dir, parent)?;
+    let opened = ensure_dir_at(dir, name, mode)
+        .map_err(|err| Error::io(format!("cannot open {what}"), err))?;
+    if entries_must_be_trusted {
+        // Checked on the descriptor: nobody else can replace an entry of
+        // root or of this user in a sticky directory.
+        let stat = rustix::fs::fstat(&opened)
+            .map_err(|err| Error::io(format!("cannot inspect {what}"), err))?;
+        if !is_trusted(stat.st_uid, rustix::process::geteuid().as_raw()) {
+            return Err(Error::Store(format!(
+                "{what} belongs to another user in a directory others can write to"
+            )));
+        }
+    }
+    Ok(opened)
+}
+
+fn walk_trusted(
+    path: &Path,
+    create: Option<u32>,
+    follow_last: bool,
+    what: &str,
+) -> Result<Option<OwnedFd>> {
     let failed = |action: &str, at: &Path, err: io::Error| {
         Error::io(format!("cannot {action} {} for {what}", at.display()), err)
     };
@@ -128,7 +203,8 @@ fn walk_trusted(path: &Path, create: Option<u32>, what: &str) -> Result<Option<O
         let name = name.to_str().ok_or_else(not_utf8)?;
 
         // First the directory: may a name be looked up here at all?
-        let here = rustix::fs::fstat(&current).map_err(|err| failed("inspect", &walked, err.into()))?;
+        let here =
+            rustix::fs::fstat(&current).map_err(|err| failed("inspect", &walked, err.into()))?;
         let entries_must_be_trusted =
             match directory_rule(here.st_uid, Mode::from_raw_mode(here.st_mode), euid) {
                 Ok(sticky) => sticky,
@@ -153,7 +229,8 @@ fn walk_trusted(path: &Path, create: Option<u32>, what: &str) -> Result<Option<O
             Err(rustix::io::Errno::NOENT) => {
                 // Nothing is created on the way to a `..`: that path names
                 // a directory that should be there already.
-                let Some(mode) = create.filter(|_| pending.iter().all(|later| later != "..")) else {
+                let Some(mode) = create.filter(|_| pending.iter().all(|later| later != ".."))
+                else {
                     return if create.is_some() {
                         Err(failed("open", &at, io::ErrorKind::NotFound.into()))
                     } else {
@@ -193,7 +270,7 @@ fn walk_trusted(path: &Path, create: Option<u32>, what: &str) -> Result<Option<O
                     walked = at;
                 }
             }
-            FileType::Symlink if last => {
+            FileType::Symlink if last && !follow_last => {
                 return Err(Error::Store(format!("{what} is a symlink")));
             }
             FileType::Symlink => {
@@ -221,8 +298,13 @@ fn walk_trusted(path: &Path, create: Option<u32>, what: &str) -> Result<Option<O
         }
     }
     // The walk may hold the directory without the right to read it.
-    let opened = rustix::fs::openat(&current, ".", DIR_FLAGS.union(OFlags::NOFOLLOW), Mode::empty())
-        .map_err(|err| failed("open", &walked, err.into()))?;
+    let opened = rustix::fs::openat(
+        &current,
+        ".",
+        DIR_FLAGS.union(OFlags::NOFOLLOW),
+        Mode::empty(),
+    )
+    .map_err(|err| failed("open", &walked, err.into()))?;
     Ok(Some(opened))
 }
 
@@ -278,7 +360,8 @@ pub(crate) fn ensure_dir_at(dir: &OwnedFd, name: &str, mode: u32) -> io::Result<
 /// Requires `fd` to be a directory owned by the effective user and not
 /// writable by group or others.
 pub(crate) fn check_private_dir(fd: &OwnedFd, what: &str) -> Result<()> {
-    let stat = rustix::fs::fstat(fd).map_err(|err| Error::io(format!("cannot inspect {what}"), err))?;
+    let stat =
+        rustix::fs::fstat(fd).map_err(|err| Error::io(format!("cannot inspect {what}"), err))?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
         return Err(Error::Store(format!("{what} is not a directory")));
     }
@@ -316,7 +399,12 @@ pub(crate) fn create_file_at(dir: &OwnedFd, name: &str, mode: u32) -> io::Result
 }
 
 /// Creates a new file, writes `bytes` and syncs it.
-pub(crate) fn write_new_file_at(dir: &OwnedFd, name: &str, mode: u32, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_new_file_at(
+    dir: &OwnedFd,
+    name: &str,
+    mode: u32,
+    bytes: &[u8],
+) -> io::Result<()> {
     let mut file = create_file_at(dir, name, mode)?;
     file.write_all(bytes)?;
     file.sync_all()
@@ -343,7 +431,13 @@ pub(crate) fn create_complete_file_at(
         .write_all(bytes)
         .and_then(|()| file.sync_all())
         .and_then(|()| {
-            Ok(rustix::fs::linkat(dir, temporary.as_str(), dir, name, AtFlags::empty())?)
+            Ok(rustix::fs::linkat(
+                dir,
+                temporary.as_str(),
+                dir,
+                name,
+                AtFlags::empty(),
+            )?)
         });
     let removed = match rustix::fs::unlinkat(dir, temporary.as_str(), AtFlags::empty()) {
         Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
@@ -364,7 +458,10 @@ pub(crate) fn temporary_prefix(name: &str) -> String {
 /// Nothing else is ever treated as a leftover of an earlier run.
 pub(crate) fn is_temporary_name(name: &str, prefix: &str) -> bool {
     name.strip_prefix(prefix).is_some_and(|suffix| {
-        suffix.len() == 16 && suffix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        suffix.len() == 16
+            && suffix
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     })
 }
 
@@ -380,7 +477,12 @@ pub(crate) fn remove_leftovers(dir: &OwnedFd, prefix: &str, kind: FileType) -> i
 }
 
 /// Replaces `name` with a synced temporary file through one rename.
-pub(crate) fn replace_file_at(dir: &OwnedFd, name: &str, mode: u32, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn replace_file_at(
+    dir: &OwnedFd,
+    name: &str,
+    mode: u32,
+    bytes: &[u8],
+) -> io::Result<()> {
     let temporary = format!(".{name}.tmp-{}", random_suffix()?);
     write_new_file_at(dir, &temporary, mode, bytes)?;
     if let Err(err) = rustix::fs::renameat(dir, temporary.as_str(), dir, name) {
@@ -412,7 +514,8 @@ pub(crate) fn read_private_file_at(
         }
         Err(err) => return Err(Error::io(format!("cannot open {what}"), err)),
     };
-    let stat = rustix::fs::fstat(&fd).map_err(|err| Error::io(format!("cannot inspect {what}"), err))?;
+    let stat =
+        rustix::fs::fstat(&fd).map_err(|err| Error::io(format!("cannot inspect {what}"), err))?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
         return Err(Error::Store(format!("{what} is not a regular file")));
     }
@@ -534,7 +637,11 @@ mod tests {
         }
         // Another user's directory: never, whatever its mode.
         for mode in [0o700, 0o755, 0o777, 0o1777] {
-            assert_eq!(rule(OTHER, mode), Err(Refusal::ForeignDirectory), "{mode:o}");
+            assert_eq!(
+                rule(OTHER, mode),
+                Err(Refusal::ForeignDirectory),
+                "{mode:o}"
+            );
         }
 
         // In a sticky directory, an entry of root or of this user is used

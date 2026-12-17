@@ -33,11 +33,21 @@ fn assert_pair_matches(live: &Path) {
 }
 
 fn assert_nothing_installed(config: &Path) {
-    assert!(find_files(config, KEY_FILE).is_empty(), "a private key was left behind");
-    assert!(find_files(config, CHAIN_FILE).is_empty(), "a chain was left behind");
+    assert!(
+        find_files(config, KEY_FILE).is_empty(),
+        "a private key was left behind"
+    );
+    assert!(
+        find_files(config, CHAIN_FILE).is_empty(),
+        "a chain was left behind"
+    );
     let live = config.join("live");
     if live.exists() {
-        assert_eq!(std::fs::read_dir(live).unwrap().count(), 0, "live/ has an entry");
+        assert_eq!(
+            std::fs::read_dir(live).unwrap().count(),
+            0,
+            "live/ has an entry"
+        );
     }
 }
 
@@ -66,14 +76,23 @@ async fn standalone_run_installs_a_matching_pair() {
     assert_eq!(mode_of(&config.join("archive")), 0o700);
     assert_eq!(mode_of(&config.join("accounts")), 0o700);
     assert_eq!(mode_of(&std::fs::canonicalize(&live).unwrap()), 0o700);
-    assert_eq!(mode_of(&std::fs::canonicalize(live.join(KEY_FILE)).unwrap()), 0o600);
-    assert_eq!(mode_of(&std::fs::canonicalize(live.join(CHAIN_FILE)).unwrap()), 0o644);
+    assert_eq!(
+        mode_of(&std::fs::canonicalize(live.join(KEY_FILE)).unwrap()),
+        0o600
+    );
+    assert_eq!(
+        mode_of(&std::fs::canonicalize(live.join(CHAIN_FILE)).unwrap()),
+        0o644
+    );
     let account_keys = find_files(&config.join("accounts"), "account_key.pem");
     let account_records = find_files(&config.join("accounts"), "account.json");
     assert_eq!((account_keys.len(), account_records.len()), (1, 1));
     assert_eq!(mode_of(&account_keys[0]), 0o600);
     assert_eq!(mode_of(&account_records[0]), 0o600);
-    assert!(account_keys[0].parent().unwrap().ends_with("es256"), "ES256 is the default");
+    assert!(
+        account_keys[0].parent().unwrap().ends_with("es256"),
+        "ES256 is the default"
+    );
 
     // The subscriber key is PKCS#8 in the RFC 9881 seed form: a
     // context-specific [0] holding 32 bytes.
@@ -102,7 +121,10 @@ async fn standalone_run_installs_a_matching_pair() {
     let issues = ra.ca.issues();
     assert_eq!(issues.len(), 1);
     assert_eq!(issues[0].identifiers[0].value, NAME);
-    assert!(ra.ca.status_polls() > 7, "the order was polled while processing");
+    assert!(
+        ra.ca.status_polls() > 7,
+        "the order was polled while processing"
+    );
 
     // `certificates` reads the expiry from the installed certificate.
     let listed = certark::certificates(&config, None).unwrap();
@@ -112,9 +134,15 @@ async fn standalone_run_installs_a_matching_pair() {
     assert_eq!(listed[0].not_after, Some(leaf.not_after));
     assert_eq!(listed[0].profile.as_deref(), Some("mtc"));
     let text = certark::render_certificates(&listed, SystemTime::now());
-    assert!(text.contains("Certificate Name: svc.example.test"), "{text}");
+    assert!(
+        text.contains("Certificate Name: svc.example.test"),
+        "{text}"
+    );
     assert!(text.contains("(VALID: 6 days)"), "{text}");
-    assert!(text.contains(&format!("Private Key Path: {}", live.join(KEY_FILE).display())));
+    assert!(text.contains(&format!(
+        "Private Key Path: {}",
+        live.join(KEY_FILE).display()
+    )));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -135,8 +163,14 @@ async fn running_again_reuses_the_account_and_replaces_the_pair() {
     let key_one = std::fs::read(live.join(KEY_FILE)).unwrap();
 
     let second = certonly(&options).await.unwrap();
-    assert_eq!((first.version.as_str(), second.version.as_str()), ("0001", "0002"));
-    assert_eq!(find_files(&config.join("accounts"), "account_key.pem"), account_key);
+    assert_eq!(
+        (first.version.as_str(), second.version.as_str()),
+        ("0001", "0002")
+    );
+    assert_eq!(
+        find_files(&config.join("accounts"), "account_key.pem"),
+        account_key
+    );
     assert_eq!(std::fs::read(&account_key[0]).unwrap(), account_key_before);
     assert_eq!(std::fs::read(&account_record[0]).unwrap(), account_before);
     let key_two = std::fs::read(live.join(KEY_FILE)).unwrap();
@@ -146,15 +180,25 @@ async fn running_again_reuses_the_account_and_replaces_the_pair() {
         std::fs::read_link(&live).unwrap(),
         Path::new("../archive").join(NAME).join("0002")
     );
-    assert!(archive.join("0001").is_dir(), "the previous version is kept");
+    assert!(
+        archive.join("0001").is_dir(),
+        "the previous version is kept"
+    );
 
     let third = certonly(&options).await.unwrap();
     assert_eq!(third.version, "0003");
     assert_pair_matches(&live);
-    assert!(!archive.join("0001").exists(), "the oldest version is removed");
+    assert!(
+        !archive.join("0001").exists(),
+        "the oldest version is removed"
+    );
     assert!(archive.join("0002").is_dir());
     assert!(archive.join("0003").is_dir());
-    assert_eq!(find_files(&config, KEY_FILE).len(), 2, "two private keys at most");
+    assert_eq!(
+        find_files(&config, KEY_FILE).len(),
+        2,
+        "two private keys at most"
+    );
     assert_eq!(ra.ca.issues().len(), 3);
 }
 
@@ -192,15 +236,25 @@ async fn two_names_in_one_certificate() {
 
     let issued = certonly(&options).await.unwrap();
 
-    assert_eq!(issued.cert_name, "a.example.test", "the first name names the certificate");
+    assert_eq!(
+        issued.cert_name, "a.example.test",
+        "the first name names the certificate"
+    );
     let live = config.path().join("live/a.example.test");
     let leaf = leaf_of(&live);
-    assert_eq!(leaf.names.iter().map(String::as_str).collect::<Vec<_>>(), names);
+    assert_eq!(
+        leaf.names.iter().map(String::as_str).collect::<Vec<_>>(),
+        names
+    );
     assert_pair_matches(&live);
     let key_pem = std::fs::read_to_string(live.join(KEY_FILE)).unwrap();
     let (choice, length, algorithm) = pkcs8_private_key_form(&key_pem);
     assert_eq!((choice, length), (0x80, 32));
-    assert_eq!(algorithm.to_string(), "2.16.840.1.101.3.4.3.19", "ML-DSA-87");
+    assert_eq!(
+        algorithm.to_string(),
+        "2.16.840.1.101.3.4.3.19",
+        "ML-DSA-87"
+    );
     assert_eq!(ra.http01.tokens().len(), 2, "one challenge per name");
 }
 
@@ -225,10 +279,19 @@ async fn ml_dsa_account_keys_work_where_the_server_requires_them() {
         assert_pair_matches(&live);
         let account_keys = find_files(&config.path().join("accounts"), "account_key.pem");
         assert_eq!(account_keys.len(), 1);
-        assert!(account_keys[0].parent().unwrap().ends_with(key_type.as_str()));
+        assert!(
+            account_keys[0]
+                .parent()
+                .unwrap()
+                .ends_with(key_type.as_str())
+        );
         let account_pem = std::fs::read_to_string(&account_keys[0]).unwrap();
         let (choice, length, _) = pkcs8_private_key_form(&account_pem);
-        assert_eq!((choice, length), (0x80, 32), "the account key is in seed form too");
+        assert_eq!(
+            (choice, length),
+            (0x80, 32),
+            "the account key is in seed form too"
+        );
         let account = MlDsaKey::from_pkcs8_der(level, &private_key_der(&account_pem)).unwrap();
         assert_ne!(
             account.public_key().spki_der(),
@@ -240,15 +303,23 @@ async fn ml_dsa_account_keys_work_where_the_server_requires_them() {
         options.account_key_type = None;
         let again = certonly(&options).await.unwrap();
         assert_eq!(again.version, "0002");
-        assert_eq!(find_files(&config.path().join("accounts"), "account_key.pem"), account_keys);
+        assert_eq!(
+            find_files(&config.path().join("accounts"), "account_key.pem"),
+            account_keys
+        );
     }
 
     // The default ES256 key is refused there, and the error says why.
     let config = tempfile::tempdir().unwrap();
-    let err = certonly(&ra.options(config.path(), &[NAME])).await.unwrap_err();
+    let err = certonly(&ra.options(config.path(), &[NAME]))
+        .await
+        .unwrap_err();
     assert_eq!(err.acme_kind(), Some("badSignatureAlgorithm"), "{err}");
     assert_nothing_installed(config.path());
-    assert!(find_files(config.path(), "account.json").is_empty(), "no account was recorded");
+    assert!(
+        find_files(config.path(), "account.json").is_empty(),
+        "no account was recorded"
+    );
 
     // The refused key stays on disk without a record. After a run with an
     // ML-DSA key in the same directory, a run without the flag uses the
@@ -276,7 +347,11 @@ async fn refusals_happen_before_an_account_or_order_exists() {
     options.profile = Some("mtcshortlived".into());
     let err = certonly(&options).await.unwrap_err();
     assert!(matches!(err, Error::Usage(_)), "{err}");
-    assert!(err.to_string().contains("does not advertise profile `mtcshortlived`"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("does not advertise profile `mtcshortlived`"),
+        "{err}"
+    );
     assert!(err.to_string().contains("advertised: mtc"), "{err}");
     assert!(find_files(config.path(), "account_key.pem").is_empty());
 
@@ -286,9 +361,18 @@ async fn refusals_happen_before_an_account_or_order_exists() {
     let err = certonly(&options).await.unwrap_err();
     assert!(matches!(err, Error::Usage(_)), "{err}");
     assert!(err.to_string().contains("--agree-tos"), "{err}");
-    assert!(err.to_string().contains("https://"), "the terms URL is shown: {err}");
-    assert!(find_files(config.path(), "account_key.pem").is_empty(), "no account key");
-    assert!(find_files(config.path(), "account.json").is_empty(), "no account");
+    assert!(
+        err.to_string().contains("https://"),
+        "the terms URL is shown: {err}"
+    );
+    assert!(
+        find_files(config.path(), "account_key.pem").is_empty(),
+        "no account key"
+    );
+    assert!(
+        find_files(config.path(), "account.json").is_empty(),
+        "no account"
+    );
     assert_nothing_installed(config.path());
     assert!(ra.http01.tokens().is_empty());
     assert!(ra.ca.issues().is_empty());
@@ -319,7 +403,9 @@ async fn an_unacceptable_chain_installs_nothing() {
         setup.ca_mode = mode;
         let ra = Ra::start(setup).await;
         let config = tempfile::tempdir().unwrap();
-        let err = certonly(&ra.options(config.path(), &[NAME])).await.unwrap_err();
+        let err = certonly(&ra.options(config.path(), &[NAME]))
+            .await
+            .unwrap_err();
         assert!(matches!(err, Error::Certificate(_)), "{mode:?}: {err}");
         assert!(err.to_string().contains(expected), "{mode:?}: {err}");
         assert_nothing_installed(config.path());
@@ -333,7 +419,9 @@ async fn a_ca_refusal_fails_without_installing() {
     setup.ca_mode = CaMode::Reject;
     let ra = Ra::start(setup).await;
     let config = tempfile::tempdir().unwrap();
-    let err = certonly(&ra.options(config.path(), &[NAME])).await.unwrap_err();
+    let err = certonly(&ra.options(config.path(), &[NAME]))
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("invalid"), "{err}");
     assert_nothing_installed(config.path());
 }
@@ -354,7 +442,10 @@ async fn a_failed_challenge_is_reported_without_the_token() {
     let tokens = ra.http01.tokens();
     assert!(!tokens.is_empty(), "the server tried to validate");
     for token in tokens {
-        assert!(!text.contains(&token), "the error shows a challenge token: {text}");
+        assert!(
+            !text.contains(&token),
+            "the error shows a challenge token: {text}"
+        );
     }
     assert!(text.contains(NAME), "{text}");
     assert_nothing_installed(config.path());
@@ -378,7 +469,11 @@ async fn a_certificate_is_not_installed_before_it_is_valid() {
         let started = std::time::Instant::now();
         while started.elapsed() < Duration::from_secs(30) {
             if watched.join(CHAIN_FILE).exists() {
-                return Some(SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap());
+                return Some(
+                    SystemTime::now()
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .unwrap(),
+                );
             }
             std::thread::sleep(Duration::from_millis(5));
         }

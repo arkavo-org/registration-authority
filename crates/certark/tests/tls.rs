@@ -16,7 +16,9 @@ const BODY: &str = "{\"ok\":true}";
 
 fn roots(pki: &Pki) -> RootCertStore {
     let mut roots = RootCertStore::empty();
-    roots.add(CertificateDer::from(pki.root_der.clone())).unwrap();
+    roots
+        .add(CertificateDer::from(pki.root_der.clone()))
+        .unwrap();
     roots
 }
 
@@ -33,12 +35,16 @@ async fn ca_root_selects_post_quantum_only_tls() {
     let pki = Pki::post_quantum();
     let server = HttpsServer::start(pki.pq_server_config(), BODY.into()).await;
     let client = HttpClient::new(certark::tls::pq_config(&pki.write_root(scratch.path())).unwrap());
-    assert_eq!(get(&client, &server).await.unwrap(), (200, BODY.as_bytes().to_vec()));
+    assert_eq!(
+        get(&client, &server).await.unwrap(),
+        (200, BODY.as_bytes().to_vec())
+    );
 
     // Another root: refused.
     let other = Pki::post_quantum();
     let other_dir = tempfile::tempdir().unwrap();
-    let stranger = HttpClient::new(certark::tls::pq_config(&other.write_root(other_dir.path())).unwrap());
+    let stranger =
+        HttpClient::new(certark::tls::pq_config(&other.write_root(other_dir.path())).unwrap());
     let err = get(&stranger, &server).await.unwrap_err();
     assert!(matches!(err, Error::Tls(_)), "{err}");
 
@@ -47,7 +53,8 @@ async fn ca_root_selects_post_quantum_only_tls() {
     let mixed = Pki::post_quantum_root_classical_leaf();
     let server = HttpsServer::start(mixed.default_server_config(), BODY.into()).await;
     let mixed_dir = tempfile::tempdir().unwrap();
-    let client = HttpClient::new(certark::tls::pq_config(&mixed.write_root(mixed_dir.path())).unwrap());
+    let client =
+        HttpClient::new(certark::tls::pq_config(&mixed.write_root(mixed_dir.path())).unwrap());
     let err = get(&client, &server).await.unwrap_err();
     assert!(matches!(err, Error::Tls(_)), "{err}");
 
@@ -63,13 +70,16 @@ async fn the_public_configuration_talks_to_classical_and_post_quantum_servers() 
     // A classical chain, as Let's Encrypt serves today.
     let classical = Pki::classical();
     let server = HttpsServer::start(classical.default_server_config(), BODY.into()).await;
-    let client = HttpClient::new(certark::tls::public_config_with_roots(roots(&classical)).unwrap());
-    assert_eq!(get(&client, &server).await.unwrap(), (200, BODY.as_bytes().to_vec()));
+    let client =
+        HttpClient::new(certark::tls::public_config_with_roots(roots(&classical)).unwrap());
+    assert_eq!(
+        get(&client, &server).await.unwrap(),
+        (200, BODY.as_bytes().to_vec())
+    );
 
     // An untrusted chain: refused.
-    let stranger = HttpClient::new(
-        certark::tls::public_config_with_roots(roots(&Pki::classical())).unwrap(),
-    );
+    let stranger =
+        HttpClient::new(certark::tls::public_config_with_roots(roots(&Pki::classical())).unwrap());
     let err = get(&stranger, &server).await.unwrap_err();
     assert!(matches!(err, Error::Tls(_)), "{err}");
 

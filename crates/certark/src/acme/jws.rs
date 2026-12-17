@@ -65,11 +65,23 @@ mod tests {
 
     fn decode(body: &[u8]) -> (Value, Value, String) {
         let outer: Value = serde_json::from_slice(body).unwrap();
-        let members: BTreeSet<&str> = outer.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(members, BTreeSet::from(["payload", "protected", "signature"]));
+        let members: BTreeSet<&str> = outer
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            members,
+            BTreeSet::from(["payload", "protected", "signature"])
+        );
         let protected_b64 = outer["protected"].as_str().unwrap();
         let payload_b64 = outer["payload"].as_str().unwrap().to_owned();
-        for part in [protected_b64, &payload_b64, outer["signature"].as_str().unwrap()] {
+        for part in [
+            protected_b64,
+            &payload_b64,
+            outer["signature"].as_str().unwrap(),
+        ] {
             assert!(!part.contains('='), "base64url must be unpadded");
         }
         let protected: Value =
@@ -90,8 +102,12 @@ mod tests {
             )
             .unwrap();
             let (_, protected, payload) = decode(&body);
-            let members: BTreeSet<&str> =
-                protected.as_object().unwrap().keys().map(String::as_str).collect();
+            let members: BTreeSet<&str> = protected
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
             assert_eq!(members, BTreeSet::from(["alg", "jwk", "nonce", "url"]));
             assert_eq!(protected["alg"], key.alg());
             assert_eq!(protected["jwk"], key.jwk());
@@ -106,13 +122,21 @@ mod tests {
     fn post_as_get_signs_the_empty_payload_with_kid() {
         let key = AccountKey::generate(AccountKeyType::Es256).unwrap();
         let kid = "https://ra.example.test/acme/acct/1";
-        let body = sign(&key, &KeyId::Kid(kid), "n", "https://ra.example.test/acme/order/1", None)
-            .unwrap();
+        let body = sign(
+            &key,
+            &KeyId::Kid(kid),
+            "n",
+            "https://ra.example.test/acme/order/1",
+            None,
+        )
+        .unwrap();
         let (outer, protected, payload) = decode(&body);
         assert_eq!(payload, "");
         assert_eq!(protected["kid"], kid);
         assert!(protected.get("jwk").is_none());
-        let signature = URL_SAFE_NO_PAD.decode(outer["signature"].as_str().unwrap()).unwrap();
+        let signature = URL_SAFE_NO_PAD
+            .decode(outer["signature"].as_str().unwrap())
+            .unwrap();
         assert_eq!(signature.len(), 64);
     }
 

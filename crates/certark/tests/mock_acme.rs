@@ -262,7 +262,11 @@ impl Mock {
                 .unwrap()
         };
         let json_reply = |status: StatusCode, body: &Value| {
-            reply(status, "application/json", serde_json::to_vec(body).unwrap())
+            reply(
+                status,
+                "application/json",
+                serde_json::to_vec(body).unwrap(),
+            )
         };
         let problem = |status: StatusCode, kind: &str, detail: &str| {
             reply(
@@ -287,13 +291,21 @@ impl Mock {
         if parts.method == Method::GET && path == "/directory" {
             let mut meta = serde_json::Map::new();
             if !state.script.no_terms {
-                meta.insert("termsOfService".into(), json!("https://ra.example.test/terms.pdf"));
+                meta.insert(
+                    "termsOfService".into(),
+                    json!("https://ra.example.test/terms.pdf"),
+                );
             }
             let profiles: serde_json::Map<String, Value> = state
                 .script
                 .profiles
                 .iter()
-                .map(|name| ((*name).to_owned(), json!(format!("https://ra.example.test/{name}"))))
+                .map(|name| {
+                    (
+                        (*name).to_owned(),
+                        json!(format!("https://ra.example.test/{name}")),
+                    )
+                })
                 .collect();
             meta.insert("profiles".into(), Value::Object(profiles));
             return json_reply(
@@ -316,7 +328,11 @@ impl Mock {
 
         // A signed request. The signature is not checked here.
         let jws: Value = serde_json::from_slice(body).unwrap();
-        let decode = |member: &str| URL_SAFE_NO_PAD.decode(jws[member].as_str().unwrap()).unwrap();
+        let decode = |member: &str| {
+            URL_SAFE_NO_PAD
+                .decode(jws[member].as_str().unwrap())
+                .unwrap()
+        };
         let protected: Value = serde_json::from_slice(&decode("protected")).unwrap();
         let payload_bytes = decode("payload");
         let payload: Option<Value> = if payload_bytes.is_empty() {
@@ -354,13 +370,19 @@ impl Mock {
                 if lookup && !state.script.account_exists {
                     return problem(StatusCode::BAD_REQUEST, "accountDoesNotExist", "no account");
                 }
-                let status = if lookup { StatusCode::OK } else { StatusCode::CREATED };
+                let status = if lookup {
+                    StatusCode::OK
+                } else {
+                    StatusCode::CREATED
+                };
                 let account_status = match (lookup, state.script.account_status) {
                     (true, Some(status)) => status,
                     _ => "valid",
                 };
                 let mut response = json_reply(status, &json!({"status": account_status}));
-                response.headers_mut().insert("Location", account_url.parse().unwrap());
+                response
+                    .headers_mut()
+                    .insert("Location", account_url.parse().unwrap());
                 response
             }
             "/new-order" => {
@@ -387,7 +409,9 @@ impl Mock {
                 let order_url = self.url(&state, "order", "/order/1");
                 let mut response = json_reply(StatusCode::CREATED, &self.order(&state, false));
                 state.orders_sent += 1;
-                response.headers_mut().insert("Location", order_url.parse().unwrap());
+                response
+                    .headers_mut()
+                    .insert("Location", order_url.parse().unwrap());
                 response
             }
             "/order/1" => {
@@ -403,7 +427,9 @@ impl Mock {
                     } else {
                         "0".to_owned()
                     };
-                    response.headers_mut().insert("Retry-After", value.parse().unwrap());
+                    response
+                        .headers_mut()
+                        .insert("Retry-After", value.parse().unwrap());
                 }
                 response
             }
@@ -411,7 +437,11 @@ impl Mock {
                 let csr = payload.unwrap()["csr"].as_str().unwrap().to_owned();
                 if state.script.finalize_failures > 0 {
                     state.script.finalize_failures -= 1;
-                    return problem(StatusCode::INTERNAL_SERVER_ERROR, "serverInternal", "try again");
+                    return problem(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "serverInternal",
+                        "try again",
+                    );
                 }
                 if state.script.finalize_not_ready > 0 {
                     state.script.finalize_not_ready -= 1;
@@ -423,20 +453,16 @@ impl Mock {
             }
             "/cert/1" => {
                 let spki = csr_spki(state.csr.as_ref().unwrap());
-                reply(
-                    StatusCode::OK,
-                    "application/pem-certificate-chain",
-                    {
-                        let mut spec = CertSpec::mtc(&spki, &state.names);
-                        if state.script.starts_in > 0 {
-                            spec.not_before = common::unix_now() + state.script.starts_in;
-                        }
-                        if let Some(valid_for) = state.script.valid_for {
-                            spec.not_after = spec.not_before + valid_for;
-                        }
-                        spec.pem().into_bytes()
-                    },
-                )
+                reply(StatusCode::OK, "application/pem-certificate-chain", {
+                    let mut spec = CertSpec::mtc(&spki, &state.names);
+                    if state.script.starts_in > 0 {
+                        spec.not_before = common::unix_now() + state.script.starts_in;
+                    }
+                    if let Some(valid_for) = state.script.valid_for {
+                        spec.not_after = spec.not_before + valid_for;
+                    }
+                    spec.pem().into_bytes()
+                })
             }
             _ => {
                 let index = |prefix: &str| -> Option<usize> {
@@ -452,11 +478,16 @@ impl Mock {
                     state.script.challenge_unavailable -= 1;
                     let mut response =
                         problem(StatusCode::SERVICE_UNAVAILABLE, "serverInternal", "busy");
-                    response.headers_mut().insert("Retry-After", "0".parse().unwrap());
+                    response
+                        .headers_mut()
+                        .insert("Retry-After", "0".parse().unwrap());
                     return response;
                 }
                 // The response must already be in place.
-                let file = self.webroot.join(".well-known/acme-challenge").join(token(index));
+                let file = self
+                    .webroot
+                    .join(".well-known/acme-challenge")
+                    .join(token(index));
                 let served = std::fs::read_to_string(&file).unwrap_or_default();
                 state.key_authorizations.push(served.clone());
                 if state.script.challenge_refused_with_secrets {
@@ -476,7 +507,10 @@ impl Mock {
                 } else {
                     state.valid[index] = true;
                 }
-                json_reply(StatusCode::OK, &self.authorization(&state, index)["challenges"][1])
+                json_reply(
+                    StatusCode::OK,
+                    &self.authorization(&state, index)["challenges"][1],
+                )
             }
         }
     }
@@ -589,7 +623,10 @@ impl Run {
     }
 
     fn posts_to(&self, path: &str) -> Vec<Recorded> {
-        self.requests().into_iter().filter(|request| request.path == path).collect()
+        self.requests()
+            .into_iter()
+            .filter(|request| request.path == path)
+            .collect()
     }
 
     fn challenge_files(&self) -> usize {
@@ -599,8 +636,14 @@ impl Run {
     }
 
     fn assert_nothing_installed(&self) {
-        assert!(find_files(self.config.path(), KEY_FILE).is_empty(), "a key was left");
-        assert!(find_files(self.config.path(), CHAIN_FILE).is_empty(), "a chain was left");
+        assert!(
+            find_files(self.config.path(), KEY_FILE).is_empty(),
+            "a key was left"
+        );
+        assert!(
+            find_files(self.config.path(), CHAIN_FILE).is_empty(),
+            "a chain was left"
+        );
         assert_eq!(self.challenge_files(), 0, "a challenge file was left");
     }
 }
@@ -630,7 +673,10 @@ async fn requests_follow_rfc_8555() {
     let mut nonces = HashSet::new();
     for request in &requests {
         assert_eq!(request.method, Method::POST);
-        assert_eq!(request.content_type.as_deref(), Some("application/jose+json"));
+        assert_eq!(
+            request.content_type.as_deref(),
+            Some("application/jose+json")
+        );
         assert_eq!(
             request.user_agent.as_deref(),
             Some(concat!("certark/", env!("CARGO_PKG_VERSION")))
@@ -641,7 +687,10 @@ async fn requests_follow_rfc_8555() {
             json!(format!("{}{}", run.mock.base, request.path)),
             "the protected url is the request URL"
         );
-        assert!(nonces.insert(request.protected["nonce"].as_str().unwrap().to_owned()), "a nonce was reused");
+        assert!(
+            nonces.insert(request.protected["nonce"].as_str().unwrap().to_owned()),
+            "a nonce was reused"
+        );
         if request.path == "/new-acct" {
             assert!(request.protected.get("kid").is_none());
             assert_eq!(request.protected["jwk"]["kty"], "EC");
@@ -689,27 +738,35 @@ async fn requests_follow_rfc_8555() {
         run.posts_to("/cert/1")[0].accept.as_deref(),
         Some("application/pem-certificate-chain")
     );
-    assert!(run.posts_to("/order/1").len() >= 3, "the order was polled while processing");
+    assert!(
+        run.posts_to("/order/1").len() >= 3,
+        "the order was polled while processing"
+    );
 
     // Each response was in place before the server was told to look, was
     // exactly the key authorization, and is gone now.
-    let key_pem = std::fs::read_to_string(
-        find_files(run.config.path(), "account_key.pem").remove(0),
-    )
-    .unwrap();
+    let key_pem =
+        std::fs::read_to_string(find_files(run.config.path(), "account_key.pem").remove(0))
+            .unwrap();
     let thumbprint = AccountKey::from_pkcs8_pem(AccountKeyType::Es256, &key_pem)
         .unwrap()
         .thumbprint();
     let served = run.mock.state.lock().unwrap().key_authorizations.clone();
     assert_eq!(
         served,
-        [format!("{}.{thumbprint}", token(0)), format!("{}.{thumbprint}", token(1))]
+        [
+            format!("{}.{thumbprint}", token(0)),
+            format!("{}.{thumbprint}", token(1))
+        ]
     );
     assert_eq!(run.challenge_files(), 0);
 
     // The CSR was for a new ML-DSA-65 key, not the account key.
     let csr = run.mock.state.lock().unwrap().csr.clone().unwrap();
-    assert_eq!(csr_key_algorithm(&csr).to_string(), "2.16.840.1.101.3.4.3.18");
+    assert_eq!(
+        csr_key_algorithm(&csr).to_string(),
+        "2.16.840.1.101.3.4.3.18"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -721,7 +778,11 @@ async fn a_refused_nonce_is_retried_three_times() {
     .await;
     certonly(&run.options(&[NAME])).await.unwrap();
     let accounts = run.posts_to("/new-acct");
-    assert_eq!(accounts.len(), 4, "three refusals and the request that worked");
+    assert_eq!(
+        accounts.len(),
+        4,
+        "three refusals and the request that worked"
+    );
     let nonces: HashSet<_> = accounts
         .iter()
         .map(|request| request.protected["nonce"].as_str().unwrap().to_owned())
@@ -729,7 +790,11 @@ async fn a_refused_nonce_is_retried_three_times() {
     assert_eq!(nonces.len(), 4, "no nonce was used twice");
     // No nonce was fetched between the attempts, so the nonce the previous
     // answer carried is the one the refusal carried.
-    assert_eq!(run.mock.state.lock().unwrap().nonce_requests, 1, "one fresh nonce, at the start");
+    assert_eq!(
+        run.mock.state.lock().unwrap().nonce_requests,
+        1,
+        "one fresh nonce, at the start"
+    );
     for request in &accounts[1..] {
         assert_eq!(
             request.protected["nonce"],
@@ -766,7 +831,11 @@ async fn an_account_key_without_a_record_is_looked_up() {
     // The next run asks for the account of that key, finds none, and
     // registers the same key.
     certonly(&run.options(&[NAME])).await.unwrap();
-    assert_eq!(std::fs::read(&key_file).unwrap(), key_before, "the key was kept");
+    assert_eq!(
+        std::fs::read(&key_file).unwrap(),
+        key_before,
+        "the key was kept"
+    );
     let accounts = run.posts_to("/new-acct");
     let last_two: Vec<_> = accounts[accounts.len() - 2..]
         .iter()
@@ -774,7 +843,10 @@ async fn an_account_key_without_a_record_is_looked_up() {
         .collect();
     assert_eq!(
         last_two,
-        [json!({"onlyReturnExisting": true}), json!({"termsOfServiceAgreed": true})]
+        [
+            json!({"onlyReturnExisting": true}),
+            json!({"termsOfServiceAgreed": true})
+        ]
     );
 
     // If the server knows the key, the record is restored without a new
@@ -787,7 +859,10 @@ async fn an_account_key_without_a_record_is_looked_up() {
     certonly(&options).await.unwrap();
     let accounts = run.posts_to("/new-acct");
     assert_eq!(accounts.len(), before + 1);
-    assert_eq!(accounts[before].payload, Some(json!({"onlyReturnExisting": true})));
+    assert_eq!(
+        accounts[before].payload,
+        Some(json!({"onlyReturnExisting": true}))
+    );
     assert_eq!(find_files(run.config.path(), "account.json").len(), 1);
 
     // After that the account is used without asking again.
@@ -804,7 +879,10 @@ async fn a_valid_authorization_needs_no_challenge() {
     .await;
     certonly(&run.options(&[NAME])).await.unwrap();
     assert!(installed(run.config.path(), NAME));
-    assert!(run.posts_to("/chall/0").is_empty(), "no challenge response was sent");
+    assert!(
+        run.posts_to("/chall/0").is_empty(),
+        "no challenge response was sent"
+    );
     assert!(run.mock.state.lock().unwrap().key_authorizations.is_empty());
 }
 
@@ -818,7 +896,11 @@ async fn a_busy_validator_and_a_failed_finalize_are_retried() {
     .await;
     certonly(&run.options(&[NAME])).await.unwrap();
     assert!(installed(run.config.path(), NAME));
-    assert_eq!(run.posts_to("/chall/0").len(), 3, "two 503 answers, then accepted");
+    assert_eq!(
+        run.posts_to("/chall/0").len(),
+        3,
+        "two 503 answers, then accepted"
+    );
     let finalizes = run.posts_to("/finalize/1");
     assert_eq!(finalizes.len(), 2);
     assert_eq!(
@@ -829,7 +911,13 @@ async fn a_busy_validator_and_a_failed_finalize_are_retried() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_redirect_is_an_error() {
-    for path in ["/directory", "/new-acct", "/new-order", "/authz/0", "/order/1"] {
+    for path in [
+        "/directory",
+        "/new-acct",
+        "/new-order",
+        "/authz/0",
+        "/order/1",
+    ] {
         let run = Run::start(Script {
             redirect: Some(path),
             ..Script::default()
@@ -851,7 +939,14 @@ async fn a_redirect_is_an_error() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn urls_on_another_origin_are_refused() {
-    for kind in ["account", "order", "authz", "challenge", "finalize", "certificate"] {
+    for kind in [
+        "account",
+        "order",
+        "authz",
+        "challenge",
+        "finalize",
+        "certificate",
+    ] {
         for http in [false, true] {
             let run = Run::start(Script {
                 foreign: Some(kind),
@@ -860,9 +955,15 @@ async fn urls_on_another_origin_are_refused() {
             })
             .await;
             let err = certonly(&run.options(&[NAME])).await.unwrap_err();
-            assert!(matches!(err, Error::Protocol(_)), "{kind} http={http}: {err}");
+            assert!(
+                matches!(err, Error::Protocol(_)),
+                "{kind} http={http}: {err}"
+            );
             let expected = if http { "only https" } else { "another origin" };
-            assert!(err.to_string().contains(expected), "{kind} http={http}: {err}");
+            assert!(
+                err.to_string().contains(expected),
+                "{kind} http={http}: {err}"
+            );
             run.assert_nothing_installed();
         }
     }
@@ -883,11 +984,20 @@ async fn secrets_in_a_problem_document_are_not_shown() {
         let text = format!("{err}\n{err:?}");
         let served = run.mock.state.lock().unwrap().key_authorizations.clone();
         assert_eq!(served.len(), 1);
-        assert!(served[0].starts_with(&token(0)), "the server saw the response");
-        assert!(!text.contains(&served[0]), "the key authorization is shown: {text}");
+        assert!(
+            served[0].starts_with(&token(0)),
+            "the server saw the response"
+        );
+        assert!(
+            !text.contains(&served[0]),
+            "the key authorization is shown: {text}"
+        );
         assert!(!text.contains(&token(0)), "the token is shown: {text}");
         assert!(text.contains("[redacted]"), "{text}");
-        assert!(!text.contains('\u{1b}'), "a control character is shown: {text:?}");
+        assert!(
+            !text.contains('\u{1b}'),
+            "a control character is shown: {text:?}"
+        );
         if embedded {
             assert!(text.contains(NAME), "{text}");
         } else {
@@ -907,9 +1017,16 @@ async fn the_profile_and_key_type_follow_the_directory() {
     })
     .await;
     certonly(&run.options(&[NAME])).await.unwrap();
-    assert_eq!(run.posts_to("/new-order")[0].payload.as_ref().unwrap()["profile"], "mtcshortlived");
+    assert_eq!(
+        run.posts_to("/new-order")[0].payload.as_ref().unwrap()["profile"],
+        "mtcshortlived"
+    );
     let csr = run.mock.state.lock().unwrap().csr.clone().unwrap();
-    assert_eq!(csr_key_algorithm(&csr).to_string(), "2.16.840.1.101.3.4.3.17", "ML-DSA-44");
+    assert_eq!(
+        csr_key_algorithm(&csr).to_string(),
+        "2.16.840.1.101.3.4.3.17",
+        "ML-DSA-44"
+    );
 
     // Two MTC profiles: certark does not guess.
     let run = Run::start(Script {
@@ -920,12 +1037,18 @@ async fn the_profile_and_key_type_follow_the_directory() {
     let err = certonly(&run.options(&[NAME])).await.unwrap_err();
     assert!(matches!(err, Error::Usage(_)), "{err}");
     assert!(err.to_string().contains("--profile"), "{err}");
-    assert!(run.requests().is_empty(), "nothing was sent after the directory was read");
+    assert!(
+        run.requests().is_empty(),
+        "nothing was sent after the directory was read"
+    );
     assert!(find_files(run.config.path(), "account_key.pem").is_empty());
     let mut options = run.options(&[NAME]);
     options.profile = Some("mtc".into());
     certonly(&options).await.unwrap();
-    assert_eq!(run.posts_to("/new-order")[0].payload.as_ref().unwrap()["profile"], "mtc");
+    assert_eq!(
+        run.posts_to("/new-order")[0].payload.as_ref().unwrap()["profile"],
+        "mtc"
+    );
 
     // No MTC profile at all.
     let run = Run::start(Script {
@@ -945,7 +1068,10 @@ async fn the_profile_and_key_type_follow_the_directory() {
     .await;
     let err = certonly(&run.options(&[NAME])).await.unwrap_err();
     assert!(err.to_string().contains("applied another profile"), "{err}");
-    assert!(!err.to_string().contains("classic"), "the server's text is shown: {err}");
+    assert!(
+        !err.to_string().contains("classic"),
+        "the server's text is shown: {err}"
+    );
     run.assert_nothing_installed();
 }
 
@@ -991,7 +1117,11 @@ async fn a_signal_stops_the_run_and_cleans_up() {
         let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_certark"))
             .arg("--config-dir")
             .arg(run.config.path())
-            .args(["certonly", "--server", &format!("{}/directory", run.mock.base)])
+            .args([
+                "certonly",
+                "--server",
+                &format!("{}/directory", run.mock.base),
+            ])
             .arg("--ca-root")
             .arg(&run.root)
             .arg("--webroot")
@@ -1007,7 +1137,10 @@ async fn a_signal_stops_the_run_and_cleans_up() {
         // waiting for the server.
         let started = std::time::Instant::now();
         while run.challenge_files() == 0 {
-            assert!(started.elapsed() < Duration::from_secs(30), "no challenge file appeared");
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "no challenge file appeared"
+            );
             assert!(child.try_wait().unwrap().is_none(), "certark exited early");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -1019,7 +1152,10 @@ async fn a_signal_stops_the_run_and_cleans_up() {
 
         assert_eq!(output.status.code(), Some(1), "{signal:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("certark: interrupted"), "{signal:?}: {stderr}");
+        assert!(
+            stderr.contains("certark: interrupted"),
+            "{signal:?}: {stderr}"
+        );
         run.assert_nothing_installed();
         certark::store::ConfigDir::open_locked(run.config.path()).unwrap();
     }
@@ -1038,7 +1174,11 @@ async fn slow_answers_run_into_the_deadline() {
     let started = std::time::Instant::now();
     let err = certonly(&options).await.unwrap_err();
     assert!(matches!(err, Error::Timeout(_)), "{err}");
-    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
     run.assert_nothing_installed();
 }
 
@@ -1059,7 +1199,10 @@ async fn a_deactivated_account_is_not_recovered() {
     }
     let err = certonly(&run.options(&[NAME])).await.unwrap_err();
     assert!(err.to_string().contains("is deactivated"), "{err}");
-    assert!(find_files(run.config.path(), "account.json").is_empty(), "nothing was recorded");
+    assert!(
+        find_files(run.config.path(), "account.json").is_empty(),
+        "nothing was recorded"
+    );
     assert!(run.posts_to("/new-order").is_empty());
 }
 
@@ -1072,7 +1215,11 @@ async fn order_not_ready_means_look_at_the_order_again() {
     .await;
     certonly(&run.options(&[NAME])).await.unwrap();
     assert!(installed(run.config.path(), NAME));
-    let paths: Vec<String> = run.requests().into_iter().map(|request| request.path).collect();
+    let paths: Vec<String> = run
+        .requests()
+        .into_iter()
+        .map(|request| request.path)
+        .collect();
     let finalizes: Vec<usize> = paths
         .iter()
         .enumerate()
@@ -1080,7 +1227,9 @@ async fn order_not_ready_means_look_at_the_order_again() {
         .collect();
     assert_eq!(finalizes.len(), 2);
     assert!(
-        paths[finalizes[0] + 1..finalizes[1]].iter().any(|path| path == "/order/1"),
+        paths[finalizes[0] + 1..finalizes[1]]
+            .iter()
+            .any(|path| path == "/order/1"),
         "the order was read between the two finalize requests: {paths:?}"
     );
 }
@@ -1095,7 +1244,10 @@ async fn an_order_that_changes_is_refused() {
     let err = certonly(&run.options(&[NAME])).await.unwrap_err();
     assert!(matches!(err, Error::Protocol(_)), "{err}");
     assert!(err.to_string().contains("requested identifiers"), "{err}");
-    assert!(run.posts_to("/finalize/1").is_empty(), "no CSR was sent for the changed order");
+    assert!(
+        run.posts_to("/finalize/1").is_empty(),
+        "no CSR was sent for the changed order"
+    );
     run.assert_nothing_installed();
 }
 
@@ -1128,7 +1280,10 @@ async fn a_token_in_an_authorization_that_starts_invalid_is_not_shown() {
     assert!(text.contains("is invalid"), "{text}");
     assert!(text.contains("[redacted]"), "{text}");
     assert!(!text.contains(&token(0)), "the token is shown: {text}");
-    assert!(run.mock.state.lock().unwrap().key_authorizations.is_empty(), "no challenge was answered");
+    assert!(
+        run.mock.state.lock().unwrap().key_authorizations.is_empty(),
+        "no challenge was answered"
+    );
     run.assert_nothing_installed();
 }
 
@@ -1146,7 +1301,10 @@ async fn the_deadline_does_not_discard_an_obtained_certificate() {
     options.timing.deadline = Duration::from_secs(2);
     let started = std::time::Instant::now();
     certonly(&options).await.unwrap();
-    assert!(started.elapsed() > Duration::from_secs(2), "the deadline passed during the wait");
+    assert!(
+        started.elapsed() > Duration::from_secs(2),
+        "the deadline passed during the wait"
+    );
     assert!(installed(run.config.path(), NAME));
     assert_eq!(run.posts_to("/new-order").len(), 1);
 }

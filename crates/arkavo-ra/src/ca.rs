@@ -60,10 +60,7 @@ fn is_safe_cose_id_byte(b: u8) -> bool {
 /// # Errors
 /// Returns [`RaError::Config`] when `kid` is invalid.
 pub fn validate_client_kid(kid: &str) -> Result<(), RaError> {
-    if kid.is_empty()
-        || kid.len() > MAX_CLIENT_KID_LEN
-        || !kid.bytes().all(is_safe_cose_id_byte)
-    {
+    if kid.is_empty() || kid.len() > MAX_CLIENT_KID_LEN || !kid.bytes().all(is_safe_cose_id_byte) {
         return Err(RaError::Config(
             "client_kid must be 1..=128 ASCII [A-Za-z0-9._:/-] characters".into(),
         ));
@@ -685,7 +682,11 @@ mod tests {
         )
         .map_err(|e| e.to_string())?;
         let cose_bytes2 = ca2
-            .sign_envelope(Operation::Issue, &serde_json::json!({"request_id": "r1"}), now)
+            .sign_envelope(
+                Operation::Issue,
+                &serde_json::json!({"request_id": "r1"}),
+                now,
+            )
             .map_err(|e| e.to_string())?;
         let policy2 = VerifierPolicy::new(custom_aud);
         let guard2 = ReplayGuard::default();

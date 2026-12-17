@@ -177,6 +177,9 @@ mod tests {
             authorization.challenges, authorization.identifier, order.identifiers
         );
         assert!(!text.contains(token), "{text}");
-        assert!(text.contains("Order") && text.contains("Authorization"), "{text}");
+        assert!(
+            text.contains("Order") && text.contains("Authorization"),
+            "{text}"
+        );
     }
 }

@@ -126,14 +126,20 @@ mod tests {
     fn an_explicit_profile_must_be_advertised() {
         let advertised = set(&["mtc", "mtcshortlived", "futuremtc"]);
         assert_eq!(resolve_profile(&advertised, Some("mtc")).unwrap(), "mtc");
-        assert_eq!(resolve_profile(&advertised, Some("futuremtc")).unwrap(), "futuremtc");
+        assert_eq!(
+            resolve_profile(&advertised, Some("futuremtc")).unwrap(),
+            "futuremtc"
+        );
         assert!(resolve_profile(&advertised, Some("x509")).is_err());
         assert!(resolve_profile(&set(&[]), Some("mtc")).is_err());
     }
 
     #[test]
     fn key_type_defaults_follow_the_profile() {
-        assert_eq!(resolve_key_type("mtc", None).unwrap(), SubscriberKeyType::MlDsa65);
+        assert_eq!(
+            resolve_key_type("mtc", None).unwrap(),
+            SubscriberKeyType::MlDsa65
+        );
         assert_eq!(
             resolve_key_type("mtcshortlived", None).unwrap(),
             SubscriberKeyType::MlDsa44

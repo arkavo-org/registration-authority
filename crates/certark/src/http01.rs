@@ -176,7 +176,11 @@ impl Drop for Standalone {
 }
 
 fn bind_one(address: SocketAddr) -> io::Result<TcpListener> {
-    let socket = Socket::new(Domain::for_address(address), Type::STREAM, Some(Protocol::TCP))?;
+    let socket = Socket::new(
+        Domain::for_address(address),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )?;
     if address.is_ipv6() {
         // Explicit, so the IPv4 wildcard can be bound beside it on every
         // system whatever `bindv6only` says.
@@ -281,10 +285,19 @@ fn answer(head: &[u8], responses: &Responses) -> (&'static str, Vec<u8>, bool) {
 
 /// Writes challenge files under `<webroot>/.well-known/acme-challenge/`.
 ///
-/// The two fixed directories are opened one component at a time without
-/// following symlinks, and the file is created exclusively, so a web server
-/// user who can write to the webroot cannot make certark write somewhere
-/// else or over an existing file.
+/// The path to the webroot, the webroot itself and the two fixed
+/// directories are held to the rule of the configuration directory: a name
+/// is looked up or created only in a directory that belongs to root or to
+/// the running user and is not writable by group or others (a sticky
+/// directory may hold entries of root or of the running user). So nobody
+/// else can decide where the challenge file lands. A webroot that the web
+/// server's own user owns or may write to is refused unless certark runs
+/// as that user.
+///
+/// The webroot may be a symlink, such as `current -> releases/7`; it is
+/// followed under the same rule. The two fixed directories are never
+/// followed as symlinks, and the file is created exclusively, so an
+/// existing file is never written over.
 #[derive(Debug)]
 pub struct Webroot {
     challenge_dir: OwnedFd,
@@ -294,19 +307,32 @@ pub struct Webroot {
 impl Webroot {
     /// Opens the webroot and its challenge directory, creating
     /// `.well-known` and `acme-challenge` (mode 0755) if they are missing.
+    /// The webroot itself is never created.
     ///
     /// # Errors
-    /// Fails if the webroot is not a directory or one of the two
+    /// Fails if the webroot does not exist, if a directory on the way to
+    /// the challenge directory, or that directory, belongs to another user
+    /// or is writable by group or others, or if one of the two fixed
     /// directories is a symlink.
     pub fn open(webroot: &Path) -> Result<Self> {
-        let root = fsx::open_dir(webroot, true).map_err(|err| {
-            Error::io(format!("cannot open the webroot {}", webroot.display()), err)
-        })?;
-        let well_known = fsx::ensure_dir_at(&root, ".well-known", 0o755)
-            .map_err(|err| Error::io("cannot open `.well-known` in the webroot", err))?;
-        let challenge_dir = fsx::ensure_dir_at(&well_known, "acme-challenge", 0o755).map_err(
-            |err| Error::io("cannot open `.well-known/acme-challenge` in the webroot", err),
+        const WELL_KNOWN: &str = "`.well-known` in the webroot";
+        const CHALLENGES: &str = "`.well-known/acme-challenge` in the webroot";
+        let root =
+            fsx::find_trusted_dir_through_links(webroot, "the webroot")?.ok_or_else(|| {
+                Error::Store(format!("the webroot {} does not exist", webroot.display()))
+            })?;
+        let well_known =
+            fsx::ensure_trusted_dir_at(&root, ".well-known", 0o755, "the webroot", WELL_KNOWN)?;
+        let challenge_dir = fsx::ensure_trusted_dir_at(
+            &well_known,
+            "acme-challenge",
+            0o755,
+            WELL_KNOWN,
+            CHALLENGES,
         )?;
+        // The challenge file is created in it. In a sticky directory the
+        // file belongs to this user, and nobody else can replace it.
+        fsx::check_trusted_dir(&challenge_dir, CHALLENGES)?;
         Ok(Self {
             challenge_dir,
             created: Vec::new(),
@@ -377,7 +403,8 @@ mod tests {
         let token = Token::parse("tok_123-ABC").unwrap();
         let authorization = KeyAuthorization::new(&token, "thumb");
         let responses = responses(&token, &authorization);
-        let request = |line: &str| answer(format!("{line}\r\nHost: x\r\n\r\n").as_bytes(), &responses);
+        let request =
+            |line: &str| answer(format!("{line}\r\nHost: x\r\n\r\n").as_bytes(), &responses);
 
         let (status, body, head) = request("GET /.well-known/acme-challenge/tok_123-ABC HTTP/1.1");
         assert_eq!((status, head), ("200 OK", false));
@@ -470,7 +497,10 @@ mod tests {
         // Connected and half a request sent, so the connection is being
         // served when the responder goes away.
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-        stream.write_all(b"GET /.well-known/acme-challenge/drop-token HTTP/1.1\r\n").await.unwrap();
+        stream
+            .write_all(b"GET /.well-known/acme-challenge/drop-token HTTP/1.1\r\n")
+            .await
+            .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         drop(standalone);
         // The connection is closed with the responder, or at most answers
@@ -510,10 +540,19 @@ mod tests {
         let token = Token::parse("existing").unwrap();
         let authorization = KeyAuthorization::new(&token, "thumb");
         let mut webroot = Webroot::open(dir.path()).unwrap();
-        let err = webroot.provision(&token, &authorization).unwrap_err().to_string();
-        assert!(!err.contains("existing"), "the error names the token: {err}");
+        let err = webroot
+            .provision(&token, &authorization)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains("existing"),
+            "the error names the token: {err}"
+        );
         webroot.cleanup();
-        assert_eq!(std::fs::read(challenge_dir.join("existing")).unwrap(), b"keep me");
+        assert_eq!(
+            std::fs::read(challenge_dir.join("existing")).unwrap(),
+            b"keep me"
+        );
     }
 
     #[test]
@@ -525,9 +564,131 @@ mod tests {
                 std::fs::create_dir(dir.path().join(".well-known")).unwrap();
             }
             std::os::unix::fs::symlink(outside.path(), dir.path().join(link)).unwrap();
-            assert!(Webroot::open(dir.path()).is_err(), "followed a symlink at {link}");
+            assert!(
+                Webroot::open(dir.path()).is_err(),
+                "followed a symlink at {link}"
+            );
         }
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    /// A directory with exactly `mode`, whatever the umask.
+    fn dir_with_mode(path: &std::path::Path, mode: u32) {
+        std::fs::create_dir(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn webroot_reached_through_a_shared_directory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        dir_with_mode(&shared, 0o777);
+        let webroot = shared.join("www");
+        dir_with_mode(&webroot, 0o755);
+        let err = Webroot::open(&webroot).unwrap_err().to_string();
+        assert!(
+            err.contains("on the way to the webroot, is writable by group or others"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_dir(&webroot).unwrap().count(), 0);
+
+        // A link to a good webroot is no better when the link is in a
+        // directory others can change.
+        let good = dir.path().join("good");
+        dir_with_mode(&good, 0o755);
+        std::os::unix::fs::symlink(&good, shared.join("link")).unwrap();
+        let err = Webroot::open(&shared.join("link")).unwrap_err().to_string();
+        assert!(err.contains("is writable by group or others"), "{err}");
+        assert_eq!(std::fs::read_dir(&good).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn webroot_that_others_can_write_to_is_refused_and_left_untouched() {
+        for mode in [0o775, 0o757, 0o777] {
+            let dir = tempfile::tempdir().unwrap();
+            let webroot = dir.path().join("www");
+            dir_with_mode(&webroot, mode);
+            let err = Webroot::open(&webroot).unwrap_err().to_string();
+            assert!(
+                err.contains("the webroot is writable by group or others"),
+                "{mode:o}: {err}"
+            );
+            assert_eq!(std::fs::read_dir(&webroot).unwrap().count(), 0, "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn webroot_with_a_shared_challenge_directory_is_refused() {
+        // `.well-known` is shared: nothing is created in it.
+        let dir = tempfile::tempdir().unwrap();
+        let well_known = dir.path().join(".well-known");
+        dir_with_mode(&well_known, 0o775);
+        let err = Webroot::open(dir.path()).unwrap_err().to_string();
+        assert!(
+            err.contains("`.well-known` in the webroot is writable by group or others"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_dir(&well_known).unwrap().count(), 0);
+
+        // `acme-challenge` is shared: no challenge file may be put in it.
+        let dir = tempfile::tempdir().unwrap();
+        dir_with_mode(&dir.path().join(".well-known"), 0o755);
+        dir_with_mode(&dir.path().join(".well-known/acme-challenge"), 0o777);
+        let err = Webroot::open(dir.path()).unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "`.well-known/acme-challenge` in the webroot is writable by group or others"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_missing_webroot_is_an_error_and_is_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let webroot = dir.path().join("typo/www");
+        let err = Webroot::open(&webroot).unwrap_err().to_string();
+        assert!(err.contains("does not exist"), "{err}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn webroot_may_be_a_symlink_in_a_directory_nobody_else_can_change() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("releases")).unwrap();
+        dir_with_mode(&dir.path().join("releases/7"), 0o755);
+        std::os::unix::fs::symlink("releases/7", dir.path().join("current")).unwrap();
+        let token = Token::parse("linked-root").unwrap();
+        let mut webroot = Webroot::open(&dir.path().join("current")).unwrap();
+        webroot
+            .provision(&token, &KeyAuthorization::new(&token, "thumb"))
+            .unwrap();
+        let file = dir
+            .path()
+            .join("releases/7/.well-known/acme-challenge/linked-root");
+        assert_eq!(std::fs::read(&file).unwrap(), b"linked-root.thumb");
+        drop(webroot);
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_sticky_webroot_is_used_for_directories_of_this_user_only() {
+        // The rule's one exception, as for `/tmp` on the way to the
+        // configuration directory: in a sticky directory nobody else can
+        // replace an entry of this user, and certark creates its own.
+        let dir = tempfile::tempdir().unwrap();
+        let webroot = dir.path().join("www");
+        dir_with_mode(&webroot, 0o1777);
+        let token = Token::parse("sticky-root").unwrap();
+        let mut opened = Webroot::open(&webroot).unwrap();
+        opened
+            .provision(&token, &KeyAuthorization::new(&token, "thumb"))
+            .unwrap();
+        let mode = std::fs::metadata(webroot.join(".well-known"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o755);
     }
 
     #[test]

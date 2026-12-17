@@ -358,9 +358,7 @@ impl SubscriberKey {
             .map_err(encode)?;
         let mut general_names = Vec::with_capacity(names.len());
         for name in names {
-            general_names.push(GeneralName::DnsName(
-                Ia5String::new(name).map_err(encode)?,
-            ));
+            general_names.push(GeneralName::DnsName(Ia5String::new(name).map_err(encode)?));
         }
         let san = SubjectAltName(general_names);
         let extension = Extension {
@@ -604,7 +602,11 @@ mod tests {
         assert_eq!(members, BTreeSet::from(["crv", "kty", "x", "y"]));
         let x = URL_SAFE_NO_PAD.decode(jwk["x"].as_str().unwrap()).unwrap();
         let y = URL_SAFE_NO_PAD.decode(jwk["y"].as_str().unwrap()).unwrap();
-        assert_eq!((x.len(), y.len()), (32, 32), "coordinates keep leading zeros");
+        assert_eq!(
+            (x.len(), y.len()),
+            (32, 32),
+            "coordinates keep leading zeros"
+        );
         let signature = key.sign(b"signing input").unwrap();
         assert_eq!(signature.len(), 64);
         let mut point = vec![0x04];
@@ -646,7 +648,9 @@ mod tests {
             assert_eq!(members, BTreeSet::from(["alg", "kty", "pub"]));
             assert_eq!(jwk["kty"], "AKP");
             assert_eq!(jwk["alg"], key.alg());
-            let raw = URL_SAFE_NO_PAD.decode(jwk["pub"].as_str().unwrap()).unwrap();
+            let raw = URL_SAFE_NO_PAD
+                .decode(jwk["pub"].as_str().unwrap())
+                .unwrap();
             let level = arkavo_ca_api::MlDsaLevel::from_name(key.alg()).unwrap();
             let public = MlDsaPublicKey::from_raw(level, &raw).unwrap();
             let signature = key.sign(b"signing input").unwrap();
@@ -682,7 +686,10 @@ mod tests {
             let names = vec!["a.example.test".to_owned(), "b.example.test".to_owned()];
             let der = key.csr_der(&names).unwrap();
             let request = CertReq::from_der(&der).unwrap();
-            assert!(request.algorithm.parameters.is_none(), "RFC 9881: no parameters");
+            assert!(
+                request.algorithm.parameters.is_none(),
+                "RFC 9881: no parameters"
+            );
             let spki = request.info.public_key.to_der().unwrap();
             assert_eq!(spki, key.public_key().spki_der());
             let public = MlDsaPublicKey::from_spki_der(&spki).unwrap();

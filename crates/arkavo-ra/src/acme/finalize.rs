@@ -165,11 +165,7 @@ pub(crate) async fn recover_stuck_orders(app: &App) {
             continue;
         };
         let oid_v = fresh.id.clone();
-        let Ok(validated) = app
-            .store
-            .blocking(move |s| s.validated_names(&oid_v))
-            .await
-        else {
+        let Ok(validated) = app.store.blocking(move |s| s.validated_names(&oid_v)).await else {
             drop(guard);
             continue;
         };

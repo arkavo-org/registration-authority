@@ -103,9 +103,9 @@ pub(crate) fn parse_https_base_url(raw: &str, label: &str) -> Result<ValidatedHt
                 "{label} must be a valid https URL"
             )));
         }
-        let parsed = digits.parse::<u16>().map_err(|_| {
-            RaError::Config(format!("{label} must be a valid https URL"))
-        })?;
+        let parsed = digits
+            .parse::<u16>()
+            .map_err(|_| RaError::Config(format!("{label} must be a valid https URL")))?;
         if parsed == 0 {
             return Err(RaError::Config(format!(
                 "{label} must be a valid https URL"
