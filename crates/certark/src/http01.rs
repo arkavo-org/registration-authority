@@ -167,9 +167,10 @@ impl Drop for Standalone {
         for task in &self.tasks {
             task.abort();
         }
-        // Aborting an accept loop drops its connections with it. One that
-        // is polled once more before that finds the map empty and answers
-        // 404, so a run that was stopped serves no key authorization.
+        // Aborting an accept loop drops its connections with it, at their
+        // next await. One that looks up its answer after this finds the map
+        // empty and answers 404. One that had its answer in hand already
+        // may still finish sending it: that cannot be taken back.
         self.cleanup();
     }
 }

@@ -639,11 +639,13 @@ fn parse_json<T: DeserializeOwned>(response: &HttpResponse) -> Result<T> {
 
 /// The kind of a problem, for [`Error::Acme`]. What certark does next
 /// depends on it, so a registered error type is kept as it is whatever the
-/// redactor holds. Anything else is the server's text and is only shown.
+/// redactor holds. Anything else is the server's text and is only shown:
+/// it is marked, so that no cleaning of it can turn it into a registered
+/// type.
 fn error_kind(kind: &str, redactor: &Redactor) -> String {
     match ERROR_TYPES.into_iter().find(|known| *known == kind) {
         Some(known) => known.to_owned(),
-        None => redactor.scrub(kind),
+        None => format!("unregistered type ({})", redactor.scrub(kind)),
     }
 }
 
@@ -788,6 +790,13 @@ mod tests {
         assert_eq!(error_kind("badNonce", &redactor), "badNonce");
         let other = error_kind("token-1", &redactor);
         assert!(!other.contains("token-1"), "{other}");
+
+        // Text that only becomes a registered type once it is cleaned for
+        // display is not that type.
+        let plain = Redactor::default();
+        assert_ne!(error_kind("orderNotReady\u{7}", &plain), "orderNotReady");
+        assert_ne!(error_kind("badNonce\r\n", &plain), "badNonce");
+        assert!(error_kind("vendorSpecific", &plain).contains("vendorSpecific"));
     }
 
     #[test]

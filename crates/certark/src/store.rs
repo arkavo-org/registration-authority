@@ -459,8 +459,12 @@ impl Lineage {
 
     fn remove_leftovers(&self) -> Result<()> {
         let io_error = |err| Error::io("cannot clean up after an interrupted run", err);
+        // Only a directory with a name `stage` makes is removed.
         for entry in fsx::list_dir(&self.archive).map_err(io_error)? {
-            if entry.starts_with(STAGING_PREFIX) {
+            if fsx::is_temporary_name(&entry, STAGING_PREFIX)
+                && fsx::entry_kind_at(&self.archive, &entry).map_err(io_error)?
+                    == Some(FileType::Directory)
+            {
                 fsx::remove_flat_dir_at(&self.archive, &entry).map_err(io_error)?;
             }
         }
@@ -538,6 +542,19 @@ impl Lineage {
                     .map_err(|err| Error::io("cannot remove an old version", err))?;
             }
         }
+        fsx::sync_dir(&self.archive).map_err(|err| Error::io("cannot sync the archive directory", err))
+    }
+
+    /// Removes a published version that will not go live.
+    ///
+    /// # Errors
+    /// Fails if the version is the live one or cannot be removed.
+    pub fn discard(&self, published: &Published) -> Result<()> {
+        if self.current_version()?.as_deref() == Some(published.version()) {
+            return Err(Error::Store("the live version cannot be discarded".into()));
+        }
+        fsx::remove_flat_dir_at(&self.archive, published.version())
+            .map_err(|err| Error::io("cannot remove the unused version", err))?;
         fsx::sync_dir(&self.archive).map_err(|err| Error::io("cannot sync the archive directory", err))
     }
 }

@@ -153,6 +153,10 @@ pub async fn certonly(options: &CertonlyOptions) -> Result<Issued> {
     // to switching the link, has no await and so is never cut short.
 }
 
+/// The longest certark waits for a certificate's validity to start: the
+/// clock difference the chain check allows, and a margin.
+const MAX_VALIDITY_WAIT: Duration = Duration::from_secs(6 * 60);
+
 async fn interrupted() {
     use tokio::signal::unix::{SignalKind, signal};
     let (Ok(mut interrupt), Ok(mut terminate)) =
@@ -241,6 +245,9 @@ async fn run(options: &CertonlyOptions, obtained: &AtomicBool) -> Result<Issued>
     .await?;
     let pem = client.certificate(&account, &certificate_url).await?;
     chain::validate(&pem, subscriber.public_key(), &names, SystemTime::now())?;
+    if Instant::now() >= pace.deadline {
+        return Err(Error::Timeout("before the certificate was obtained".into()));
+    }
     obtained.store(true, Ordering::Relaxed);
 
     // A certificate whose validity starts a little ahead of this host's
@@ -249,12 +256,19 @@ async fn run(options: &CertonlyOptions, obtained: &AtomicBool) -> Result<Issued>
     // chain is checked again against the clock after every wait, so the
     // certificate that is installed is valid at that moment, whatever the
     // clock did and however short its validity is.
+    // The whole wait is bounded too, in case the clock keeps moving back.
+    let give_up = Instant::now() + MAX_VALIDITY_WAIT;
     let leaf = loop {
         let now = SystemTime::now();
         let leaf = chain::validate(&pem, subscriber.public_key(), &names, now)?;
         let now = now.duration_since(UNIX_EPOCH).unwrap_or_default();
         if leaf.not_before <= now {
             break leaf;
+        }
+        if Instant::now() >= give_up {
+            return Err(Error::Certificate(
+                "the certificate's validity has still not started".into(),
+            ));
         }
         let wait = leaf.not_before.saturating_sub(now) + Duration::from_secs(1);
         tracing::info!(
@@ -275,6 +289,15 @@ async fn run(options: &CertonlyOptions, obtained: &AtomicBool) -> Result<Issued>
     let staging = lineage.stage(&subscriber.to_pkcs8_pem()?)?;
     staging.write_chain(&pem, &meta)?;
     let published = staging.publish(&lineage)?;
+    // Writing and syncing the version took time. The clock is read once
+    // more, so that only the switch itself, one rename, comes after the
+    // last check that the certificate is valid.
+    if let Err(err) = chain::validate(&pem, subscriber.public_key(), &names, SystemTime::now()) {
+        if let Err(discard) = lineage.discard(&published) {
+            tracing::warn!(error = %discard, "the unused version could not be removed");
+        }
+        return Err(err);
+    }
     lineage.switch(&published)?;
     let mut keep = vec![published.version()];
     if let Some(previous) = &previous {

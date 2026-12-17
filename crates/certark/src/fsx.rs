@@ -121,10 +121,16 @@ pub(crate) fn create_complete_file_at(
     let prefix = temporary_prefix(name);
     remove_leftovers(dir, &prefix, FileType::RegularFile)?;
     let temporary = format!("{prefix}{}", random_suffix()?);
+    // The name is this call's own only once it has created it: a name that
+    // was already taken is left alone.
+    let mut file = create_file_at(dir, &temporary, mode)?;
     // Whatever happens after the temporary name exists, it is removed.
-    let linked = write_new_file_at(dir, &temporary, mode, bytes).and_then(|()| {
-        Ok(rustix::fs::linkat(dir, temporary.as_str(), dir, name, AtFlags::empty())?)
-    });
+    let linked = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            Ok(rustix::fs::linkat(dir, temporary.as_str(), dir, name, AtFlags::empty())?)
+        });
     let removed = match rustix::fs::unlinkat(dir, temporary.as_str(), AtFlags::empty()) {
         Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
         Err(err) => Err(io::Error::from(err)),

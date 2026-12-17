@@ -547,8 +547,8 @@ fn a_partial_account_key_is_not_a_key_and_is_cleaned_up() {
         .join("ml-dsa-65");
     let partial = slot_dir.join(".account_key.pem.tmp-0123456789abcdef");
     std::fs::write(&partial, "-----BEGIN PRIVATE KEY-----\nMIIB").unwrap();
-    assert!(slot.load_key().unwrap().is_none(), "a partial write is not a key");
-    assert!(accounts.existing_key_types().unwrap().is_empty());
+    assert!(accounts.existing_key_types().unwrap().is_empty(), "a partial write is not a key");
+    assert!(partial.exists(), "nothing has removed it yet");
 
     // The next run writes a whole key and removes the leftover.
     let key = AccountKey::generate(AccountKeyType::MlDsa65).unwrap();
@@ -623,10 +623,45 @@ fn a_switch_removes_its_own_leftovers_and_nothing_else() {
     std::fs::write(&file, "mine").unwrap();
     let same_shape = live.join(".tmp-fedcba9876543210");
     std::fs::write(&same_shape, "a file, not a link").unwrap();
+    let other_link = live.join(".tmp-link");
+    std::os::unix::fs::symlink("elsewhere", &other_link).unwrap();
+    // The same in the archive: a staging directory of an interrupted run,
+    // and a directory that only starts the same way.
+    let archive = dir.path().join("archive").join(NAME);
+    let stale = archive.join(".staging-0123456789abcdef");
+    std::fs::create_dir(&stale).unwrap();
+    std::fs::write(stale.join(KEY_FILE), "stale").unwrap();
+    let kept = archive.join(".staging-backup");
+    std::fs::create_dir(&kept).unwrap();
+    std::fs::write(kept.join("notes"), "mine").unwrap();
 
     install(&lineage, 2);
 
     assert!(leftover.symlink_metadata().is_err(), "the leftover link is gone");
     assert!(file.exists() && same_shape.exists(), "other files are untouched");
+    assert!(other_link.symlink_metadata().is_ok(), "another link is untouched");
+    assert!(!stale.exists(), "the stale staging directory is gone");
+    assert!(kept.join("notes").exists(), "another directory is untouched");
     assert_eq!(pair(&config.live_path(NAME)), ("key-2".into(), "chain-2".into()));
+}
+
+/// A version that is complete but will not go live is removed without
+/// touching the live pair.
+#[test]
+fn a_published_version_can_be_discarded_before_the_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ConfigDir::open_locked(dir.path()).unwrap();
+    let lineage = config.lineage(NAME).unwrap();
+    let live_version = install(&lineage, 1);
+
+    let staging = lineage.stage("key-2").unwrap();
+    staging.write_chain("chain-2", &meta()).unwrap();
+    let published = staging.publish(&lineage).unwrap();
+    lineage.discard(&published).unwrap();
+
+    assert_eq!(pair(&config.live_path(NAME)), old_pair());
+    let archive = dir.path().join("archive").join(NAME);
+    assert!(!archive.join(published.version()).exists());
+    assert!(lineage.discard(&live_version).is_err(), "the live version is refused");
+    assert_eq!(pair(&config.live_path(NAME)), old_pair());
 }
