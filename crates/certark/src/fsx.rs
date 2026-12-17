@@ -38,7 +38,8 @@ pub(crate) fn open_dir_at(dir: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
 }
 
 /// Creates `name` in `dir` if it is missing and opens it. A directory this
-/// call creates gets exactly `mode`, whatever the umask.
+/// call creates gets exactly `mode`, whatever the umask. One that already
+/// exists is opened as it is and never changed.
 pub(crate) fn ensure_dir_at(dir: &OwnedFd, name: &str, mode: u32) -> io::Result<OwnedFd> {
     let created = match rustix::fs::mkdirat(dir, name, Mode::from_bits_truncate(mode_bits(mode))) {
         Ok(()) => true,
@@ -47,6 +48,16 @@ pub(crate) fn ensure_dir_at(dir: &OwnedFd, name: &str, mode: u32) -> io::Result<
     };
     let fd = open_dir_at(dir, name)?;
     if created {
+        // The mode is set through the descriptor, so first make sure the
+        // descriptor is the directory made above and not one that somebody
+        // with write access to `dir` moved into its place: a new directory
+        // is owned by this user and is empty.
+        let stat = rustix::fs::fstat(&fd)?;
+        if stat.st_uid != rustix::process::geteuid().as_raw() || !list_dir(&fd)?.is_empty() {
+            return Err(io::Error::other(
+                "the directory just created was replaced by another",
+            ));
+        }
         rustix::fs::fchmod(&fd, Mode::from_bits_truncate(mode_bits(mode)))?;
     }
     Ok(fd)

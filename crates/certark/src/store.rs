@@ -68,20 +68,26 @@ impl ConfigDir {
     /// user, is writable by group or others, or another run holds the lock.
     pub fn open_locked(path: &Path) -> Result<Self> {
         let describe = || format!("the configuration directory {}", path.display());
-        let existed = path.symlink_metadata().is_ok();
-        if !existed {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(PRIVATE_DIR)
-                .create(path)
-                .map_err(|err| Error::io(format!("cannot create {}", describe()), err))?;
-        }
-        let root = fsx::open_dir(path, false)
+        // The last component is created and opened relative to its parent
+        // in one place, so there is no moment between "is it there?" and
+        // "create it" for someone else to use. A directory that already
+        // exists is checked and never changed.
+        let leaf = path.file_name().and_then(|leaf| leaf.to_str()).ok_or_else(|| {
+            Error::Usage(format!("{} does not name a directory", describe()))
+        })?;
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(PRIVATE_DIR)
+            .create(parent)
+            .map_err(|err| Error::io(format!("cannot create the parent of {}", describe()), err))?;
+        let parent = fsx::open_dir(parent, true)
+            .map_err(|err| Error::io(format!("cannot open the parent of {}", describe()), err))?;
+        let root = fsx::ensure_dir_at(&parent, leaf, PRIVATE_DIR)
             .map_err(|err| Error::io(format!("cannot open {}", describe()), err))?;
-        if !existed {
-            rustix::fs::fchmod(&root, Mode::RWXU)
-                .map_err(|err| Error::io(format!("cannot set the mode of {}", describe()), err))?;
-        }
         fsx::check_private_dir(&root, &describe())?;
         let lock = rustix::fs::openat(
             &root,
