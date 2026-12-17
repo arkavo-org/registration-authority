@@ -26,6 +26,9 @@ confidence-threshold = 0.8
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# The certark tests run against arkavo-ra from this workspace. Neither crate
+# is published, so the path dependency carries no version.
+allow-wildcard-paths = true
 highlight = "all"
 workspace-default-features = "allow"
 external-default-features = "allow"
