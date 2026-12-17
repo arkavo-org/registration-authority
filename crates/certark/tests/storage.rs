@@ -834,6 +834,13 @@ fn listing_refuses_a_directory_reached_through_a_shared_one() {
     let err = certark::certificates(&shared.join("config"), None).unwrap_err();
     assert!(err.to_string().contains("writable by group or others"), "{err}");
 
+    // The directory itself must be private too.
+    let open = outer.path().join("open");
+    std::fs::create_dir_all(open.join("live")).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o770)).unwrap();
+    let err = certark::certificates(&open, None).unwrap_err();
+    assert!(err.to_string().contains("writable by group or others"), "{err}");
+
     // A directory that is not there is an empty list, and stays missing.
     let missing = outer.path().join("missing/config");
     assert!(certark::certificates(&missing, None).unwrap().is_empty());

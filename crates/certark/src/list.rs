@@ -39,8 +39,9 @@ pub struct CertificateSummary {
 /// changes nothing.
 ///
 /// # Errors
-/// Fails if `live/` exists and cannot be read, or if the directory is
-/// reached through one that another user could change.
+/// Fails if `live/` exists and cannot be read, or if the directory is not
+/// this user's own private one, or is reached through one that another
+/// user could change.
 pub fn certificates(config_dir: &Path, only: Option<&str>) -> Result<Vec<CertificateSummary>> {
     if let Some(name) = only {
         crate::names::validate_cert_name(name)?;
@@ -49,9 +50,13 @@ pub fn certificates(config_dir: &Path, only: Option<&str>) -> Result<Vec<Certifi
     // that another user could have put in this path's way. Once the path
     // has passed, nobody else can change where it leads.
     let what = format!("the configuration directory {}", config_dir.display());
-    if crate::fsx::find_trusted_dir(config_dir, &what)?.is_none() {
+    let Some(root) = crate::fsx::find_trusted_dir(config_dir, &what)? else {
         return Ok(Vec::new());
-    }
+    };
+    // And the directory itself, as `certonly` requires it: this user's,
+    // and not writable by group or others. Then everything below it is
+    // this user's doing.
+    crate::fsx::check_private_dir(&root, &what)?;
     let live = config_dir.join("live");
     let entries = match std::fs::read_dir(&live) {
         Ok(entries) => entries,
@@ -137,9 +142,9 @@ pub fn render_certificates(summaries: &[CertificateSummary], now: SystemTime) ->
     let now = now.duration_since(UNIX_EPOCH).unwrap_or_default();
     let mut out = String::new();
     for summary in summaries {
-        let _ = writeln!(out, "Certificate Name: {}", summary.name);
+        let _ = writeln!(out, "Certificate Name: {}", printable(&summary.name));
         if let Some(problem) = &summary.problem {
-            let _ = writeln!(out, "  Unreadable: {problem}");
+            let _ = writeln!(out, "  Unreadable: {}", printable(problem));
         }
         if !summary.names.is_empty() {
             // Names come from a certificate, which may hold any IA5 text.
@@ -160,10 +165,15 @@ pub fn render_certificates(summaries: &[CertificateSummary], now: SystemTime) ->
             let _ = writeln!(out, "  Expiry Date: {} ({state})", chain::format_time(not_after));
         }
         if let Some(directory) = &summary.directory {
-            let _ = writeln!(out, "  Server: {directory}");
+            let _ = writeln!(out, "  Server: {}", printable(directory));
         }
         if let (Some(profile), Some(key_type)) = (&summary.profile, &summary.key_type) {
-            let _ = writeln!(out, "  Profile: {profile}  Key Type: {key_type}");
+            let _ = writeln!(
+                out,
+                "  Profile: {}  Key Type: {}",
+                printable(profile),
+                printable(key_type)
+            );
         }
         let _ = writeln!(out, "  Certificate Path: {}", summary.chain_path.display());
         let _ = writeln!(out, "  Private Key Path: {}", summary.key_path.display());
