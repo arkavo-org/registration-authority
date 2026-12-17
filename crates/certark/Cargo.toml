@@ -12,6 +12,10 @@ repository.workspace = true
 name = "certark"
 path = "src/lib.rs"
 
+[[bin]]
+name = "certark"
+path = "src/main.rs"
+
 [dependencies]
 arkavo-ca-api.workspace = true
 aws-lc-rs.workspace = true

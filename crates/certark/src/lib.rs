@@ -10,16 +10,21 @@
 
 pub mod acme;
 pub mod chain;
+pub mod cli;
 mod error;
 mod fsx;
 pub mod http;
 pub mod http01;
 pub mod keys;
+mod list;
 pub mod names;
 pub mod profile;
+mod run;
 pub mod secret;
 pub mod store;
 pub mod tls;
 pub mod url;
 
 pub use error::{Error, Result};
+pub use list::{CertificateSummary, certificates, render_certificates};
+pub use run::{CertonlyOptions, Http01Method, Issued, Timing, certonly};
