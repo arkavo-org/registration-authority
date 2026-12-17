@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::chain;
 use crate::error::{Error, Result};
+use crate::secret::printable;
 use crate::store::{CHAIN_FILE, KEY_FILE, LINEAGE_FILE, LineageMeta};
 
 const MAX_CHAIN_FILE: u64 = 1024 * 1024;
@@ -64,6 +65,9 @@ pub fn certificates(config_dir: &Path, only: Option<&str>) -> Result<Vec<Certifi
 
 fn summarize(live: &Path, name: String) -> CertificateSummary {
     let dir = live.join(&name);
+    // The link is resolved once and both files are read from that version,
+    // so a switch between the two reads cannot mix two versions.
+    let version = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
     let mut summary = CertificateSummary {
         chain_path: dir.join(CHAIN_FILE),
         key_path: dir.join(KEY_FILE),
@@ -75,14 +79,14 @@ fn summarize(live: &Path, name: String) -> CertificateSummary {
         key_type: None,
         problem: None,
     };
-    if let Ok(text) = read_bounded(&dir.join(LINEAGE_FILE))
+    if let Ok(text) = read_bounded(&version.join(LINEAGE_FILE))
         && let Ok(meta) = serde_json::from_str::<LineageMeta>(&text)
     {
         summary.directory = Some(meta.directory);
         summary.profile = Some(meta.profile);
         summary.key_type = Some(meta.key_type);
     }
-    match read_bounded(&summary.chain_path)
+    match read_bounded(&version.join(CHAIN_FILE))
         .map_err(|err| err.to_string())
         .and_then(|pem| chain::parse_chain(&pem).map_err(|err| err.to_string()))
         .and_then(|certificates| {
@@ -121,7 +125,9 @@ pub fn render_certificates(summaries: &[CertificateSummary], now: SystemTime) ->
             let _ = writeln!(out, "  Unreadable: {problem}");
         }
         if !summary.names.is_empty() {
-            let _ = writeln!(out, "  Domains: {}", summary.names.join(" "));
+            // Names come from a certificate, which may hold any IA5 text.
+            let names: Vec<String> = summary.names.iter().map(|n| printable(n)).collect();
+            let _ = writeln!(out, "  Domains: {}", names.join(" "));
         }
         if let Some(not_after) = summary.not_after {
             let state = if not_after <= now {

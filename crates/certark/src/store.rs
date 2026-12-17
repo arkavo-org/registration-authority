@@ -49,6 +49,7 @@ pub const LINEAGE_FILE: &str = "lineage.json";
 const ACCOUNT_KEY_FILE: &str = "account_key.pem";
 const ACCOUNT_META_FILE: &str = "account.json";
 const STAGING_PREFIX: &str = ".staging-";
+const TEMPORARY_LINK_PREFIX: &str = ".tmp-";
 
 /// The configuration directory, locked for one run.
 #[derive(Debug)]
@@ -272,15 +273,16 @@ impl AccountSlot {
         AccountKey::from_pkcs8_pem(self.key_type, &pem).map(Some)
     }
 
-    /// Writes a new account key with mode 0600. Never replaces a key.
+    /// Writes a new account key with mode 0600. Never replaces a key, and
+    /// never leaves part of one: a full disk must not leave a file that
+    /// every later run fails to parse.
     ///
     /// # Errors
     /// Fails if a key file already exists or cannot be written.
     pub fn save_key(&self, key: &AccountKey) -> Result<()> {
         let pem = key.to_pkcs8_pem()?;
-        fsx::write_new_file_at(&self.dir, ACCOUNT_KEY_FILE, PRIVATE_FILE, pem.as_bytes())
-            .map_err(|err| Error::io("cannot write the account key", err))?;
-        fsx::sync_dir(&self.dir).map_err(|err| Error::io("cannot sync the account directory", err))
+        fsx::create_complete_file_at(&self.dir, ACCOUNT_KEY_FILE, PRIVATE_FILE, pem.as_bytes())
+            .map_err(|err| Error::io("cannot write the account key", err))
     }
 
     /// Loads the account record, if the account is registered.
@@ -438,9 +440,10 @@ impl Lineage {
                 fsx::remove_flat_dir_at(&self.archive, &entry).map_err(io_error)?;
             }
         }
-        let temporary_link = format!(".{}.tmp-", self.name);
+        // One run at a time holds the lock, so any temporary link is a
+        // leftover.
         for entry in fsx::list_dir(&self.live).map_err(io_error)? {
-            if entry.starts_with(&temporary_link) {
+            if entry.starts_with(TEMPORARY_LINK_PREFIX) {
                 rustix::fs::unlinkat(&self.live, entry.as_str(), AtFlags::empty())
                     .map_err(|err| io_error(err.into()))?;
             }
@@ -465,13 +468,15 @@ impl Lineage {
     ///
     /// # Errors
     /// Fails, leaving the previous link in place, if the link cannot be
-    /// replaced or `live/<cert-name>` is not a link certark created.
+    /// replaced or `live/<cert-name>` is not a link certark created. An
+    /// error always means the previous pair is still live.
     pub fn switch(&self, published: &Published) -> Result<()> {
         // Refuses a foreign file or directory at the link's name.
         let _ = self.current_version()?;
+        // The temporary name does not include the certificate name, so a
+        // name of any accepted length fits in one path component.
         let temporary = format!(
-            ".{}.tmp-{}",
-            self.name,
+            "{TEMPORARY_LINK_PREFIX}{}",
             fsx::random_suffix().map_err(|err| Error::io("cannot name a temporary link", err))?
         );
         let target = format!("../archive/{}/{}", self.name, published.version);
@@ -483,7 +488,15 @@ impl Lineage {
             let _ = rustix::fs::unlinkat(&self.live, temporary.as_str(), AtFlags::empty());
             return Err(Error::io("cannot switch the live link", err));
         }
-        fsx::sync_dir(&self.live).map_err(|err| Error::io("cannot sync the live directory", err))
+        // The new pair is live from here on, so nothing below may report
+        // the switch as failed.
+        if let Err(err) = fsx::sync_dir(&self.live) {
+            tracing::warn!(
+                error = %err,
+                "the new certificate is live, but the directory could not be synced to disk"
+            );
+        }
+        Ok(())
     }
 
     /// Deletes every version except `keep`, so old private keys do not

@@ -95,6 +95,31 @@ pub(crate) fn write_new_file_at(dir: &OwnedFd, name: &str, mode: u32, bytes: &[u
     file.sync_all()
 }
 
+/// Creates `name` complete or not at all, and never replaces an existing
+/// file: the bytes go to a synced temporary file, which is then linked to
+/// `name`. A link fails if `name` exists, and a run that stops half way
+/// leaves no partial file under `name`.
+pub(crate) fn create_complete_file_at(
+    dir: &OwnedFd,
+    name: &str,
+    mode: u32,
+    bytes: &[u8],
+) -> io::Result<()> {
+    let prefix = format!(".{name}.tmp-");
+    for leftover in list_dir(dir)? {
+        if leftover.starts_with(&prefix) {
+            rustix::fs::unlinkat(dir, leftover.as_str(), AtFlags::empty())?;
+        }
+    }
+    let temporary = format!("{prefix}{}", random_suffix()?);
+    write_new_file_at(dir, &temporary, mode, bytes)?;
+    let linked = rustix::fs::linkat(dir, temporary.as_str(), dir, name, AtFlags::empty());
+    let removed = rustix::fs::unlinkat(dir, temporary.as_str(), AtFlags::empty());
+    linked?;
+    removed?;
+    sync_dir(dir)
+}
+
 /// Replaces `name` with a synced temporary file through one rename.
 pub(crate) fn replace_file_at(dir: &OwnedFd, name: &str, mode: u32, bytes: &[u8]) -> io::Result<()> {
     let temporary = format!(".{name}.tmp-{}", random_suffix()?);

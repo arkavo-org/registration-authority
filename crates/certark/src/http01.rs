@@ -320,10 +320,23 @@ impl Webroot {
         fsx::sync_dir(&self.challenge_dir).map_err(failed)
     }
 
+    /// Removes the files this run created. A file that cannot be removed
+    /// stays on the list, so `Drop` tries again, and is reported without
+    /// its name.
     fn cleanup(&mut self) {
-        for token in self.created.drain(..) {
-            let _ = rustix::fs::unlinkat(&self.challenge_dir, token.as_str(), AtFlags::empty());
-        }
+        let dir = &self.challenge_dir;
+        self.created.retain(|token| {
+            match rustix::fs::unlinkat(dir, token.as_str(), AtFlags::empty()) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => false,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %io::Error::from(err),
+                        "a challenge file could not be removed from the webroot"
+                    );
+                    true
+                }
+            }
+        });
     }
 }
 
