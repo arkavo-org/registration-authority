@@ -373,6 +373,7 @@ fn account_files_are_private_and_per_issuer() {
     let key = AccountKey::generate(AccountKeyType::Es256).unwrap();
     slot.save_key(&key).unwrap();
     assert_eq!(accounts.existing_key_types().unwrap(), [AccountKeyType::Es256]);
+    assert!(accounts.registered_key_types().unwrap().is_empty(), "a key alone is no account");
     let key_path = find_files(dir.path(), "account_key.pem").remove(0);
     assert_eq!(mode_of(&key_path), 0o600);
     assert_eq!(slot.load_key().unwrap().unwrap().thumbprint(), key.thumbprint());
@@ -387,6 +388,7 @@ fn account_files_are_private_and_per_issuer() {
     let account_url = AcmeUrl::parse("https://ra.example.test/acme/acct/1").unwrap();
     slot.save_meta(&account_url).unwrap();
     assert_eq!(slot.load_meta().unwrap().unwrap().account_url, account_url.as_str());
+    assert_eq!(accounts.registered_key_types().unwrap(), [AccountKeyType::Es256]);
     assert_eq!(mode_of(&find_files(dir.path(), "account.json").remove(0)), 0o600);
     assert_eq!(std::fs::read_dir(key_path.parent().unwrap()).unwrap().count(), 2);
 

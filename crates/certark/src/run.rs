@@ -299,9 +299,11 @@ async fn account(
     accounts: &AccountDir,
     options: &CertonlyOptions,
 ) -> Result<Account> {
+    // Without the flag: the registered account if there is exactly one.
+    // A key the server never accepted does not count as an account.
     let key_type = match options.account_key_type {
         Some(key_type) => key_type,
-        None => match accounts.existing_key_types()?.as_slice() {
+        None => match accounts.registered_key_types()?.as_slice() {
             [] => AccountKeyType::Es256,
             [only] => *only,
             several => {

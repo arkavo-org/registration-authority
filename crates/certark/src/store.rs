@@ -182,11 +182,25 @@ pub struct AccountDir {
 }
 
 impl AccountDir {
-    /// Key types that already have an account key on disk.
+    /// Key types with a registered account: a key and its record.
+    ///
+    /// # Errors
+    /// Fails if a directory cannot be inspected.
+    pub fn registered_key_types(&self) -> Result<Vec<AccountKeyType>> {
+        self.key_types_with(&[ACCOUNT_KEY_FILE, ACCOUNT_META_FILE])
+    }
+
+    /// Key types that have an account key on disk, registered or not. A
+    /// key without a record is what a run leaves when the server refuses
+    /// the registration or the run stops before the answer.
     ///
     /// # Errors
     /// Fails if a directory cannot be inspected.
     pub fn existing_key_types(&self) -> Result<Vec<AccountKeyType>> {
+        self.key_types_with(&[ACCOUNT_KEY_FILE])
+    }
+
+    fn key_types_with(&self, files: &[&str]) -> Result<Vec<AccountKeyType>> {
         let mut found = Vec::new();
         for key_type in AccountKeyType::ALL {
             let slot = match fsx::open_dir_at(&self.dir, key_type.as_str()) {
@@ -194,10 +208,13 @@ impl AccountDir {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(err) => return Err(Error::io("cannot open an account directory", err)),
             };
-            if fsx::entry_kind_at(&slot, ACCOUNT_KEY_FILE)
-                .map_err(|err| Error::io("cannot inspect an account directory", err))?
-                .is_some()
-            {
+            let mut complete = true;
+            for file in files {
+                complete &= fsx::entry_kind_at(&slot, file)
+                    .map_err(|err| Error::io("cannot inspect an account directory", err))?
+                    .is_some();
+            }
+            if complete {
                 found.push(key_type);
             }
         }

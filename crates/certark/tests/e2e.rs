@@ -249,6 +249,20 @@ async fn ml_dsa_account_keys_work_where_the_server_requires_them() {
     assert_eq!(err.acme_kind(), Some("badSignatureAlgorithm"), "{err}");
     assert_nothing_installed(config.path());
     assert!(find_files(config.path(), "account.json").is_empty(), "no account was recorded");
+
+    // The refused key stays on disk without a record. After a run with an
+    // ML-DSA key in the same directory, a run without the flag uses the
+    // one registered account.
+    assert_eq!(find_files(config.path(), "account_key.pem").len(), 1);
+    let mut options = ra.options(config.path(), &[NAME]);
+    options.account_key_type = Some(AccountKeyType::MlDsa65);
+    certonly(&options).await.unwrap();
+    assert_eq!(find_files(config.path(), "account_key.pem").len(), 2);
+    let again = certonly(&ra.options(config.path(), &[NAME])).await.unwrap();
+    assert_eq!(again.version, "0002");
+    let records = find_files(config.path(), "account.json");
+    assert_eq!(records.len(), 1);
+    assert!(records[0].parent().unwrap().ends_with("ml-dsa-65"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
