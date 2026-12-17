@@ -127,11 +127,33 @@ arkavo-ra [--config <PATH>] [OPTIONS]
 
 It works with `arkavo-ra` (profile `mtc`) and is written for Let's Encrypt's `mtcshortlived` profile. As of 2026-12-17 Let's Encrypt advertises that profile on staging only, not on production, and `certark` has read the staging directory but has not yet completed an issuance there.
 
+### Install
+
+With Homebrew, on macOS (Apple silicon) or Linux (x86_64 and arm64), from the first release that contains `certark` (the release after 0.1.2):
+
+```sh
+brew install arkavo-org/arkavo/certark
+certark --version
+```
+
+Homebrew installs the prebuilt binary from this repository's release. Each release archive is named `certark-<version>-<target>.tar.gz`, is listed in the release's `SHA256SUMS`, and carries a build provenance attestation:
+
+```sh
+gh attestation verify certark-<version>-aarch64-apple-darwin.tar.gz \
+  --repo arkavo-org/registration-authority \
+  --signer-workflow arkavo-org/release-workflows/.github/workflows/rust-release.yml \
+  --source-ref refs/tags/<version>
+```
+
+Or build it from a checkout:
+
 ```sh
 cargo build --locked --release --bin certark
 ```
 
 ### First Issuance
+
+`certark` keeps its files in `/etc/certark` and, with `--standalone`, listens on port 80, so it normally runs as root. `sudo` does not search Homebrew's directory, so name the binary: `sudo "$(brew --prefix)/bin/certark" certonly ...`. Keep the configuration directory outside the Homebrew prefix; under `sudo` `certark` refuses one inside it (see `--config-dir` below).
 
 Against `arkavo-ra`, which needs its root and post-quantum-only TLS:
 
