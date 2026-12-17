@@ -1,0 +1,458 @@
+//! The configuration directory: the pair switch, what a reader can see,
+//! pruning, and what certark refuses to touch. No network.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
+
+use arkavo_ca_api::{MlDsaKey, MlDsaLevel};
+use certark::Error;
+use certark::keys::{AccountKey, AccountKeyType};
+use certark::store::{CHAIN_FILE, ConfigDir, KEY_FILE, Lineage, LineageMeta, Published};
+use certark::url::AcmeUrl;
+use common::{CertAlgorithm, CertSpec, find_files, mode_of, unix_now};
+
+const NAME: &str = "svc.example.test";
+
+fn meta() -> LineageMeta {
+    LineageMeta {
+        directory: "https://ra.example.test/acme/directory".into(),
+        profile: "mtc".into(),
+        key_type: "ml-dsa-65".into(),
+        names: vec![NAME.into()],
+        not_after: "2030-01-01T00:00:00Z".into(),
+    }
+}
+
+/// Installs version `n` with recognisable contents.
+fn install(lineage: &Lineage, n: u32) -> Published {
+    let staging = lineage.stage(&format!("key-{n}")).unwrap();
+    staging.write_chain(&format!("chain-{n}"), &meta()).unwrap();
+    let published = staging.publish(lineage).unwrap();
+    lineage.switch(&published).unwrap();
+    published
+}
+
+/// What a reader that opens the two stable paths sees.
+fn pair(live: &Path) -> (String, String) {
+    (
+        std::fs::read_to_string(live.join(KEY_FILE)).unwrap(),
+        std::fs::read_to_string(live.join(CHAIN_FILE)).unwrap(),
+    )
+}
+
+fn old_pair() -> (String, String) {
+    ("key-1".into(), "chain-1".into())
+}
+
+fn staging_dirs(config: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(config.join("archive").join(NAME))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with('.'))
+        .collect()
+}
+
+#[test]
+fn the_pair_changes_in_one_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ConfigDir::open_locked(dir.path()).unwrap();
+    let lineage = config.lineage(NAME).unwrap();
+    let live = config.live_path(NAME);
+    assert_eq!(lineage.current_version().unwrap(), None);
+    install(&lineage, 1);
+    assert_eq!(pair(&live), old_pair());
+
+    // The new key is on disk, in a directory no reader looks at.
+    let staging = lineage.stage("key-2").unwrap();
+    assert_eq!(pair(&live), old_pair(), "after the new key is written");
+    assert_eq!(find_files(dir.path(), KEY_FILE).len(), 2);
+
+    staging.write_chain("chain-2", &meta()).unwrap();
+    assert_eq!(pair(&live), old_pair(), "after the new chain is written");
+
+    let published = staging.publish(&lineage).unwrap();
+    assert_eq!(published.version(), "0002");
+    assert_eq!(pair(&live), old_pair(), "after the version directory is complete");
+    assert_eq!(lineage.current_version().unwrap().as_deref(), Some("0001"));
+
+    // One rename of a symlink is the only step a reader can observe.
+    lineage.switch(&published).unwrap();
+    assert_eq!(pair(&live), ("key-2".into(), "chain-2".into()));
+    assert_eq!(lineage.current_version().unwrap().as_deref(), Some("0002"));
+    assert_eq!(
+        std::fs::read_link(&live).unwrap(),
+        Path::new("../archive").join(NAME).join("0002")
+    );
+
+    // Modes: the key is private, the chain is not, whatever the umask.
+    let version = std::fs::canonicalize(&live).unwrap();
+    assert_eq!(mode_of(&version), 0o700);
+    assert_eq!(mode_of(&version.join(KEY_FILE)), 0o600);
+    assert_eq!(mode_of(&version.join(CHAIN_FILE)), 0o644);
+    assert!(staging_dirs(dir.path()).is_empty());
+}
+
+#[test]
+fn a_run_that_stops_at_any_step_leaves_the_old_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ConfigDir::open_locked(dir.path()).unwrap();
+    let lineage = config.lineage(NAME).unwrap();
+    let live = config.live_path(NAME);
+    install(&lineage, 1);
+
+    // Stopped after the key was written: the error path drops the staging
+    // directory, and the new key goes with it.
+    drop(lineage.stage("key-2").unwrap());
+    assert_eq!(pair(&live), old_pair());
+    assert!(staging_dirs(dir.path()).is_empty());
+    assert_eq!(find_files(dir.path(), KEY_FILE).len(), 1);
+
+    // Stopped after the chain was written.
+    let staging = lineage.stage("key-2").unwrap();
+    staging.write_chain("chain-2", &meta()).unwrap();
+    drop(staging);
+    assert_eq!(pair(&live), old_pair());
+    assert!(staging_dirs(dir.path()).is_empty());
+
+    // Killed with a staging directory on disk: `Drop` never ran. The old
+    // pair is live, and the next run removes the leftover.
+    let staging = lineage.stage("key-2").unwrap();
+    staging.write_chain("chain-2", &meta()).unwrap();
+    std::mem::forget(staging);
+    assert_eq!(staging_dirs(dir.path()).len(), 1);
+    assert_eq!(pair(&live), old_pair());
+    let staging = lineage.stage("key-3").unwrap();
+    assert_eq!(staging_dirs(dir.path()).len(), 1, "only the new staging directory");
+    drop(staging);
+
+    // Killed between publishing the version and switching: the version is
+    // complete but not live.
+    let staging = lineage.stage("key-2").unwrap();
+    staging.write_chain("chain-2", &meta()).unwrap();
+    let unused = staging.publish(&lineage).unwrap();
+    assert_eq!(unused.version(), "0002");
+    assert_eq!(pair(&live), old_pair());
+    assert_eq!(lineage.current_version().unwrap().as_deref(), Some("0001"));
+
+    // The next run takes the next number and removes the unused version.
+    let published = install(&lineage, 3);
+    assert_eq!(published.version(), "0003");
+    lineage.prune(&["0003", "0001"]).unwrap();
+    assert_eq!(pair(&live), ("key-3".into(), "chain-3".into()));
+    let archive = dir.path().join("archive").join(NAME);
+    assert!(archive.join("0001").is_dir());
+    assert!(!archive.join("0002").exists());
+    assert!(archive.join("0003").is_dir());
+}
+
+#[test]
+fn a_failed_switch_leaves_the_old_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ConfigDir::open_locked(dir.path()).unwrap();
+    let lineage = config.lineage(NAME).unwrap();
+    let live = config.live_path(NAME);
+    install(&lineage, 1);
+    let staging = lineage.stage("key-2").unwrap();
+    staging.write_chain("chain-2", &meta()).unwrap();
+    let published = staging.publish(&lineage).unwrap();
+
+    // root ignores directory permissions, so this step needs another user.
+    if !rustix::process::geteuid().is_root() {
+        let live_dir = dir.path().join("live");
+        std::fs::set_permissions(&live_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let err = lineage.switch(&published).unwrap_err();
+        std::fs::set_permissions(&live_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(err, Error::Io { .. }), "{err}");
+        assert_eq!(pair(&live), old_pair());
+        assert_eq!(std::fs::read_dir(&live_dir).unwrap().count(), 1, "no temporary link left");
+    }
+
+    // Something that is not certark's link at the stable name is not replaced.
+    std::fs::remove_file(&live).unwrap();
+    std::fs::create_dir(&live).unwrap();
+    std::fs::write(live.join("mine"), "keep").unwrap();
+    let err = lineage.switch(&published).unwrap_err();
+    assert!(matches!(err, Error::Store(_)), "{err}");
+    assert_eq!(std::fs::read_to_string(live.join("mine")).unwrap(), "keep");
+    std::fs::remove_dir_all(&live).unwrap();
+    std::os::unix::fs::symlink("/etc", &live).unwrap();
+    let err = lineage.switch(&published).unwrap_err();
+    assert!(matches!(err, Error::Store(_)), "{err}");
+    assert_eq!(std::fs::read_link(&live).unwrap(), Path::new("/etc"));
+}
+
+#[test]
+fn old_versions_are_pruned_to_the_current_and_the_previous() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ConfigDir::open_locked(dir.path()).unwrap();
+    let lineage = config.lineage(NAME).unwrap();
+    let mut previous: Option<String> = None;
+    for n in 1..=4 {
+        let published = install(&lineage, n);
+        let mut keep = vec![published.version()];
+        if let Some(previous) = &previous {
+            keep.push(previous);
+        }
+        lineage.prune(&keep).unwrap();
+        previous = Some(published.version().to_owned());
+    }
+    let mut versions: Vec<String> = std::fs::read_dir(dir.path().join("archive").join(NAME))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    versions.sort();
+    assert_eq!(versions, ["0003", "0004"]);
+    assert_eq!(find_files(dir.path(), KEY_FILE).len(), 2);
+}
+
+/// A reader that resolves the directory once and reads both files from it
+/// never sees a mixed pair.
+#[test]
+fn a_reader_that_resolves_the_directory_once_always_gets_a_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ConfigDir::open_locked(dir.path()).unwrap();
+    let lineage = config.lineage(NAME).unwrap();
+    let live = config.live_path(NAME);
+    install(&lineage, 1);
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut reads = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                let Ok(version) = std::fs::canonicalize(&live) else {
+                    continue;
+                };
+                // A version this old may have been pruned; a reader starts over.
+                let (Ok(key), Ok(chain)) = (
+                    std::fs::read_to_string(version.join(KEY_FILE)),
+                    std::fs::read_to_string(version.join(CHAIN_FILE)),
+                ) else {
+                    continue;
+                };
+                assert_eq!(
+                    key.trim_start_matches("key-"),
+                    chain.trim_start_matches("chain-"),
+                    "a mixed pair was read"
+                );
+                reads += 1;
+            }
+            reads
+        })
+    };
+    let mut previous = "0001".to_owned();
+    for n in 2..=200 {
+        let published = install(&lineage, n);
+        lineage.prune(&[published.version(), &previous]).unwrap();
+        previous = published.version().to_owned();
+    }
+    stop.store(true, Ordering::Relaxed);
+    assert!(reader.join().unwrap() > 0, "the reader read at least one pair");
+}
+
+/// A reader that opens the two stable paths separately can read across a
+/// switch. It detects that by comparing the key with the certificate and
+/// reads again, which the README tells readers to do.
+#[test]
+fn a_reader_that_opens_the_files_separately_checks_and_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ConfigDir::open_locked(dir.path()).unwrap();
+    let lineage = config.lineage(NAME).unwrap();
+    let live = config.live_path(NAME);
+    install(&lineage, 1);
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let (mut pairs, mut retries) = (0u32, 0u32);
+            while !stop.load(Ordering::Relaxed) {
+                let mut attempts = 0;
+                loop {
+                    attempts += 1;
+                    assert!(attempts < 1000, "a matching pair was never read");
+                    let key = std::fs::read_to_string(live.join(KEY_FILE)).unwrap();
+                    std::thread::yield_now();
+                    let chain = std::fs::read_to_string(live.join(CHAIN_FILE)).unwrap();
+                    if key.trim_start_matches("key-") == chain.trim_start_matches("chain-") {
+                        break;
+                    }
+                    retries += 1;
+                }
+                pairs += 1;
+            }
+            (pairs, retries)
+        })
+    };
+    let mut previous = "0001".to_owned();
+    for n in 2..=200 {
+        let published = install(&lineage, n);
+        lineage.prune(&[published.version(), &previous]).unwrap();
+        previous = published.version().to_owned();
+    }
+    stop.store(true, Ordering::Relaxed);
+    let (pairs, _retries) = reader.join().unwrap();
+    assert!(pairs > 0);
+}
+
+#[test]
+fn hostile_certificate_names_are_refused() {
+    let outer = tempfile::tempdir().unwrap();
+    let dir = outer.path().join("config");
+    let config = ConfigDir::open_locked(&dir).unwrap();
+    for name in [
+        "", ".", "..", "../escape", "a/b", "/etc", ".hidden", "-flag", "a b", "a\0b", "a\nb",
+        "naïve.example", &"a".repeat(254),
+    ] {
+        assert!(config.lineage(name).is_err(), "accepted {name:?}");
+    }
+    assert!(!outer.path().join("escape").exists());
+    let created: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name != ".lock")
+        .collect();
+    assert!(created.is_empty(), "created {created:?}");
+}
+
+#[test]
+fn the_configuration_directory_must_be_private_and_unshared() {
+    let outer = tempfile::tempdir().unwrap();
+
+    // Created with mode 0700, including missing parents.
+    let fresh = outer.path().join("a/b/config");
+    let config = ConfigDir::open_locked(&fresh).unwrap();
+    assert_eq!(mode_of(&fresh), 0o700);
+
+    // One run at a time.
+    let err = ConfigDir::open_locked(&fresh).unwrap_err();
+    assert!(err.to_string().contains("another certark run"), "{err}");
+    drop(config);
+    ConfigDir::open_locked(&fresh).unwrap();
+
+    // Writable by others.
+    let loose = outer.path().join("loose");
+    std::fs::create_dir(&loose).unwrap();
+    std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let err = ConfigDir::open_locked(&loose).unwrap_err();
+    assert!(err.to_string().contains("writable by group or others"), "{err}");
+
+    // A symlink in place of the directory, or of a directory inside it.
+    let target = outer.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    let link = outer.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(ConfigDir::open_locked(&link).is_err());
+    let config_path = outer.path().join("config");
+    let config = ConfigDir::open_locked(&config_path).unwrap();
+    std::os::unix::fs::symlink(&target, config_path.join("archive")).unwrap();
+    assert!(config.lineage(NAME).is_err());
+    std::os::unix::fs::symlink(&target, config_path.join("accounts")).unwrap();
+    let server = AcmeUrl::parse("https://ra.example.test/acme/directory").unwrap();
+    assert!(config.accounts(&server).is_err());
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0, "nothing written through a link");
+}
+
+#[test]
+fn account_files_are_private_and_per_issuer() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ConfigDir::open_locked(dir.path()).unwrap();
+    let server = AcmeUrl::parse("https://ra.example.test/acme/directory").unwrap();
+    let other = AcmeUrl::parse("https://acme-staging-v02.api.letsencrypt.org/directory").unwrap();
+    let accounts = config.accounts(&server).unwrap();
+    assert!(accounts.existing_key_types().unwrap().is_empty());
+
+    let slot = accounts.slot(AccountKeyType::Es256).unwrap();
+    assert!(slot.load_key().unwrap().is_none());
+    let key = AccountKey::generate(AccountKeyType::Es256).unwrap();
+    slot.save_key(&key).unwrap();
+    assert_eq!(accounts.existing_key_types().unwrap(), [AccountKeyType::Es256]);
+    let key_path = find_files(dir.path(), "account_key.pem").remove(0);
+    assert_eq!(mode_of(&key_path), 0o600);
+    assert_eq!(slot.load_key().unwrap().unwrap().thumbprint(), key.thumbprint());
+
+    // A key is never replaced.
+    let second = AccountKey::generate(AccountKeyType::Es256).unwrap();
+    assert!(slot.save_key(&second).is_err());
+    assert_eq!(slot.load_key().unwrap().unwrap().thumbprint(), key.thumbprint());
+
+    // The record is written through a rename and is private.
+    assert!(slot.load_meta().unwrap().is_none());
+    let account_url = AcmeUrl::parse("https://ra.example.test/acme/acct/1").unwrap();
+    slot.save_meta(&account_url).unwrap();
+    assert_eq!(slot.load_meta().unwrap().unwrap().account_url, account_url.as_str());
+    assert_eq!(mode_of(&find_files(dir.path(), "account.json").remove(0)), 0o600);
+    assert_eq!(std::fs::read_dir(key_path.parent().unwrap()).unwrap().count(), 2);
+
+    // Another issuer has its own directory and no account yet.
+    assert!(config.accounts(&other).unwrap().existing_key_types().unwrap().is_empty());
+
+    // A key file others can read, or a symlink, is refused.
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let err = slot.load_key().unwrap_err();
+    assert!(err.to_string().contains("expected mode 0600"), "{err}");
+    let moved = dir.path().join("moved.pem");
+    std::fs::rename(&key_path, &moved).unwrap();
+    std::fs::set_permissions(&moved, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&moved, &key_path).unwrap();
+    let err = slot.load_key().unwrap_err();
+    assert!(err.to_string().contains("symlink"), "{err}");
+}
+
+#[test]
+fn downloaded_chains_are_checked_against_the_order() {
+    let key = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
+    let public = key.public_key();
+    let names = vec!["a.example.test".to_owned(), "b.example.test".to_owned()];
+    let good = CertSpec::mtc(&public.spki_der(), &names);
+    let check = |pem: &str| certark::chain::validate(pem, public, &names, SystemTime::now());
+
+    let leaf = check(&good.pem()).unwrap();
+    assert!(leaf.is_mtc);
+    assert_eq!(leaf.not_after, Duration::from_secs(good.not_after));
+    // An issuer certificate after the leaf is fine.
+    check(&format!("{}{}", good.pem(), good.pem())).unwrap();
+
+    let refused = |spec: &CertSpec, expected: &str| {
+        let err = check(&spec.pem()).unwrap_err();
+        assert!(matches!(err, Error::Certificate(_)), "{err}");
+        assert!(err.to_string().contains(expected), "expected {expected:?} in {err}");
+    };
+    let other_key = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
+    refused(&CertSpec::mtc(&other_key.public_key().spki_der(), &names), "different key");
+    refused(&CertSpec::mtc(&public.spki_der(), &names[..1]), "exactly the requested names");
+    let mut extra = names.clone();
+    extra.push("c.example.test".into());
+    refused(&CertSpec::mtc(&public.spki_der(), &extra), "exactly the requested names");
+    let mut expired = good.clone();
+    expired.not_before = unix_now() - 200;
+    expired.not_after = unix_now() - 100;
+    refused(&expired, "expired");
+    let mut future = good.clone();
+    future.not_before = unix_now() + 3600;
+    refused(&future, "not valid yet");
+    let mut classical = good.clone();
+    classical.algorithm = CertAlgorithm::MlDsa65;
+    refused(&classical, "not a Merkle Tree Certificate");
+    let mut with_null = good.clone();
+    with_null.algorithm = CertAlgorithm::MtcProofWithNull;
+    refused(&with_null, "not a Merkle Tree Certificate");
+
+    // Anything in the response that is not a certificate.
+    let private = key.to_pkcs8_pem().unwrap();
+    for pem in [
+        format!("{}{}", good.pem(), private.as_str()),
+        format!("{}{}", private.as_str(), good.pem()),
+        format!("{}-----BEGIN CERTIFICATE-----\nAAEC\n-----END CERTIFICATE-----\n", good.pem()),
+        format!("<html>{}</html>", good.pem()),
+        String::new(),
+    ] {
+        assert!(matches!(check(&pem), Err(Error::Certificate(_))));
+    }
+}
