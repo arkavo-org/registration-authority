@@ -172,7 +172,10 @@ mod tests {
             }],
         }))
         .unwrap();
-        let text = format!("{order:?} {order:#?} {authorization:?} {:?}", authorization.challenges);
+        let text = format!(
+            "{order:?} {order:#?} {authorization:?} {:?} {:?} {:?}",
+            authorization.challenges, authorization.identifier, order.identifiers
+        );
         assert!(!text.contains(token), "{text}");
         assert!(text.contains("Order") && text.contains("Authorization"), "{text}");
     }

@@ -133,8 +133,10 @@ pub async fn certonly(options: &CertonlyOptions) -> Result<Issued> {
     let mut deadline = std::pin::pin!(tokio::time::sleep(options.timing.deadline));
     let mut timed = true;
     loop {
+        // In this order every time: a signal or a passed deadline that is
+        // already there when the run could go on wins over the run.
         tokio::select! {
-            outcome = &mut run => return outcome,
+            biased;
             () = &mut signal => return Err(Error::Interrupted),
             () = &mut deadline, if timed => {
                 if !obtained.load(Ordering::Relaxed) {
@@ -142,6 +144,7 @@ pub async fn certonly(options: &CertonlyOptions) -> Result<Issued> {
                 }
                 timed = false;
             }
+            outcome = &mut run => return outcome,
         }
     }
     // On a signal or at the deadline `run` is dropped: the webroot
@@ -237,23 +240,29 @@ async fn run(options: &CertonlyOptions, obtained: &AtomicBool) -> Result<Issued>
     )
     .await?;
     let pem = client.certificate(&account, &certificate_url).await?;
-    let leaf = chain::validate(&pem, subscriber.public_key(), &names, SystemTime::now())?;
+    chain::validate(&pem, subscriber.public_key(), &names, SystemTime::now())?;
     obtained.store(true, Ordering::Relaxed);
 
     // A certificate whose validity starts a little ahead of this host's
     // clock is installed when it starts, not before: until then it would
-    // replace a working certificate with one that clients refuse.
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    if leaf.not_before > now {
+    // replace a working certificate with one that clients refuse. The
+    // chain is checked again against the clock after every wait, so the
+    // certificate that is installed is valid at that moment, whatever the
+    // clock did and however short its validity is.
+    let leaf = loop {
+        let now = SystemTime::now();
+        let leaf = chain::validate(&pem, subscriber.public_key(), &names, now)?;
+        let now = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+        if leaf.not_before <= now {
+            break leaf;
+        }
         let wait = leaf.not_before.saturating_sub(now) + Duration::from_secs(1);
         tracing::info!(
             seconds = wait.as_secs(),
             "the certificate is not valid yet; waiting before installing it"
         );
         tokio::time::sleep(wait).await;
-    }
+    };
 
     let meta = LineageMeta {
         directory: server.canonical(),

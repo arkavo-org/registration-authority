@@ -147,15 +147,16 @@ impl Redactor {
         let mut out = String::new();
         let mut shown = 0;
         while let Some(next) = rest.chars().next() {
-            if shown >= MAX_DISPLAY_CHARS {
+            let secret = secrets
+                .known
+                .iter()
+                .find(|secret| rest.starts_with(secret.as_str()));
+            let width = if secret.is_some() { REDACTED.len() } else { 1 };
+            if shown + width > MAX_DISPLAY_CHARS {
                 out.push('…');
                 break;
             }
-            if let Some(secret) = secrets
-                .known
-                .iter()
-                .find(|secret| rest.starts_with(secret.as_str()))
-            {
+            if let Some(secret) = secret {
                 out.push_str(REDACTED);
                 shown += REDACTED.len();
                 rest = &rest[secret.len()..];
@@ -276,7 +277,9 @@ mod tests {
             redactor.add(secret);
         }
         let scrubbed = redactor.scrub(&"a".repeat(100_000));
-        assert!(scrubbed.chars().count() <= 400 + 10 + 1, "{}", scrubbed.len());
+        assert_eq!(scrubbed.chars().count(), 400 + 1, "400 characters and the ellipsis");
+        let exact = redactor.scrub(&format!("{}a", "x".repeat(399)));
+        assert_eq!(exact.chars().count(), 399 + 1, "a marker that does not fit is left out");
         assert_eq!(redactor.scrub("xyz"), "xyz");
         assert_eq!(redactor.scrub("x-a-z"), "x-[redacted]-z");
         // A control character inside the text does not hide a secret.

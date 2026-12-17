@@ -31,6 +31,34 @@ use self::jws::KeyId;
 use self::types::{Authorization, DirectoryDocument, Order, Problem};
 
 const MAX_JSON: usize = 256 * 1024;
+/// The error types of RFC 8555 §6.7 and of the profiles draft.
+const ERROR_TYPES: [&str; 25] = [
+    "accountDoesNotExist",
+    "alreadyRevoked",
+    "badCSR",
+    "badNonce",
+    "badPublicKey",
+    "badRevocationReason",
+    "badSignatureAlgorithm",
+    "caa",
+    "compound",
+    "connection",
+    "dns",
+    "externalAccountRequired",
+    "incorrectResponse",
+    "invalidContact",
+    "invalidProfile",
+    "malformed",
+    "orderNotReady",
+    "rateLimited",
+    "rejectedIdentifier",
+    "serverInternal",
+    "tls",
+    "unauthorized",
+    "unsupportedContact",
+    "unsupportedIdentifier",
+    "userActionRequired",
+];
 /// The most challenges one authorization may offer. Servers offer three.
 const MAX_CHALLENGES: usize = 16;
 const MAX_PEM: usize = 1024 * 1024;
@@ -496,7 +524,7 @@ impl AcmeClient {
         let kind = kind.strip_prefix(ERROR_PREFIX).unwrap_or(kind);
         Error::Acme {
             status: response.status.as_u16(),
-            kind: self.redactor.scrub(kind),
+            kind: error_kind(kind, &self.redactor),
             detail: self.redactor.scrub(problem.detail.as_deref().unwrap_or("no detail")),
         }
     }
@@ -609,6 +637,16 @@ fn parse_json<T: DeserializeOwned>(response: &HttpResponse) -> Result<T> {
         .map_err(|_| Error::Protocol("the server's answer is not the expected JSON".into()))
 }
 
+/// The kind of a problem, for [`Error::Acme`]. What certark does next
+/// depends on it, so a registered error type is kept as it is whatever the
+/// redactor holds. Anything else is the server's text and is only shown.
+fn error_kind(kind: &str, redactor: &Redactor) -> String {
+    match ERROR_TYPES.into_iter().find(|known| *known == kind) {
+        Some(known) => known.to_owned(),
+        None => redactor.scrub(kind),
+    }
+}
+
 fn problem_kind(response: &HttpResponse) -> Option<String> {
     let problem: Problem = serde_json::from_slice(&response.body).ok()?;
     let kind = problem.kind?;
@@ -619,13 +657,11 @@ fn problem_kind(response: &HttpResponse) -> Option<String> {
 /// MUST ignore invalid nonce values).
 fn nonce_from(headers: &HeaderMap) -> Option<String> {
     let value = headers.get("replay-nonce")?.to_str().ok()?;
-    // A base64url string never has a length of 1 modulo 4.
+    // The same decoder as for every other base64url value: no padding, and
+    // no stray bits at the end.
     let valid = !value.is_empty()
         && value.len() <= 512
-        && value.len() % 4 != 1
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        && URL_SAFE_NO_PAD.decode(value).is_ok();
     valid.then(|| value.to_owned())
 }
 
@@ -687,7 +723,10 @@ mod tests {
     use http::HeaderMap;
     use serde_json::json;
 
-    use super::{new_account_payload, new_order_payload, nonce_from, parse_retry_after};
+    use super::{
+        error_kind, new_account_payload, new_order_payload, nonce_from, parse_retry_after,
+    };
+    use crate::secret::Redactor;
 
     #[test]
     fn contact_is_sent_as_one_mailto_uri() {
@@ -737,13 +776,27 @@ mod tests {
         }
     }
 
+    /// Hiding the server's text must not change what certark does next.
+    #[test]
+    fn a_known_error_type_survives_a_full_redactor() {
+        let redactor = Redactor::default();
+        for n in 0..300 {
+            redactor.add(&format!("token-{n}"));
+        }
+        redactor.add("orderNotReady");
+        assert_eq!(error_kind("orderNotReady", &redactor), "orderNotReady");
+        assert_eq!(error_kind("badNonce", &redactor), "badNonce");
+        let other = error_kind("token-1", &redactor);
+        assert!(!other.contains("token-1"), "{other}");
+    }
+
     #[test]
     fn invalid_nonces_are_ignored() {
         let mut headers = HeaderMap::new();
         assert_eq!(nonce_from(&headers), None);
-        headers.insert("replay-nonce", "abc-DEF_123".parse().unwrap());
-        assert_eq!(nonce_from(&headers).as_deref(), Some("abc-DEF_123"));
-        for bad in ["a b", "a=", "a.b", "a/b", "abcde", "a"] {
+        headers.insert("replay-nonce", "abc-DEF_120".parse().unwrap());
+        assert_eq!(nonce_from(&headers).as_deref(), Some("abc-DEF_120"));
+        for bad in ["a b", "a=", "a.b", "a/b", "abcde", "a", "abc-DEF_123"] {
             headers.insert("replay-nonce", bad.parse().unwrap());
             assert_eq!(nonce_from(&headers), None, "{bad}");
         }
