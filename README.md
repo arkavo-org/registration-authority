@@ -158,7 +158,10 @@ Behaviour:
 - **TLS to the ACME server.** TLS 1.3 only, `aws-lc-rs`. `X25519MLKEM768` is offered first and ML-DSA-44/65/87 signatures are verified, so the client connects to `arkavo-ra` (post-quantum key exchange only); ECDSA and RSA chains verify as well. Without `--server-root` the platform's root certificates are loaded (`rustls-native-certs`) and the chain is verified against them.
 - **Errors.** An ACME problem document is reported with its type and detail, e.g. `creating the order: ACME problem urn:ietf:params:acme:error:rejectedIdentifier: ...`. A failed authorization names the identifier and the problem on its challenge. The exit status is 1 and nothing is written to `--out-dir`.
 
-Tested against an in-process `arkavo-ra` only (`crates/arkavo-acme/tests/issue.rs`). **Let's Encrypt's Merkle Tree Certificate profile (`mtcshortlived`, ML-DSA-44 subscriber keys only, staging only) is untested**, and so is Pebble.
+The automated tests run against an in-process `arkavo-ra` (`crates/arkavo-acme/tests/issue.rs`). Two other servers were tried by hand on 2026-12-17 and are not in CI:
+
+- **Pebble 2.10.3** (`http-01`, `--server-root test/certs/pebble.minica.pem`): ML-DSA-44, -65 and -87 subscriber keys, with the issuing key both `ecdsa` and `mldsa`; profile selection, an unknown profile, account reuse, and a failed validation.
+- **Let's Encrypt staging**, profile `mtcshortlived` with `--key-type ml-dsa-44` (the only key type that profile takes): one standalone Merkle Tree Certificate issued over `http-01`. Let's Encrypt production does not offer the profile.
 
 Not in this increment (tracked in #32): RFC 9964 ML-DSA account keys and key rollover, `CertificatePropertyList` download, the landmark-relative alternate certificate, RFC 9773 ARI, a `renew` mode with a deploy hook, `dns-01` and `tls-alpn-01`. `Retry-After` on order polls is not read yet; the backoff above applies instead. Account requests are signed by `instant-acme` (ES256 only), kept behind one module so an in-crate RFC 9964 signer can replace it.
 
