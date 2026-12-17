@@ -1,0 +1,217 @@
+//! File operations relative to an open directory, so that no later path
+//! lookup can be redirected through a symlink. Every open of a file or
+//! subdirectory uses `O_NOFOLLOW`, and checks run on the open descriptor.
+
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::Path;
+
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
+use zeroize::Zeroizing;
+
+use crate::error::{Error, Result};
+
+const DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC);
+
+/// Opens a directory by path. The path's last component may be a symlink
+/// only when `follow` is set.
+pub(crate) fn open_dir(path: &Path, follow: bool) -> io::Result<OwnedFd> {
+    let flags = if follow {
+        DIR_FLAGS
+    } else {
+        DIR_FLAGS.union(OFlags::NOFOLLOW)
+    };
+    Ok(rustix::fs::open(path, flags, Mode::empty())?)
+}
+
+/// Opens `name` in `dir` as a directory, refusing a symlink.
+pub(crate) fn open_dir_at(dir: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
+    Ok(rustix::fs::openat(
+        dir,
+        name,
+        DIR_FLAGS.union(OFlags::NOFOLLOW),
+        Mode::empty(),
+    )?)
+}
+
+/// Creates `name` in `dir` if it is missing and opens it. A directory this
+/// call creates gets exactly `mode`, whatever the umask.
+pub(crate) fn ensure_dir_at(dir: &OwnedFd, name: &str, mode: u32) -> io::Result<OwnedFd> {
+    let created = match rustix::fs::mkdirat(dir, name, Mode::from_bits_truncate(mode_bits(mode))) {
+        Ok(()) => true,
+        Err(rustix::io::Errno::EXIST) => false,
+        Err(err) => return Err(err.into()),
+    };
+    let fd = open_dir_at(dir, name)?;
+    if created {
+        rustix::fs::fchmod(&fd, Mode::from_bits_truncate(mode_bits(mode)))?;
+    }
+    Ok(fd)
+}
+
+/// Requires `fd` to be a directory owned by the effective user and not
+/// writable by group or others.
+pub(crate) fn check_private_dir(fd: &OwnedFd, what: &str) -> Result<()> {
+    let stat = rustix::fs::fstat(fd).map_err(|err| Error::io(format!("cannot inspect {what}"), err))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return Err(Error::Store(format!("{what} is not a directory")));
+    }
+    if stat.st_uid != rustix::process::geteuid().as_raw() {
+        return Err(Error::Store(format!(
+            "{what} is not owned by the user running certark"
+        )));
+    }
+    if Mode::from_raw_mode(stat.st_mode).intersects(Mode::WGRP | Mode::WOTH) {
+        return Err(Error::Store(format!(
+            "{what} is writable by group or others"
+        )));
+    }
+    Ok(())
+}
+
+/// Creates a new file with exactly `mode`. Fails if anything is already at
+/// that name, including a symlink. The mode is applied at creation, so a
+/// private file is never readable by others, and then set again on the
+/// descriptor so a wider mode is not narrowed by the umask.
+pub(crate) fn create_file_at(dir: &OwnedFd, name: &str, mode: u32) -> io::Result<File> {
+    let mode = Mode::from_bits_truncate(mode_bits(mode));
+    let fd = rustix::fs::openat(
+        dir,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        mode,
+    )?;
+    rustix::fs::fchmod(&fd, mode)?;
+    Ok(File::from(fd))
+}
+
+/// Creates a new file, writes `bytes` and syncs it.
+pub(crate) fn write_new_file_at(dir: &OwnedFd, name: &str, mode: u32, bytes: &[u8]) -> io::Result<()> {
+    let mut file = create_file_at(dir, name, mode)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Replaces `name` with a synced temporary file through one rename.
+pub(crate) fn replace_file_at(dir: &OwnedFd, name: &str, mode: u32, bytes: &[u8]) -> io::Result<()> {
+    let temporary = format!(".{name}.tmp-{}", random_suffix()?);
+    write_new_file_at(dir, &temporary, mode, bytes)?;
+    if let Err(err) = rustix::fs::renameat(dir, temporary.as_str(), dir, name) {
+        let _ = rustix::fs::unlinkat(dir, temporary.as_str(), AtFlags::empty());
+        return Err(err.into());
+    }
+    sync_dir(dir)
+}
+
+/// Reads a private file: a regular file, owned by the effective user, with
+/// no access for group or others, opened without following a symlink.
+/// `Ok(None)` if there is no such file.
+pub(crate) fn read_private_file_at(
+    dir: &OwnedFd,
+    name: &str,
+    max: u64,
+    what: &str,
+) -> Result<Option<Zeroizing<String>>> {
+    let fd = match rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::MLINK) => {
+            return Err(Error::Store(format!("{what} is a symlink")));
+        }
+        Err(err) => return Err(Error::io(format!("cannot open {what}"), err)),
+    };
+    let stat = rustix::fs::fstat(&fd).map_err(|err| Error::io(format!("cannot inspect {what}"), err))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(Error::Store(format!("{what} is not a regular file")));
+    }
+    if stat.st_uid != rustix::process::geteuid().as_raw() {
+        return Err(Error::Store(format!(
+            "{what} is not owned by the user running certark"
+        )));
+    }
+    if Mode::from_raw_mode(stat.st_mode).intersects(Mode::RWXG | Mode::RWXO) {
+        return Err(Error::Store(format!(
+            "{what} is accessible by group or others; expected mode 0600"
+        )));
+    }
+    let mut raw = Zeroizing::new(Vec::new());
+    File::from(fd)
+        .take(max + 1)
+        .read_to_end(&mut raw)
+        .map_err(|err| Error::io(format!("cannot read {what}"), err))?;
+    if raw.len() as u64 > max {
+        return Err(Error::Store(format!("{what} is too large")));
+    }
+    let text = String::from_utf8(std::mem::take(&mut *raw))
+        .map_err(|_| Error::Store(format!("{what} is not text")))?;
+    Ok(Some(Zeroizing::new(text)))
+}
+
+/// Flushes a directory's entries to disk.
+pub(crate) fn sync_dir(dir: &OwnedFd) -> io::Result<()> {
+    Ok(rustix::fs::fsync(dir)?)
+}
+
+/// Names in a directory, without `.` and `..`.
+pub(crate) fn list_dir(dir: &OwnedFd) -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in Dir::read_from(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name != "." && name != ".." {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+/// Removes a directory of plain files, one level deep, without following
+/// symlinks. This is the shape of a version or staging directory.
+pub(crate) fn remove_flat_dir_at(dir: &OwnedFd, name: &str) -> io::Result<()> {
+    match open_dir_at(dir, name) {
+        Ok(fd) => {
+            for entry in list_dir(&fd)? {
+                rustix::fs::unlinkat(&fd, entry.as_str(), AtFlags::empty())?;
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    }
+    Ok(rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR)?)
+}
+
+/// Eight random bytes as hex, for temporary names.
+pub(crate) fn random_suffix() -> io::Result<String> {
+    let mut bytes = [0u8; 8];
+    aws_lc_rs::rand::fill(&mut bytes)
+        .map_err(|_| io::Error::other("the random number generator failed"))?;
+    Ok(arkavo_ca_api::keys::hex_lower(&bytes))
+}
+
+/// Whether `name` in `dir` exists, and if so whether it is a symlink.
+pub(crate) fn entry_kind_at(dir: &impl AsFd, name: &str) -> io::Result<Option<FileType>> {
+    match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(Some(FileType::from_raw_mode(stat.st_mode))),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+fn mode_bits(mode: u32) -> rustix::fs::RawMode {
+    // `mode_t` is 16 bits on these systems; permission bits always fit.
+    rustix::fs::RawMode::try_from(mode & 0o7777).unwrap_or(0)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
+fn mode_bits(mode: u32) -> rustix::fs::RawMode {
+    mode & 0o7777
+}

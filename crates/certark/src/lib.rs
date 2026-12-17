@@ -10,7 +10,9 @@
 
 pub mod acme;
 mod error;
+mod fsx;
 pub mod http;
+pub mod http01;
 pub mod keys;
 pub mod names;
 pub mod profile;
