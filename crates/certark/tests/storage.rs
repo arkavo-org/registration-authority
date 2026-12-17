@@ -458,3 +458,32 @@ fn downloaded_chains_are_checked_against_the_order() {
         assert!(matches!(check(&pem), Err(Error::Certificate(_))));
     }
 }
+
+/// `fixtures/arkavo-ca-mtc.pem` was encoded by `SubscriberCertificate::to_der`
+/// in certificate-authority's `mtc` crate (revision 36ec080, the one this
+/// workspace pins) for two names and a placeholder ML-DSA-65 public key. Its
+/// proof holds placeholder cosignatures. certark's tests cannot build one
+/// themselves: that crate depends on a git source `deny.toml` does not allow.
+#[test]
+fn a_certificate_encoded_by_arkavo_ca_is_recognised() {
+    let pem = include_str!("fixtures/arkavo-ca-mtc.pem");
+    let certificates = certark::chain::parse_chain(pem).unwrap();
+    assert_eq!(certificates.len(), 1);
+    let leaf = certark::chain::inspect(&certificates[0]).unwrap();
+    assert!(leaf.is_mtc, "id-alg-mtcProof with absent parameters in both fields");
+    assert_eq!(
+        leaf.names.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["a.example.test", "b.example.test"]
+    );
+    assert_eq!(certark::chain::format_time(leaf.not_before), "2026-12-17T00:00:00Z");
+    assert_eq!(certark::chain::format_time(leaf.not_after), "2026-12-24T00:00:00Z");
+
+    // The whole check, at a time inside the validity period.
+    let public = arkavo_ca_api::MlDsaPublicKey::from_spki_der(&leaf.spki_der).unwrap();
+    assert_eq!(public.level(), MlDsaLevel::L65);
+    let names = vec!["a.example.test".to_owned(), "b.example.test".to_owned()];
+    let during = SystemTime::UNIX_EPOCH + leaf.not_before + Duration::from_secs(3600);
+    certark::chain::validate(pem, &public, &names, during).unwrap();
+    let after = SystemTime::UNIX_EPOCH + leaf.not_after + Duration::from_secs(1);
+    assert!(certark::chain::validate(pem, &public, &names, after).is_err());
+}
