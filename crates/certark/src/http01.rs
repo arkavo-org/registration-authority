@@ -70,7 +70,6 @@ impl Responder {
 
 /// A listener that answers `GET` and `HEAD` for provisioned tokens and
 /// nothing else.
-#[derive(Debug)]
 pub struct Standalone {
     responses: Responses,
     tasks: Vec<JoinHandle<()>>,
@@ -151,6 +150,15 @@ impl Standalone {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+    }
+}
+
+/// The response map is keyed by token, so it stays out of `Debug` output.
+impl std::fmt::Debug for Standalone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Standalone")
+            .field("addresses", &self.addresses)
+            .finish_non_exhaustive()
     }
 }
 
@@ -333,7 +341,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::{Arc, Mutex};
 
-    use super::{Responder, Responses, Webroot, answer};
+    use super::{Responder, Responses, Standalone, Webroot, answer};
     use crate::secret::{KeyAuthorization, Token};
 
     fn responses(token: &Token, authorization: &KeyAuthorization) -> Responses {
@@ -374,6 +382,54 @@ mod tests {
         for line in ["GET", "GET /x", "GET /x HTTP/1.1 extra", "GET /x SPDY/3"] {
             assert_eq!(request(line).0, "400 Bad Request", "{line}");
         }
+    }
+
+    #[tokio::test]
+    async fn debug_output_of_a_responder_has_no_token_or_key_authorization() {
+        let token = Token::parse("debug-token_123").unwrap();
+        let authorization = KeyAuthorization::new(&token, "thumbprint-xyz");
+        let dir = tempfile::tempdir().unwrap();
+        let localhost = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        for mut responder in [
+            Responder::Standalone(Standalone::bind(localhost, 0).unwrap()),
+            Responder::Webroot(Webroot::open(dir.path()).unwrap()),
+        ] {
+            responder.provision(&token, &authorization).unwrap();
+            let shown = format!("{responder:?} {responder:#?}");
+            assert!(!shown.contains("debug-token_123"), "{shown}");
+            assert!(!shown.contains("thumbprint-xyz"), "{shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_listener_serves_the_response_over_tcp() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let token = Token::parse("tcp-token").unwrap();
+        let authorization = KeyAuthorization::new(&token, "thumb");
+        let localhost = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        let mut responder = Responder::Standalone(Standalone::bind(localhost, 0).unwrap());
+        responder.provision(&token, &authorization).unwrap();
+        let Responder::Standalone(standalone) = &responder else {
+            unreachable!()
+        };
+        let address = standalone.local_addresses()[0];
+        let fetch = |path: &'static str| async move {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream
+                .write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            response
+        };
+        let found = fetch("/.well-known/acme-challenge/tcp-token").await;
+        assert!(found.starts_with("HTTP/1.1 200 OK\r\n"), "{found}");
+        assert!(found.ends_with("\r\n\r\ntcp-token.thumb"), "{found}");
+        responder.cleanup();
+        let gone = fetch("/.well-known/acme-challenge/tcp-token").await;
+        assert!(gone.starts_with("HTTP/1.1 404 Not Found\r\n"), "{gone}");
     }
 
     #[test]
