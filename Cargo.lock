@@ -18,6 +18,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
 
 [[package]]
+name = "arkavo-acme"
+version = "0.1.2"
+dependencies = [
+ "arkavo-ca-api",
+ "arkavo-ra",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "instant-acme",
+ "libc",
+ "rcgen",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "arkavo-ca-api"
 version = "0.1.0"
 source = "git+https://github.com/arkavo-org/certificate-authority?rev=36ec080897ab723db3e74a052cfeb4877646c5c3#36ec080897ab723db3e74a052cfeb4877646c5c3"

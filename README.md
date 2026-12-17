@@ -121,12 +121,56 @@ arkavo-ra [--config <PATH>] [OPTIONS]
 | `--allow-non-loopback-admin` / `allow_non_loopback_admin` | `false` | Explicitly permit binding `--admin-listen` to a non-loopback address (unauthenticated HTTP). |
 | `--shutdown-timeout <SECS>` / `shutdown_timeout` | `30` | Bounded graceful drain timeout (`1..=300` s) on `SIGTERM` / `SIGINT`. |
 
-## Building, Testing & Local Co-Development
+## ACME Client (`arkavo-acme`)
 
-`Cargo.toml` pins `arkavo-ca-api` to an explicit git revision on `https://github.com/arkavo-org/certificate-authority`, so `arkavo-ra` and `arkavo-mpic-vantage` build and test cleanly in a standalone checkout without any sibling repository.
+`arkavo-acme` is an ACME (RFC 8555) client for Merkle Tree Certificates, in `crates/arkavo-acme`. This is its first increment ([#32](https://github.com/arkavo-org/registration-authority/issues/32)): one `issue` run creates or reuses an account, orders DNS names under a certificate profile, answers `http-01`, generates a new ML-DSA subscriber key and PKCS#10 CSR, and writes the key and the certificate chain.
 
 ```sh
-# Build both binaries
+arkavo-acme issue \
+  --server https://ra.example.test:8444/acme/directory \
+  --server-root ra-tls-root.pem \
+  --account-file /etc/arkavo-acme/account.json \
+  --out-dir /etc/arkavo-acme/live/www.example.test \
+  --profile mtc \
+  --contact mailto:ops@example.test --agree-tos \
+  -d www.example.test
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--server <URL>` | *(required)* | ACME directory URL (`https` only). |
+| `--server-root <PEM>` | *(platform trust store)* | Root certificate(s) to trust for the ACME server's own TLS, instead of the platform trust store. Needed for `arkavo-ra`, which serves an ML-DSA leaf under a private root. |
+| `-d`, `--domain <NAME>` | *(required, repeatable)* | DNS name for the certificate. Lower-cased; repeats are dropped. |
+| `--profile <NAME>` | *(server default)* | Certificate profile. Must be listed in the directory's `meta.profiles`, otherwise the run stops before any order. Leave it out for a server without profiles. |
+| `--key-type <TYPE>` | `ml-dsa-65` | Subscriber key: `ml-dsa-44`, `ml-dsa-65` or `ml-dsa-87`. |
+| `--account-file <FILE>` | *(required)* | Account credentials (JSON, with the account private key). Created with mode `0600` when missing (a missing directory is created with mode `0700`, before the account is registered), reused otherwise. A symbolic link, a mode other than `0600`, or a file created for another directory URL is refused. |
+| `--contact <URL>` | *(none, repeatable)* | Contact for a new account, e.g. `mailto:ops@example.test`. |
+| `--agree-tos` | `false` | Agree to the server's terms of service when creating the account. |
+| `--http01-listen <ADDR>` | `0.0.0.0:80` | Address of the standalone `http-01` listener. It runs only during the run. Conflicts with `--webroot`. |
+| `--webroot <DIR>` | *(none)* | Use a running web server instead: the response is written to `<DIR>/.well-known/acme-challenge/<token>` (mode `0644`) and removed afterwards. |
+| `--out-dir <DIR>` | *(required)* | Receives `privkey.pem` (PKCS#8, mode `0600`) and `fullchain.pem` (as the server sent it). Created when missing. |
+| `--timeout <SECS>` | `300` | Deadline for the whole run (`5..=3600`). The order is polled with a backoff that doubles from 0.5 s to at most 5 s. |
+
+Behaviour:
+
+- **Keys.** The subscriber key is generated for each certificate and stays in memory until the chain has been downloaded. It is never the account key, which is a separate ES256 key in the account file.
+- **Files.** Every file is written to a temporary file in the same directory, synced and renamed into place; a symbolic link at the target is refused. The key is replaced before the chain. The two renames are separate steps, so a server that reloads between them sees a new key with the old chain.
+- **TLS to the ACME server.** TLS 1.3 only, `aws-lc-rs`. `X25519MLKEM768` is offered first and ML-DSA-44/65/87 signatures are verified, so the client connects to `arkavo-ra` (post-quantum key exchange only); ECDSA and RSA chains verify as well. Without `--server-root` the platform's root certificates are loaded (`rustls-native-certs`) and the chain is verified against them.
+- **Errors.** An ACME problem document is reported with its type and detail, e.g. `creating the order: ACME problem urn:ietf:params:acme:error:rejectedIdentifier: ...`. A failed authorization names the identifier and the problem on its challenge. The exit status is 1 and nothing is written to `--out-dir`.
+
+The automated tests run against an in-process `arkavo-ra` (`crates/arkavo-acme/tests/issue.rs`). Two other servers were tried by hand on 2026-12-17 and are not in CI:
+
+- **Pebble 2.10.3** (`http-01`, `--server-root test/certs/pebble.minica.pem`): ML-DSA-44, -65 and -87 subscriber keys, with the issuing key both `ecdsa` and `mldsa`; profile selection, an unknown profile, account reuse, and a failed validation.
+- **Let's Encrypt staging**, profile `mtcshortlived` with `--key-type ml-dsa-44` (the only key type that profile takes): one standalone Merkle Tree Certificate issued over `http-01`. Let's Encrypt production does not offer the profile.
+
+Not in this increment (tracked in #32): RFC 9964 ML-DSA account keys and key rollover, `CertificatePropertyList` download, the landmark-relative alternate certificate, RFC 9773 ARI, a `renew` mode with a deploy hook, `dns-01` and `tls-alpn-01`. `Retry-After` on order polls is not read yet; the backoff above applies instead. Account requests are signed by `instant-acme` (ES256 only), kept behind one module so an in-crate RFC 9964 signer can replace it.
+
+## Building, Testing & Local Co-Development
+
+`Cargo.toml` pins `arkavo-ca-api` to an explicit git revision on `https://github.com/arkavo-org/certificate-authority`, so `arkavo-ra`, `arkavo-mpic-vantage` and `arkavo-acme` build and test cleanly in a standalone checkout without any sibling repository.
+
+```sh
+# Build the binaries
 cargo build --workspace --locked --bins
 
 # Run unit and integration tests (port-80 http-01 tests require binding TCP port 80)
