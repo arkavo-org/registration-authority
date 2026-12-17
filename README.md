@@ -196,7 +196,8 @@ The configuration directory belongs to the user that runs `certark` and is close
 ### What `certark` Checks and What It Does Not
 
 - It talks only to the origin of `--server` over `https`, does not follow redirects, and limits the size of every response.
-- It installs a chain only if the response holds nothing but certificates and the first one carries the new key, exactly the requested names, a validity period that has not ended, and the signature algorithm `id-alg-mtcProof`.
+- It installs a chain only if the response holds nothing but certificates and the first one carries the new key, exactly the requested names, a validity period that has not ended, and the signature algorithm `id-alg-mtcProof`. A certificate that starts up to five minutes ahead of this host's clock is installed when its validity starts; one that starts later is refused.
+- A run has ten minutes to obtain the certificate. `SIGINT` or `SIGTERM` stops it at any point before the install, and removes the challenge files it created.
 - It does **not** verify the Merkle tree proof. It has no trust anchors; the relying party verifies the certificate.
 - Private keys, key authorizations and challenge tokens are never written to its output, at any log level.
 - Not implemented yet: `renew` with a timer and deploy hook, ACME Renewal Information, the landmark-relative certificate, the `CertificatePropertyList` download, `dns-01`, `tls-alpn-01`, and account key rollover. See [issue 32](https://github.com/arkavo-org/registration-authority/issues/32).

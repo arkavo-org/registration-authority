@@ -2,6 +2,7 @@
 
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::Instant;
@@ -42,7 +43,8 @@ pub enum Http01Method {
 /// Deadlines and polling intervals.
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
-    /// Longest time one run may take, from start to installed pair.
+    /// Longest time one run may take to obtain a certificate, from start
+    /// to the downloaded and checked chain.
     pub deadline: Duration,
     /// Wait between polls when the server names none.
     pub default_poll: Duration,
@@ -114,21 +116,35 @@ pub struct Issued {
 /// and replaces the pair.
 ///
 /// `SIGINT`, `SIGTERM` or the deadline stops the run: challenge files this
-/// run created are removed and no partial pair is left. Once the chain has
-/// been checked, the install itself runs to the end.
+/// run created are removed and no partial pair is left. The deadline is
+/// for obtaining the certificate; once the chain has been checked, only a
+/// signal stops the wait for its validity to start, and the install itself
+/// runs to the end.
 ///
 /// # Errors
 /// Fails without changing the installed pair if any step fails.
 pub async fn certonly(options: &CertonlyOptions) -> Result<Issued> {
-    let run = std::pin::pin!(run(options));
-    tokio::select! {
-        outcome = run => outcome,
-        () = interrupted() => Err(Error::Interrupted),
-        () = tokio::time::sleep(options.timing.deadline) => {
-            Err(Error::Timeout("before the certificate was installed".into()))
+    // Set once the certificate is downloaded and checked. What is left is
+    // bounded (a wait of at most the allowed clock difference, then the
+    // install), and the deadline must not throw away a good certificate.
+    let obtained = AtomicBool::new(false);
+    let mut run = std::pin::pin!(run(options, &obtained));
+    let mut signal = std::pin::pin!(interrupted());
+    let mut deadline = std::pin::pin!(tokio::time::sleep(options.timing.deadline));
+    let mut timed = true;
+    loop {
+        tokio::select! {
+            outcome = &mut run => return outcome,
+            () = &mut signal => return Err(Error::Interrupted),
+            () = &mut deadline, if timed => {
+                if !obtained.load(Ordering::Relaxed) {
+                    return Err(Error::Timeout("before the certificate was obtained".into()));
+                }
+                timed = false;
+            }
         }
     }
-    // On a signal or at the deadline `run` is dropped here: the webroot
+    // On a signal or at the deadline `run` is dropped: the webroot
     // responder removes its files and an unpublished staging directory is
     // deleted, both in `Drop`. The last step, from writing the new version
     // to switching the link, has no await and so is never cut short.
@@ -147,7 +163,7 @@ async fn interrupted() {
     }
 }
 
-async fn run(options: &CertonlyOptions) -> Result<Issued> {
+async fn run(options: &CertonlyOptions, obtained: &AtomicBool) -> Result<Issued> {
     let pace = Pace {
         timing: options.timing,
         deadline: Instant::now() + options.timing.deadline,
@@ -222,6 +238,7 @@ async fn run(options: &CertonlyOptions) -> Result<Issued> {
     .await?;
     let pem = client.certificate(&account, &certificate_url).await?;
     let leaf = chain::validate(&pem, subscriber.public_key(), &names, SystemTime::now())?;
+    obtained.store(true, Ordering::Relaxed);
 
     // A certificate whose validity starts a little ahead of this host's
     // clock is installed when it starts, not before: until then it would

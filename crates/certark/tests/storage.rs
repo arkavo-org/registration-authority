@@ -315,6 +315,7 @@ fn hostile_certificate_names_are_refused() {
     let config = ConfigDir::open_locked(&dir).unwrap();
     for name in [
         "", ".", "..", "../escape", "a/b", "/etc", ".hidden", "-flag", "a b", "a\0b", "a\nb",
+        ".tmp-0123456789abcdef", ".staging-0123456789abcdef", ".lock",
         "naïve.example", &"a".repeat(254),
     ] {
         assert!(config.lineage(name).is_err(), "accepted {name:?}");
@@ -560,4 +561,37 @@ fn an_account_key_file_is_complete_or_absent() {
         .collect();
     assert_eq!(names, ["account_key.pem"]);
     assert_eq!(mode_of(&slot_dir.join("account_key.pem")), 0o600);
+}
+
+/// Opening never changes a directory that was already there, whoever it
+/// belongs to and wherever the path leads.
+#[test]
+fn an_existing_configuration_directory_is_checked_and_not_changed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let outer = tempfile::tempdir().unwrap();
+    let existing = outer.path().join("existing");
+    std::fs::create_dir(&existing).unwrap();
+    std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o750)).unwrap();
+    drop(ConfigDir::open_locked(&existing).unwrap());
+    assert_eq!(mode_of(&existing), 0o750, "the mode was changed");
+
+    // Reached through a symlinked parent, an existing directory is still
+    // only checked: this one is refused, with its mode as it was.
+    let shared = outer.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o775)).unwrap();
+    std::os::unix::fs::symlink(outer.path(), outer.path().join("link")).unwrap();
+    let err = ConfigDir::open_locked(&outer.path().join("link/shared")).unwrap_err();
+    assert!(err.to_string().contains("writable by group or others"), "{err}");
+    assert_eq!(mode_of(&shared), 0o775, "the mode was changed");
+
+    // A new directory is private whatever the umask leaves.
+    let new = outer.path().join("a/b/new");
+    drop(ConfigDir::open_locked(&new).unwrap());
+    assert_eq!(mode_of(&new), 0o700);
+
+    for bad in ["/", ".."] {
+        assert!(ConfigDir::open_locked(Path::new(bad)).is_err(), "{bad}");
+    }
 }

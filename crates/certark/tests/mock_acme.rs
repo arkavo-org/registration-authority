@@ -69,6 +69,8 @@ struct Script {
     challenge_hangs: bool,
     /// Wait this long before answering each request.
     delay: Duration,
+    /// The certificate's validity starts this many seconds from now.
+    starts_in: u64,
     /// Once the challenge is answered, send the token as the status of
     /// the authorization.
     status_is_the_token: bool,
@@ -419,7 +421,13 @@ impl Mock {
                 reply(
                     StatusCode::OK,
                     "application/pem-certificate-chain",
-                    CertSpec::mtc(&spki, &state.names).pem().into_bytes(),
+                    {
+                        let mut spec = CertSpec::mtc(&spki, &state.names);
+                        if state.script.starts_in > 0 {
+                            spec.not_before = common::unix_now() + state.script.starts_in;
+                        }
+                        spec.pem().into_bytes()
+                    },
                 )
             }
             _ => {
@@ -1101,4 +1109,23 @@ async fn a_token_in_an_authorization_that_starts_invalid_is_not_shown() {
     assert!(!text.contains(&token(0)), "the token is shown: {text}");
     assert!(run.mock.state.lock().unwrap().key_authorizations.is_empty(), "no challenge was answered");
     run.assert_nothing_installed();
+}
+
+/// The deadline is for obtaining the certificate. One that is already
+/// downloaded and checked is not thrown away while certark waits for its
+/// validity to start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_deadline_does_not_discard_an_obtained_certificate() {
+    let run = Run::start(Script {
+        starts_in: 4,
+        ..Script::default()
+    })
+    .await;
+    let mut options = run.options(&[NAME]);
+    options.timing.deadline = Duration::from_secs(2);
+    let started = std::time::Instant::now();
+    certonly(&options).await.unwrap();
+    assert!(started.elapsed() > Duration::from_secs(2), "the deadline passed during the wait");
+    assert!(installed(run.config.path(), NAME));
+    assert_eq!(run.posts_to("/new-order").len(), 1);
 }
