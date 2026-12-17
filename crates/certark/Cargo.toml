@@ -43,7 +43,7 @@ x509-cert.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-arkavo-ra = { path = "../arkavo-ra" }
+arkavo-ra.workspace = true
 rcgen.workspace = true
 tempfile.workspace = true
 
