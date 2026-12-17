@@ -153,6 +153,10 @@ pub async fn certonly(options: &CertonlyOptions) -> Result<Issued> {
     // to switching the link, has no await and so is never cut short.
 }
 
+/// How much validity a certificate must have left when it is installed.
+/// One with less would replace a working certificate only to expire.
+const INSTALL_MARGIN: Duration = Duration::from_secs(60);
+
 /// The longest certark waits for a certificate's validity to start: the
 /// clock difference the chain check allows, and a margin.
 const MAX_VALIDITY_WAIT: Duration = Duration::from_secs(6 * 60);
@@ -270,7 +274,9 @@ async fn run(options: &CertonlyOptions, obtained: &AtomicBool) -> Result<Issued>
                 "the certificate's validity has still not started".into(),
             ));
         }
-        let wait = leaf.not_before.saturating_sub(now) + Duration::from_secs(1);
+        // Never past the bound, whatever the clock says is left.
+        let wait = (leaf.not_before.saturating_sub(now) + Duration::from_secs(1))
+            .min(give_up.saturating_duration_since(Instant::now()));
         tracing::info!(
             seconds = wait.as_secs(),
             "the certificate is not valid yet; waiting before installing it"
@@ -289,11 +295,18 @@ async fn run(options: &CertonlyOptions, obtained: &AtomicBool) -> Result<Issued>
     let staging = lineage.stage(&subscriber.to_pkcs8_pem()?)?;
     staging.write_chain(&pem, &meta)?;
     let published = staging.publish(&lineage)?;
-    // Writing and syncing the version took time. The clock is read once
-    // more, so that only the switch itself, one rename, comes after the
-    // last check that the certificate is valid.
-    if let Err(err) = chain::validate(&pem, subscriber.public_key(), &names, SystemTime::now()) {
-        if let Err(discard) = lineage.discard(&published) {
+    // Writing and syncing the version took time, and the clock may have
+    // moved. It is read once more: the certificate must have started and
+    // must have `INSTALL_MARGIN` left, which covers the switch that follows
+    // (a new link and one rename).
+    if let Err(err) = chain::validate_for_install(
+        &pem,
+        subscriber.public_key(),
+        &names,
+        SystemTime::now(),
+        INSTALL_MARGIN,
+    ) {
+        if let Err(discard) = lineage.discard(published) {
             tracing::warn!(error = %discard, "the unused version could not be removed");
         }
         return Err(err);

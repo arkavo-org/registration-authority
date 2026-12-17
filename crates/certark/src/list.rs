@@ -39,10 +39,18 @@ pub struct CertificateSummary {
 /// changes nothing.
 ///
 /// # Errors
-/// Fails if `live/` exists and cannot be read.
+/// Fails if `live/` exists and cannot be read, or if the directory is
+/// reached through one that another user could change.
 pub fn certificates(config_dir: &Path, only: Option<&str>) -> Result<Vec<CertificateSummary>> {
     if let Some(name) = only {
         crate::names::validate_cert_name(name)?;
+    }
+    // The same rule as for `certonly`: nothing is read from a directory
+    // that another user could have put in this path's way. Once the path
+    // has passed, nobody else can change where it leads.
+    let what = format!("the configuration directory {}", config_dir.display());
+    if crate::fsx::find_trusted_dir(config_dir, &what)?.is_none() {
+        return Ok(Vec::new());
     }
     let live = config_dir.join("live");
     let entries = match std::fs::read_dir(&live) {

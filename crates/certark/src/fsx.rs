@@ -33,6 +33,47 @@ pub(crate) fn open_dir(path: &Path, follow: bool) -> io::Result<OwnedFd> {
 /// The most symlinks a path may pass through.
 const MAX_LINKS: usize = 40;
 
+/// Flags for a directory that is only walked through. Where the system
+/// has `O_PATH` it is used, so that a directory this user may search but
+/// not list (`/home` with mode 0711) can be passed. Elsewhere the
+/// directory must be readable.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const WALK_FLAGS: OFlags = OFlags::PATH
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW);
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const WALK_FLAGS: OFlags = DIR_FLAGS.union(OFlags::NOFOLLOW);
+
+/// Why a name may not be looked up in a directory.
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    /// The directory belongs to neither root nor the running user.
+    ForeignDirectory,
+    /// The directory is writable by group or others and is not sticky.
+    Shared,
+}
+
+/// The rule for looking a name up in a directory with this owner and
+/// mode. `Ok(true)` means the directory is sticky and shared: a name in it
+/// may be used only if it is missing or belongs to root or to `euid`.
+fn directory_rule(owner: u32, mode: Mode, euid: u32) -> std::result::Result<bool, Refusal> {
+    if !is_trusted(owner, euid) {
+        return Err(Refusal::ForeignDirectory);
+    }
+    if !mode.intersects(Mode::WGRP | Mode::WOTH) {
+        return Ok(false);
+    }
+    if mode.contains(Mode::SVTX) {
+        return Ok(true);
+    }
+    Err(Refusal::Shared)
+}
+
+fn is_trusted(owner: u32, euid: u32) -> bool {
+    owner == 0 || owner == euid
+}
+
 /// Opens the directory at `path`, creating what is missing with `mode`,
 /// and takes no step that another user could have chosen.
 ///
@@ -44,89 +85,113 @@ const MAX_LINKS: usize = 40;
 /// this user) or belongs to root or to the running user, because nobody
 /// else can replace such an entry. A symlink found on the way is followed
 /// under the same rule, so `/etc` on macOS works; the last name must not
-/// be a symlink.
+/// be a symlink. `..` is a name like any other.
 ///
 /// `what` names the directory in messages.
 ///
 /// # Errors
 /// Fails if a directory on the way belongs to another user or is writable
 /// by group or others, or if the path cannot be opened or created.
-pub(crate) fn open_trusted_dir(path: &Path, mode: u32, what: &str) -> Result<OwnedFd> {
+pub(crate) fn create_trusted_dir(path: &Path, mode: u32, what: &str) -> Result<OwnedFd> {
+    walk_trusted(path, Some(mode), what)?
+        .ok_or_else(|| Error::Store(format!("{what} could not be created")))
+}
+
+/// Like [`create_trusted_dir`], but creates nothing: `None` if the
+/// directory, or one on the way to it, is not there.
+///
+/// # Errors
+/// As [`create_trusted_dir`].
+pub(crate) fn find_trusted_dir(path: &Path, what: &str) -> Result<Option<OwnedFd>> {
+    walk_trusted(path, None, what)
+}
+
+fn walk_trusted(path: &Path, create: Option<u32>, what: &str) -> Result<Option<OwnedFd>> {
     let failed = |action: &str, at: &Path, err: io::Error| {
         Error::io(format!("cannot {action} {} for {what}", at.display()), err)
     };
+    let not_utf8 = || Error::Usage(format!("the path of {what} is not UTF-8"));
     let absolute = std::path::absolute(path)
         .map_err(|err| Error::io(format!("cannot resolve the path of {what}"), err))?;
     let mut pending = path_names(&absolute);
+    // Before anything is created.
+    if pending.iter().any(|name| name.to_str().is_none()) {
+        return Err(not_utf8());
+    }
     let euid = rustix::process::geteuid().as_raw();
-    let trusted = |uid: u32| uid == 0 || uid == euid;
 
     let mut walked = PathBuf::from("/");
     let mut current = open_dir(&walked, true).map_err(|err| failed("open", &walked, err))?;
     let mut links = 0;
     while let Some(name) = pending.pop_front() {
         let last = pending.is_empty();
-        if name == ".." {
-            // The parent was walked through, or is checked by the next
-            // lookup made in it.
-            current = open_dir_at(&current, "..").map_err(|err| failed("open", &walked, err))?;
-            walked.pop();
-            continue;
-        }
-        let name = name.to_str().ok_or_else(|| {
-            Error::Usage(format!("the path of {what} is not UTF-8"))
-        })?;
-        let entry = match rustix::fs::statat(&current, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => Some(stat),
-            Err(rustix::io::Errno::NOENT) => None,
-            Err(err) => return Err(failed("inspect", &walked.join(name), err.into())),
-        };
+        let name = name.to_str().ok_or_else(not_utf8)?;
 
-        // May the name be looked up here at all?
+        // First the directory: may a name be looked up here at all?
         let here = rustix::fs::fstat(&current).map_err(|err| failed("inspect", &walked, err.into()))?;
-        let here_mode = Mode::from_raw_mode(here.st_mode);
-        let shared = here_mode.intersects(Mode::WGRP | Mode::WOTH);
-        let pinned = here_mode.contains(Mode::SVTX)
-            && entry.as_ref().is_none_or(|entry| trusted(entry.st_uid));
-        if !trusted(here.st_uid) {
-            return Err(Error::Store(format!(
-                "{}, on the way to {what}, belongs to another user",
-                walked.display()
-            )));
-        }
-        if shared && !pinned {
-            return Err(Error::Store(format!(
-                "{}, on the way to {what}, is writable by group or others",
-                walked.display()
-            )));
-        }
+        let entries_must_be_trusted =
+            match directory_rule(here.st_uid, Mode::from_raw_mode(here.st_mode), euid) {
+                Ok(sticky) => sticky,
+                Err(Refusal::ForeignDirectory) => {
+                    return Err(Error::Store(format!(
+                        "{}, on the way to {what}, belongs to another user",
+                        walked.display()
+                    )));
+                }
+                Err(Refusal::Shared) => {
+                    return Err(Error::Store(format!(
+                        "{}, on the way to {what}, is writable by group or others",
+                        walked.display()
+                    )));
+                }
+            };
 
-        let Some(entry) = entry else {
-            // Nothing is created on the way to a `..`: that path names a
-            // directory that should be there already.
-            if pending.iter().any(|later| later == "..") {
-                return Err(failed("open", &walked.join(name), io::ErrorKind::NotFound.into()));
+        // Then the name.
+        let at = walked.join(name);
+        let entry = match rustix::fs::statat(&current, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(rustix::io::Errno::NOENT) => {
+                // Nothing is created on the way to a `..`: that path names
+                // a directory that should be there already.
+                let Some(mode) = create.filter(|_| pending.iter().all(|later| later != "..")) else {
+                    return if create.is_some() {
+                        Err(failed("open", &at, io::ErrorKind::NotFound.into()))
+                    } else {
+                        Ok(None)
+                    };
+                };
+                current = ensure_dir_at(&current, name, mode)
+                    .map_err(|err| failed("create", &at, err))?;
+                walked = at;
+                continue;
             }
-            current = ensure_dir_at(&current, name, mode)
-                .map_err(|err| failed("create", &walked.join(name), err))?;
-            walked.push(name);
-            continue;
+            Err(err) => return Err(failed("inspect", &at, err.into())),
         };
+        if entries_must_be_trusted && !is_trusted(entry.st_uid, euid) {
+            return Err(Error::Store(format!(
+                "{}, on the way to {what}, belongs to another user in a directory others can write to",
+                at.display()
+            )));
+        }
         match FileType::from_raw_mode(entry.st_mode) {
             FileType::Directory => {
-                let next = open_dir_at(&current, name)
-                    .map_err(|err| failed("open", &walked.join(name), err))?;
+                let next = rustix::fs::openat(&current, name, WALK_FLAGS, Mode::empty())
+                    .map_err(|err| failed("open", &at, err.into()))?;
                 // The directory opened is the one that was inspected.
-                let opened = rustix::fs::fstat(&next)
-                    .map_err(|err| failed("inspect", &walked.join(name), err.into()))?;
+                let opened =
+                    rustix::fs::fstat(&next).map_err(|err| failed("inspect", &at, err.into()))?;
                 if (opened.st_dev, opened.st_ino) != (entry.st_dev, entry.st_ino) {
                     return Err(Error::Store(format!(
                         "{} changed while it was being opened",
-                        walked.join(name).display()
+                        at.display()
                     )));
                 }
                 current = next;
-                walked.push(name);
+                if name == ".." {
+                    walked.pop();
+                } else {
+                    walked = at;
+                }
             }
             FileType::Symlink if last => {
                 return Err(Error::Store(format!("{what} is a symlink")));
@@ -139,7 +204,7 @@ pub(crate) fn open_trusted_dir(path: &Path, mode: u32, what: &str) -> Result<Own
                     )));
                 }
                 let target = rustix::fs::readlinkat(&current, name, Vec::new())
-                    .map_err(|err| failed("read the link", &walked.join(name), err.into()))?;
+                    .map_err(|err| failed("read the link", &at, err.into()))?;
                 let target = Path::new(OsStr::from_bytes(target.as_bytes()));
                 if target.is_absolute() {
                     walked = PathBuf::from("/");
@@ -151,14 +216,14 @@ pub(crate) fn open_trusted_dir(path: &Path, mode: u32, what: &str) -> Result<Own
                 }
             }
             _ => {
-                return Err(Error::Store(format!(
-                    "{} is not a directory",
-                    walked.join(name).display()
-                )));
+                return Err(Error::Store(format!("{} is not a directory", at.display())));
             }
         }
     }
-    Ok(current)
+    // The walk may hold the directory without the right to read it.
+    let opened = rustix::fs::openat(&current, ".", DIR_FLAGS.union(OFlags::NOFOLLOW), Mode::empty())
+        .map_err(|err| failed("open", &walked, err.into()))?;
+    Ok(Some(opened))
 }
 
 /// The names of a path, in order, without the root and without `.`.
@@ -242,7 +307,11 @@ pub(crate) fn create_file_at(dir: &OwnedFd, name: &str, mode: u32) -> io::Result
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         mode,
     )?;
-    rustix::fs::fchmod(&fd, mode)?;
+    if let Err(err) = rustix::fs::fchmod(&fd, mode) {
+        // Not left behind half made.
+        let _ = rustix::fs::unlinkat(dir, name, AtFlags::empty());
+        return Err(err.into());
+    }
     Ok(File::from(fd))
 }
 
@@ -429,4 +498,50 @@ fn mode_bits(mode: u32) -> rustix::fs::RawMode {
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
 fn mode_bits(mode: u32) -> rustix::fs::RawMode {
     mode & 0o7777
+}
+
+#[cfg(test)]
+mod tests {
+    use rustix::fs::Mode;
+
+    use super::{Refusal, directory_rule, is_trusted};
+
+    /// The rule itself, for every kind of directory, including the cases a
+    /// test without a second user cannot build on disk.
+    #[test]
+    fn a_name_is_looked_up_only_where_nobody_else_can_change_it() {
+        const ME: u32 = 501;
+        const OTHER: u32 = 502;
+        let rule = |owner, mode| directory_rule(owner, Mode::from_bits_truncate(mode), ME);
+
+        // Private to root or to this user: any name may be used.
+        for owner in [0, ME] {
+            for mode in [0o700, 0o711, 0o750, 0o755, 0o1755] {
+                assert_eq!(rule(owner, mode), Ok(false), "{owner} {mode:o}");
+            }
+        }
+        // Writable by group or others and not sticky: no name may be used.
+        for owner in [0, ME] {
+            for mode in [0o770, 0o775, 0o777, 0o757, 0o722] {
+                assert_eq!(rule(owner, mode), Err(Refusal::Shared), "{owner} {mode:o}");
+            }
+        }
+        // Sticky and shared, like /tmp: only trusted entries.
+        for owner in [0, ME] {
+            for mode in [0o1777, 0o1775, 0o1770] {
+                assert_eq!(rule(owner, mode), Ok(true), "{owner} {mode:o}");
+            }
+        }
+        // Another user's directory: never, whatever its mode.
+        for mode in [0o700, 0o755, 0o777, 0o1777] {
+            assert_eq!(rule(OTHER, mode), Err(Refusal::ForeignDirectory), "{mode:o}");
+        }
+
+        // In a sticky directory, an entry of root or of this user is used
+        // and one of anybody else is not.
+        assert!(is_trusted(0, ME) && is_trusted(ME, ME));
+        assert!(!is_trusted(OTHER, ME));
+        // Root trusts only root.
+        assert!(is_trusted(0, 0) && !is_trusted(ME, 0));
+    }
 }

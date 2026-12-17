@@ -71,7 +71,7 @@ impl ConfigDir {
         // Walked from `/` one name at a time, so that no directory another
         // user controls decides where this leads. A directory that already
         // exists is checked and never changed.
-        let root = fsx::open_trusted_dir(path, PRIVATE_DIR, &describe())?;
+        let root = fsx::create_trusted_dir(path, PRIVATE_DIR, &describe())?;
         fsx::check_private_dir(&root, &describe())?;
         let lock = rustix::fs::openat(
             &root,
@@ -476,6 +476,7 @@ impl Lineage {
     /// replaced or `live/<cert-name>` is not a link certark created. An
     /// error always means the previous pair is still live.
     pub fn switch(&self, published: &Published) -> Result<()> {
+        published.check_lineage(self)?;
         // Refuses a foreign file or directory at the link's name.
         let _ = self.current_version()?;
         // The temporary name does not include the certificate name, so a
@@ -523,7 +524,8 @@ impl Lineage {
     ///
     /// # Errors
     /// Fails if the version is the live one or cannot be removed.
-    pub fn discard(&self, published: &Published) -> Result<()> {
+    pub fn discard(&self, published: Published) -> Result<()> {
+        published.check_lineage(self)?;
         if self.current_version()?.as_deref() == Some(published.version()) {
             return Err(Error::Store("the live version cannot be discarded".into()));
         }
@@ -587,7 +589,10 @@ impl Staging {
         fsx::sync_dir(&self.archive)
             .map_err(|err| Error::io("cannot sync the archive directory", err))?;
         self.published = true;
-        Ok(Published { version })
+        Ok(Published {
+            lineage: lineage.name.clone(),
+            version,
+        })
     }
 }
 
@@ -599,13 +604,26 @@ impl Drop for Staging {
     }
 }
 
-/// A complete version that is not necessarily live yet.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A complete version that is not necessarily live yet. It belongs to the
+/// certificate name it was published for, and there is one handle for it:
+/// it cannot be copied, and discarding it uses it up.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Published {
+    lineage: String,
     version: String,
 }
 
 impl Published {
+    fn check_lineage(&self, lineage: &Lineage) -> Result<()> {
+        if self.lineage == lineage.name {
+            Ok(())
+        } else {
+            Err(Error::Store(
+                "the version was published for another certificate name".into(),
+            ))
+        }
+    }
+
     /// The version's directory name, for example `0003`.
     #[must_use]
     pub fn version(&self) -> &str {

@@ -657,12 +657,22 @@ fn a_published_version_can_be_discarded_before_the_switch() {
     let staging = lineage.stage("key-2").unwrap();
     staging.write_chain("chain-2", &meta()).unwrap();
     let published = staging.publish(&lineage).unwrap();
-    lineage.discard(&published).unwrap();
+    let version = published.version().to_owned();
+    lineage.discard(published).unwrap();
 
     assert_eq!(pair(&config.live_path(NAME)), old_pair());
     let archive = dir.path().join("archive").join(NAME);
-    assert!(!archive.join(published.version()).exists());
-    assert!(lineage.discard(&live_version).is_err(), "the live version is refused");
+    assert!(!archive.join(&version).exists());
+    assert!(lineage.discard(live_version).is_err(), "the live version is refused");
+    assert_eq!(pair(&config.live_path(NAME)), old_pair());
+
+    // A version belongs to the certificate name it was published for.
+    let other = config.lineage("other.example.test").unwrap();
+    let staging = lineage.stage("key-3").unwrap();
+    staging.write_chain("chain-3", &meta()).unwrap();
+    let published = staging.publish(&lineage).unwrap();
+    assert!(other.switch(&published).is_err());
+    assert!(other.discard(published).is_err());
     assert_eq!(pair(&config.live_path(NAME)), old_pair());
 }
 
@@ -676,6 +686,8 @@ fn a_configuration_directory_reached_through_a_shared_directory_is_refused() {
     let set_mode = |path: &Path, mode: u32| {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     };
+    // Whatever the umask made of it.
+    set_mode(outer.path(), 0o700);
     let refused = |path: &Path| {
         let err = ConfigDir::open_locked(path).unwrap_err();
         assert!(err.to_string().contains("writable by group or others"), "{err}");
@@ -738,6 +750,8 @@ fn a_sticky_directory_on_the_way_is_accepted_for_this_users_entries() {
     use std::os::unix::fs::PermissionsExt;
 
     let outer = tempfile::tempdir().unwrap();
+    // Whatever the umask made of it.
+    std::fs::set_permissions(outer.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let sticky = outer.path().join("sticky");
     std::fs::create_dir(&sticky).unwrap();
     std::fs::set_permissions(&sticky, std::fs::Permissions::from_mode(0o1777)).unwrap();
@@ -749,27 +763,79 @@ fn a_sticky_directory_on_the_way_is_accepted_for_this_users_entries() {
     // There already, and this user's: used.
     drop(ConfigDir::open_locked(&sticky.join("new")).unwrap());
     drop(ConfigDir::open_locked(&sticky.join("new/below")).unwrap());
-
-    // An entry of another user in a sticky directory is refused. The only
-    // such entries a test can count on belong to root.
-    if rustix_euid() != 0 {
-        let tmp = Path::new("/tmp");
-        let foreign = std::fs::read_dir(tmp).unwrap().flatten().find(|entry| {
-            use std::os::unix::fs::MetadataExt;
-            entry.metadata().is_ok_and(|meta| {
-                meta.is_dir() && meta.uid() != rustix_euid() && meta.uid() != 0
-            })
-        });
-        if let Some(foreign) = foreign {
-            let err = ConfigDir::open_locked(&foreign.path().join("certark-test")).unwrap_err();
-            assert!(!foreign.path().join("certark-test").exists(), "{err}");
-        }
-    }
+    // An entry of another user in a sticky directory cannot be made here
+    // without a second user; `fsx`'s unit test covers the rule for it.
 }
 
-fn rustix_euid() -> u32 {
-    use std::os::unix::fs::MetadataExt;
-    // The owner of a file this process has just created.
-    let file = tempfile::NamedTempFile::new().unwrap();
-    file.as_file().metadata().unwrap().uid()
+/// At the moment of installation a certificate must have started, with no
+/// allowance for clock difference, and must have some validity left.
+#[test]
+fn a_certificate_must_be_usable_at_the_moment_it_is_installed() {
+    let key = MlDsaKey::generate(MlDsaLevel::L44).unwrap();
+    let public = key.public_key();
+    let names = vec!["a.example.test".to_owned()];
+    let spec = CertSpec::mtc(&public.spki_der(), &names);
+    let pem = spec.pem();
+    let at = |seconds: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+    let margin = Duration::from_secs(60);
+    let check = |now: u64| {
+        certark::chain::validate_for_install(&pem, public, &names, at(now), margin)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    };
+
+    assert_eq!(check(spec.not_before), Ok(()));
+    assert_eq!(check(spec.not_after - 61), Ok(()));
+    // The clock moved back to just before the start: the plain check
+    // allows that much difference, this one does not.
+    assert!(certark::chain::validate(&pem, public, &names, at(spec.not_before - 30)).is_ok());
+    assert!(check(spec.not_before - 30).unwrap_err().contains("not valid yet"));
+    assert!(check(spec.not_before - 1).unwrap_err().contains("not valid yet"));
+    // Too little left.
+    assert!(check(spec.not_after - 60).unwrap_err().contains("expires too soon"));
+    assert!(check(spec.not_after - 1).unwrap_err().contains("expires too soon"));
+    assert!(check(spec.not_after).unwrap_err().contains("expired"));
+}
+
+/// A directory this user may pass through but not list is passed, where
+/// the system can open a directory for that alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_directory_that_can_be_searched_but_not_read_is_passed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let outer = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(outer.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let passage = outer.path().join("passage");
+    std::fs::create_dir(&passage).unwrap();
+    std::fs::create_dir(passage.join("config")).unwrap();
+    std::fs::set_permissions(passage.join("config"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Search and write for the owner, no read: like /home for a user
+    // other than root.
+    std::fs::set_permissions(&passage, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let opened = ConfigDir::open_locked(&passage.join("config"));
+    let created = ConfigDir::open_locked(&passage.join("new"));
+    std::fs::set_permissions(&passage, std::fs::Permissions::from_mode(0o700)).unwrap();
+    opened.unwrap();
+    created.unwrap();
+    assert_eq!(mode_of(&passage.join("new")), 0o700);
+}
+
+/// `certificates` holds the path to the same rule as `certonly`.
+#[test]
+fn listing_refuses_a_directory_reached_through_a_shared_one() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let outer = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(outer.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let shared = outer.path().join("shared");
+    std::fs::create_dir_all(shared.join("config/live")).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let err = certark::certificates(&shared.join("config"), None).unwrap_err();
+    assert!(err.to_string().contains("writable by group or others"), "{err}");
+
+    // A directory that is not there is an empty list, and stays missing.
+    let missing = outer.path().join("missing/config");
+    assert!(certark::certificates(&missing, None).unwrap().is_empty());
+    assert!(!outer.path().join("missing").exists());
 }

@@ -210,6 +210,33 @@ pub fn validate(
     Ok(leaf)
 }
 
+/// [`validate`], and in addition the certificate must be usable from this
+/// moment: its validity has started, with no allowance for clock
+/// difference, and it has at least `margin` left.
+///
+/// # Errors
+/// As [`validate`], and if the validity has not started or ends within
+/// `margin`.
+pub fn validate_for_install(
+    pem: &str,
+    subscriber: &MlDsaPublicKey,
+    names: &[String],
+    now: SystemTime,
+    margin: Duration,
+) -> Result<Leaf> {
+    let leaf = validate(pem, subscriber, names, now)?;
+    let now = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    if leaf.not_before > now {
+        return Err(Error::Certificate("the certificate is not valid yet".into()));
+    }
+    if leaf.not_after <= now + margin {
+        return Err(Error::Certificate(
+            "the certificate expires too soon to be installed".into(),
+        ));
+    }
+    Ok(leaf)
+}
+
 /// RFC 3339 UTC text for a time since the Unix epoch.
 #[must_use]
 pub fn format_time(since_epoch: Duration) -> String {
