@@ -518,8 +518,8 @@ fn require_valid_account(response: &HttpResponse) -> Result<()> {
     match body.get("status").and_then(Value::as_str) {
         Some("valid") => Ok(()),
         Some(status) => Err(Error::Protocol(format!(
-            "the account is `{}`, not `valid`",
-            printable(status)
+            "the account is {}, not valid",
+            crate::secret::status_word(status)
         ))),
         None => Err(Error::Protocol("the account has no status".into())),
     }
@@ -534,9 +534,10 @@ pub(crate) fn check_order(order: &Order, names: &[String], profile: &str) -> Res
     if let Some(echoed) = &order.profile
         && echoed != profile
     {
+        // The echoed name is not shown: it is the server's text.
+        let _ = echoed;
         return Err(Error::Protocol(format!(
-            "the server applied profile `{}`, not `{profile}`",
-            printable(echoed)
+            "the server applied another profile, not `{profile}`"
         )));
     }
     let recorded: BTreeSet<String> = order

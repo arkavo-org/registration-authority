@@ -155,7 +155,7 @@ Run the same command again to renew: it reuses the account, creates a new key, a
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--config-dir <DIR>` | `$CERTARK_CONFIG_DIR`, or `/etc/certark` | Where accounts, keys and certificates are kept. |
+| `--config-dir <DIR>` | `$CERTARK_CONFIG_DIR`, or `/etc/certark` | Where accounts, keys and certificates are kept. Every directory above it must be writable only by the user certark runs as, or by root: certark checks the directory itself, not the path that leads to it. |
 | `--server <URL>` | *(required)* | ACME directory URL. `https` only. |
 | `--ca-root <PATH>` | *(operating system roots)* | PEM root of a private issuer. Selects TLS 1.3 with post-quantum key exchange only (`X25519MLKEM768` or `MLKEM1024`) and ML-DSA signatures only, which is what `arkavo-ra` serves. |
 | `-d, --domain <NAME>` | *(required)* | DNS name. Repeat for more names. No wildcards or IP addresses. |

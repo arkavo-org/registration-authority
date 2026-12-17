@@ -69,6 +69,9 @@ struct Script {
     challenge_hangs: bool,
     /// Wait this long before answering each request.
     delay: Duration,
+    /// Once the challenge is answered, send the token as the status of
+    /// the authorization.
+    status_is_the_token: bool,
     /// Refuse the challenge response with an HTTP problem that repeats the
     /// token and the key authorization.
     challenge_refused_with_secrets: bool,
@@ -196,6 +199,12 @@ impl Mock {
                 "detail": detail,
             });
         }
+        let token = token(index);
+        let status = if state.script.status_is_the_token && state.valid[index] {
+            token.as_str()
+        } else {
+            status
+        };
         json!({
             "status": status,
             "identifier": {"type": "dns", "value": state.names[index]},
@@ -904,7 +913,8 @@ async fn the_profile_and_key_type_follow_the_directory() {
     })
     .await;
     let err = certonly(&run.options(&[NAME])).await.unwrap_err();
-    assert!(err.to_string().contains("applied profile `classic`"), "{err}");
+    assert!(err.to_string().contains("applied another profile"), "{err}");
+    assert!(!err.to_string().contains("classic"), "the server's text is shown: {err}");
     run.assert_nothing_installed();
 }
 
@@ -1017,7 +1027,7 @@ async fn a_deactivated_account_is_not_recovered() {
         state.script.account_status = Some("deactivated");
     }
     let err = certonly(&run.options(&[NAME])).await.unwrap_err();
-    assert!(err.to_string().contains("`deactivated`"), "{err}");
+    assert!(err.to_string().contains("is deactivated"), "{err}");
     assert!(find_files(run.config.path(), "account.json").is_empty(), "nothing was recorded");
     assert!(run.posts_to("/new-order").is_empty());
 }
@@ -1045,5 +1055,20 @@ async fn an_order_that_changes_is_refused() {
     assert!(matches!(err, Error::Protocol(_)), "{err}");
     assert!(err.to_string().contains("requested identifiers"), "{err}");
     assert!(run.posts_to("/finalize/1").is_empty(), "no CSR was sent for the changed order");
+    run.assert_nothing_installed();
+}
+
+/// A status is the server's text too. A token sent as one is not shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_sent_as_a_status_is_not_shown() {
+    let run = Run::start(Script {
+        status_is_the_token: true,
+        ..Script::default()
+    })
+    .await;
+    let err = certonly(&run.options(&[NAME])).await.unwrap_err();
+    let text = format!("{err}\n{err:?}");
+    assert!(!text.contains(&token(0)), "the token is shown: {text}");
+    assert!(text.contains("a status certark does not know"), "{text}");
     run.assert_nothing_installed();
 }

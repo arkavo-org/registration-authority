@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::secret::status_word;
+
 /// The directory document.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,8 +29,9 @@ pub(crate) struct DirectoryMeta {
     pub profiles: BTreeMap<String, Value>,
 }
 
-/// An order.
-#[derive(Clone, Debug, Deserialize)]
+/// An order. `Debug` shows no text the server chose: a server can repeat
+/// a challenge token in a URL, a status or an error.
+#[derive(Clone, Deserialize)]
 pub struct Order {
     /// `pending`, `ready`, `processing`, `valid` or `invalid`.
     pub status: String,
@@ -52,8 +55,18 @@ pub struct Order {
     pub error: Option<Value>,
 }
 
+impl std::fmt::Debug for Order {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Order")
+            .field("status", &status_word(&self.status))
+            .field("identifiers", &self.identifiers.len())
+            .field("authorizations", &self.authorizations.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// An identifier.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct Identifier {
     /// `dns`.
     #[serde(rename = "type")]
@@ -62,8 +75,14 @@ pub struct Identifier {
     pub value: String,
 }
 
-/// An authorization.
-#[derive(Clone, Debug, Deserialize)]
+impl std::fmt::Debug for Identifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Identifier").finish_non_exhaustive()
+    }
+}
+
+/// An authorization. `Debug` shows no text the server chose.
+#[derive(Clone, Deserialize)]
 pub struct Authorization {
     /// `pending`, `valid`, `invalid`, `deactivated`, `expired` or `revoked`.
     pub status: String,
@@ -74,7 +93,17 @@ pub struct Authorization {
     pub challenges: Vec<Challenge>,
 }
 
-/// A challenge. The token is kept out of `Debug` output.
+impl std::fmt::Debug for Authorization {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Authorization")
+            .field("status", &status_word(&self.status))
+            .field("challenges", &self.challenges.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A challenge. The token is kept out of `Debug` output, and so is every
+/// other text the server chose.
 #[derive(Clone, Deserialize)]
 pub struct Challenge {
     /// For example `http-01`.
@@ -96,8 +125,8 @@ pub struct Challenge {
 impl std::fmt::Debug for Challenge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Challenge")
-            .field("kind", &self.kind)
-            .field("status", &self.status)
+            .field("http-01", &(self.kind == "http-01"))
+            .field("status", &self.status.as_deref().map(status_word))
             .finish_non_exhaustive()
     }
 }
@@ -109,4 +138,42 @@ pub(crate) struct Problem {
     pub kind: Option<String>,
     #[serde(default)]
     pub detail: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// A server can repeat a token anywhere. None of it reaches `Debug`.
+    #[test]
+    fn debug_output_shows_nothing_the_server_chose() {
+        let token = "kq3Vd0s9yQmT5fXw2uJrLhNcPzAeBgRiOvUxYtWbC7E";
+        let order: Order = serde_json::from_value(serde_json::json!({
+            "status": token,
+            "identifiers": [{"type": token, "value": token}],
+            "authorizations": [format!("https://ra.example.test/authz/{token}")],
+            "finalize": format!("https://ra.example.test/finalize/{token}"),
+            "certificate": format!("https://ra.example.test/cert/{token}"),
+            "profile": token,
+            "error": {"detail": token},
+        }))
+        .unwrap();
+        let authorization: Authorization = serde_json::from_value(serde_json::json!({
+            "status": token,
+            "identifier": {"type": "dns", "value": token},
+            "challenges": [{
+                "type": token,
+                "url": format!("https://ra.example.test/chall/{token}"),
+                "status": token,
+                "token": token,
+                "error": {"detail": token},
+            }],
+        }))
+        .unwrap();
+        let text = format!("{order:?} {order:#?} {authorization:?} {:?}", authorization.challenges);
+        assert!(!text.contains(token), "{text}");
+        assert!(text.contains("Order") && text.contains("Authorization"), "{text}");
+    }
 }

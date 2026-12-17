@@ -495,7 +495,7 @@ fn authorization_failed(client: &AcmeClient, name: &str, authorization: &Authori
         .find_map(|challenge| challenge.error.as_ref());
     Error::Protocol(format!(
         "authorization of {name} is {}: {}",
-        crate::secret::printable(&authorization.status),
+        crate::secret::status_word(&authorization.status),
         client.describe_problem(reason)
     ))
 }
@@ -555,7 +555,7 @@ async fn finalize(
             _ => {
                 return Err(Error::Protocol(format!(
                     "the order is {}: {}",
-                    crate::secret::printable(&order.status),
+                    crate::secret::status_word(&order.status),
                     client.describe_problem(order.error.as_ref())
                 )));
             }

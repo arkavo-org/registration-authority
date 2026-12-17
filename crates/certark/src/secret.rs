@@ -122,6 +122,30 @@ impl fmt::Debug for Redactor {
     }
 }
 
+/// The words RFC 8555 §7.1.6 uses for the status of an account, an order,
+/// an authorization or a challenge.
+const STATUS_WORDS: [&str; 8] = [
+    "pending",
+    "ready",
+    "processing",
+    "valid",
+    "invalid",
+    "deactivated",
+    "expired",
+    "revoked",
+];
+
+/// A status from the server, for a message: the word itself if it is one
+/// RFC 8555 defines, and nothing of it otherwise. A server can put any
+/// text in a status, including a challenge token.
+#[must_use]
+pub fn status_word(status: &str) -> &'static str {
+    STATUS_WORDS
+        .into_iter()
+        .find(|word| *word == status)
+        .unwrap_or("in a status certark does not know")
+}
+
 /// Drops control characters and bounds the length of untrusted text.
 #[must_use]
 pub fn printable(text: &str) -> String {
