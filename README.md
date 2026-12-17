@@ -121,12 +121,92 @@ arkavo-ra [--config <PATH>] [OPTIONS]
 | `--allow-non-loopback-admin` / `allow_non_loopback_admin` | `false` | Explicitly permit binding `--admin-listen` to a non-loopback address (unauthenticated HTTP). |
 | `--shutdown-timeout <SECS>` / `shutdown_timeout` | `30` | Bounded graceful drain timeout (`1..=300` s) on `SIGTERM` / `SIGINT`. |
 
-## Building, Testing & Local Co-Development
+## `certark`: ACME Client for Merkle Tree Certificates
 
-`Cargo.toml` pins `arkavo-ca-api` to an explicit git revision on `https://github.com/arkavo-org/certificate-authority`, so `arkavo-ra` and `arkavo-mpic-vantage` build and test cleanly in a standalone checkout without any sibling repository.
+`certark` is a command-line ACME client that requests Merkle Tree Certificates and nothing else. It works like `certbot certonly`: it registers an account, proves control of the names with `http-01`, creates an ML-DSA key, and installs the key and the certificate chain. It does not request classical certificates and does not edit web server configuration.
+
+It works with `arkavo-ra` (profile `mtc`) and is written for Let's Encrypt's `mtcshortlived` profile. As of 2026-12-17 Let's Encrypt advertises that profile on staging only, not on production, and `certark` has read the staging directory but has not yet completed an issuance there.
 
 ```sh
-# Build both binaries
+cargo build --locked --release --bin certark
+```
+
+### First Issuance
+
+Against `arkavo-ra`, which needs its root and post-quantum-only TLS:
+
+```sh
+certark certonly \
+  --server https://ra.example.net/acme/directory --ca-root /etc/arkavo/ra-root.pem \
+  --standalone -d svc.example.net --agree-tos -m ops@example.net
+```
+
+Against Let's Encrypt staging, with a web server already serving the name:
+
+```sh
+certark certonly \
+  --server https://acme-staging-v02.api.letsencrypt.org/directory \
+  --webroot -w /var/www/html -d www.example.com --agree-tos
+```
+
+`certark` never prompts. A new account needs `--agree-tos`; without it `certark` prints the terms of service URL and exits with status 1. Every failure exits with status 1 and leaves the installed key and chain as they were.
+
+Run the same command again to renew: it reuses the account, creates a new key, and replaces the key and chain. `certark certificates` lists what is installed and when it expires. There is no `renew` command or timer yet.
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--config-dir <DIR>` | `$CERTARK_CONFIG_DIR`, or `/etc/certark` | Where accounts, keys and certificates are kept. |
+| `--server <URL>` | *(required)* | ACME directory URL. `https` only. |
+| `--ca-root <PATH>` | *(operating system roots)* | PEM root of a private issuer. Selects TLS 1.3 with hybrid key exchange (`X25519MLKEM768` / `MLKEM1024`) and ML-DSA signatures only, which is what `arkavo-ra` serves. |
+| `-d, --domain <NAME>` | *(required)* | DNS name. Repeat for more names. No wildcards or IP addresses. |
+| `--standalone` | | Answer `http-01` with `certark`'s own listener on `[::]:80` and `0.0.0.0:80`. Change the address or port with `--http-01-address` and `--http-01-port`; the server still connects to port 80. |
+| `--webroot -w <DIR>` | | Answer `http-01` by writing a file under `<DIR>/.well-known/acme-challenge/` and removing it afterwards. |
+| `--profile <NAME>` | the one MTC profile advertised | Must be listed in the directory's `meta.profiles`. Required when the server advertises both `mtc` and `mtcshortlived`. |
+| `--key-type <TYPE>` | `ml-dsa-65` for `mtc`, `ml-dsa-44` for `mtcshortlived` | `ml-dsa-44`, `ml-dsa-65` or `ml-dsa-87`. Let's Encrypt accepts only `ml-dsa-44` for `mtcshortlived`. |
+| `--account-key-type <TYPE>` | the existing account, or `es256` | `es256`, or `ml-dsa-44` / `ml-dsa-65` / `ml-dsa-87` (RFC 9964). `arkavo-ra` with `--require-pq-account-jws` refuses `es256`. |
+| `--agree-tos` | | Agree to the server's terms of service when registering. |
+| `-m, --email <ADDR>` | | Contact address for a new account. |
+| `--cert-name <NAME>` | the first `--domain` | Name of the certificate on disk. A name keeps its server and its set of names; use another name for a different set. |
+| `-v` / `-q` | | Debug output, or warnings and errors only. Output goes to stderr. |
+
+Without `--ca-root`, `certark` trusts the operating system's roots. `SSL_CERT_FILE` and `SSL_CERT_DIR` replace them.
+
+### Files
+
+```text
+<config-dir>/                              0700
+  accounts/<sha256 of server URL>/<type>/  0700
+    account_key.pem                        0600
+    account.json                           0600
+  archive/<cert-name>/<NNNN>/              0700
+    privkey.pem                            0600  PKCS#8, RFC 9881 seed form
+    fullchain.pem                          0644
+    lineage.json                           0644  server, profile, key type, names
+  live/<cert-name> -> ../archive/<cert-name>/<NNNN>
+```
+
+Point a server at `live/<cert-name>/privkey.pem` and `live/<cert-name>/fullchain.pem`. The account key and the certificate key are always different keys, and each run creates a new certificate key.
+
+A new key and chain are written to a new numbered directory, and `live/<cert-name>` is switched to it with one `rename`. A failure before that step leaves the previous pair live. `certark` keeps the live version and the one before it and deletes older ones.
+
+**Check the pair when you load it.** A process that opens `privkey.pem` and `fullchain.pem` one after the other through `live/<cert-name>/` can open the first file before a switch and the second after it. After loading, check that the private key matches the certificate's public key, and read both files again if it does not. A process that resolves `live/<cert-name>` once and reads both files from the resolved directory always gets a matching pair.
+
+The configuration directory belongs to the user that runs `certark` and is closed to everyone else, including the directories above `fullchain.pem`. Run `certark` as the user that loads the key, or as root with a service manager that hands the files to the service. `certark` refuses a configuration directory that is a symlink, that another user owns, or that group or others can write to. One run at a time uses a configuration directory; a second run exits with an error.
+
+### What `certark` Checks and What It Does Not
+
+- It talks only to the origin of `--server` over `https`, does not follow redirects, and limits the size of every response.
+- It installs a chain only if the response holds nothing but certificates and the first one carries the new key, exactly the requested names, a validity period that has not ended, and the signature algorithm `id-alg-mtcProof`.
+- It does **not** verify the Merkle tree proof. It has no trust anchors; the relying party verifies the certificate.
+- Private keys, key authorizations and challenge tokens are never written to its output, at any log level.
+- Not implemented yet: `renew` with a timer and deploy hook, ACME Renewal Information, the landmark-relative certificate, the `CertificatePropertyList` download, `dns-01`, `tls-alpn-01`, and account key rollover. See [issue 32](https://github.com/arkavo-org/registration-authority/issues/32).
+
+## Building, Testing & Local Co-Development
+
+`Cargo.toml` pins `arkavo-ca-api` to an explicit git revision on `https://github.com/arkavo-org/certificate-authority`, so `arkavo-ra`, `arkavo-mpic-vantage` and `certark` build and test cleanly in a standalone checkout without any sibling repository.
+
+```sh
+# Build the binaries
 cargo build --workspace --locked --bins
 
 # Run unit and integration tests (port-80 http-01 tests require binding TCP port 80)
