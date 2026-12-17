@@ -72,22 +72,32 @@ impl ConfigDir {
         // in one place, so there is no moment between "is it there?" and
         // "create it" for someone else to use. A directory that already
         // exists is checked and never changed.
-        let leaf = path.file_name().and_then(|leaf| leaf.to_str()).ok_or_else(|| {
-            Error::Usage(format!("{} does not name a directory", describe()))
-        })?;
-        let parent = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(PRIVATE_DIR)
-            .create(parent)
-            .map_err(|err| Error::io(format!("cannot create the parent of {}", describe()), err))?;
-        let parent = fsx::open_dir(parent, true)
-            .map_err(|err| Error::io(format!("cannot open the parent of {}", describe()), err))?;
-        let root = fsx::ensure_dir_at(&parent, leaf, PRIVATE_DIR)
-            .map_err(|err| Error::io(format!("cannot open {}", describe()), err))?;
+        let root = match path.file_name() {
+            Some(leaf) => {
+                let leaf = leaf.to_str().ok_or_else(|| {
+                    Error::Usage(format!("the name of {} is not UTF-8", describe()))
+                })?;
+                let parent = match path.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => parent,
+                    _ => Path::new("."),
+                };
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(PRIVATE_DIR)
+                    .create(parent)
+                    .map_err(|err| {
+                        Error::io(format!("cannot create the parent of {}", describe()), err)
+                    })?;
+                let parent = fsx::open_dir(parent, true).map_err(|err| {
+                    Error::io(format!("cannot open the parent of {}", describe()), err)
+                })?;
+                fsx::ensure_dir_at(&parent, leaf, PRIVATE_DIR)
+            }
+            // `.`, `..` or `/`: a directory that is there already, and is
+            // only opened.
+            None => fsx::open_dir(path, false),
+        }
+        .map_err(|err| Error::io(format!("cannot open {}", describe()), err))?;
         fsx::check_private_dir(&root, &describe())?;
         let lock = rustix::fs::openat(
             &root,
@@ -271,6 +281,14 @@ impl AccountSlot {
     /// Fails if the file is a symlink, is accessible by group or others, or
     /// is not a key of this type.
     pub fn load_key(&self) -> Result<Option<AccountKey>> {
+        // A run stopped between linking the key into place and removing
+        // its temporary name leaves a second name for it. Best effort: a
+        // read-only directory must not stop the key being read.
+        let _ = fsx::remove_leftovers(
+            &self.dir,
+            &fsx::temporary_prefix(ACCOUNT_KEY_FILE),
+            FileType::RegularFile,
+        );
         let Some(pem) =
             fsx::read_private_file_at(&self.dir, ACCOUNT_KEY_FILE, MAX_KEY_FILE, "the account key")?
         else {
@@ -446,10 +464,13 @@ impl Lineage {
                 fsx::remove_flat_dir_at(&self.archive, &entry).map_err(io_error)?;
             }
         }
-        // One run at a time holds the lock, so any temporary link is a
-        // leftover.
+        // One run at a time holds the lock, so a temporary link is a
+        // leftover. Only a symlink with a name `switch` makes is removed.
         for entry in fsx::list_dir(&self.live).map_err(io_error)? {
-            if entry.starts_with(TEMPORARY_LINK_PREFIX) {
+            if fsx::is_temporary_name(&entry, TEMPORARY_LINK_PREFIX)
+                && fsx::entry_kind_at(&self.live, &entry).map_err(io_error)?
+                    == Some(FileType::Symlink)
+            {
                 rustix::fs::unlinkat(&self.live, entry.as_str(), AtFlags::empty())
                     .map_err(|err| io_error(err.into()))?;
             }

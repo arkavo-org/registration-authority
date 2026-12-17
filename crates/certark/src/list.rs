@@ -67,7 +67,7 @@ fn summarize(live: &Path, name: String) -> CertificateSummary {
     let dir = live.join(&name);
     // The link is resolved once and both files are read from that version,
     // so a switch between the two reads cannot mix two versions.
-    let version = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+    let version = std::fs::canonicalize(&dir);
     let mut summary = CertificateSummary {
         chain_path: dir.join(CHAIN_FILE),
         key_path: dir.join(KEY_FILE),
@@ -78,6 +78,15 @@ fn summarize(live: &Path, name: String) -> CertificateSummary {
         profile: None,
         key_type: None,
         problem: None,
+    };
+    let version = match version {
+        Ok(version) => version,
+        Err(err) => {
+            // Without one resolved version the two files are not read at
+            // all: read through the link they could come from two.
+            summary.problem = Some(format!("cannot resolve the certificate's directory: {err}"));
+            return summary;
+        }
     };
     if let Ok(text) = read_bounded(&version.join(LINEAGE_FILE))
         && let Ok(meta) = serde_json::from_str::<LineageMeta>(&text)

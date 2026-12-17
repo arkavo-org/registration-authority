@@ -38,8 +38,8 @@ pub(crate) fn open_dir_at(dir: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
 }
 
 /// Creates `name` in `dir` if it is missing and opens it. A directory this
-/// call creates gets exactly `mode`, whatever the umask. One that already
-/// exists is opened as it is and never changed.
+/// call creates gets exactly `mode`, whatever the umask. One that is
+/// already there when this is called is opened as it is and not changed.
 pub(crate) fn ensure_dir_at(dir: &OwnedFd, name: &str, mode: u32) -> io::Result<OwnedFd> {
     let created = match rustix::fs::mkdirat(dir, name, Mode::from_bits_truncate(mode_bits(mode))) {
         Ok(()) => true,
@@ -48,10 +48,12 @@ pub(crate) fn ensure_dir_at(dir: &OwnedFd, name: &str, mode: u32) -> io::Result<
     };
     let fd = open_dir_at(dir, name)?;
     if created {
-        // The mode is set through the descriptor, so first make sure the
-        // descriptor is the directory made above and not one that somebody
-        // with write access to `dir` moved into its place: a new directory
-        // is owned by this user and is empty.
+        // The mode is set through the descriptor. Somebody with write
+        // access to `dir` could have moved another directory into the place
+        // of the one made above, and nothing can prove this descriptor is
+        // that one. What is checked is that it looks like it: owned by this
+        // user and empty. So the most that can be done to certark here is
+        // to have it set this mode on an empty directory of its own user.
         let stat = rustix::fs::fstat(&fd)?;
         if stat.st_uid != rustix::process::geteuid().as_raw() || !list_dir(&fd)?.is_empty() {
             return Err(io::Error::other(
@@ -116,19 +118,45 @@ pub(crate) fn create_complete_file_at(
     mode: u32,
     bytes: &[u8],
 ) -> io::Result<()> {
-    let prefix = format!(".{name}.tmp-");
-    for leftover in list_dir(dir)? {
-        if leftover.starts_with(&prefix) {
-            rustix::fs::unlinkat(dir, leftover.as_str(), AtFlags::empty())?;
-        }
-    }
+    let prefix = temporary_prefix(name);
+    remove_leftovers(dir, &prefix, FileType::RegularFile)?;
     let temporary = format!("{prefix}{}", random_suffix()?);
-    write_new_file_at(dir, &temporary, mode, bytes)?;
-    let linked = rustix::fs::linkat(dir, temporary.as_str(), dir, name, AtFlags::empty());
-    let removed = rustix::fs::unlinkat(dir, temporary.as_str(), AtFlags::empty());
+    // Whatever happens after the temporary name exists, it is removed.
+    let linked = write_new_file_at(dir, &temporary, mode, bytes).and_then(|()| {
+        Ok(rustix::fs::linkat(dir, temporary.as_str(), dir, name, AtFlags::empty())?)
+    });
+    let removed = match rustix::fs::unlinkat(dir, temporary.as_str(), AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(err) => Err(io::Error::from(err)),
+    };
     linked?;
     removed?;
     sync_dir(dir)
+}
+
+/// The prefix of the temporary names [`create_complete_file_at`] uses for
+/// `name`.
+pub(crate) fn temporary_prefix(name: &str) -> String {
+    format!(".{name}.tmp-")
+}
+
+/// Whether `name` is `prefix` followed by what [`random_suffix`] makes.
+/// Nothing else is ever treated as a leftover of an earlier run.
+pub(crate) fn is_temporary_name(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|suffix| {
+        suffix.len() == 16 && suffix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// Removes what an interrupted run left in `dir`: entries of type `kind`
+/// whose name is `prefix` and a random suffix.
+pub(crate) fn remove_leftovers(dir: &OwnedFd, prefix: &str, kind: FileType) -> io::Result<()> {
+    for entry in list_dir(dir)? {
+        if is_temporary_name(&entry, prefix) && entry_kind_at(dir, &entry)? == Some(kind) {
+            rustix::fs::unlinkat(dir, entry.as_str(), AtFlags::empty())?;
+        }
+    }
+    Ok(())
 }
 
 /// Replaces `name` with a synced temporary file through one rename.

@@ -18,7 +18,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::error::{Error, Result};
 use crate::fsx;
@@ -167,9 +167,9 @@ impl Drop for Standalone {
         for task in &self.tasks {
             task.abort();
         }
-        // A connection accepted just before this still has the map. With
-        // the map empty it answers 404, so a run that was stopped serves
-        // no key authorization afterwards.
+        // Aborting an accept loop drops its connections with it. One that
+        // is polled once more before that finds the map empty and answers
+        // 404, so a run that was stopped serves no key authorization.
         self.cleanup();
     }
 }
@@ -189,6 +189,7 @@ fn bind_one(address: SocketAddr) -> io::Result<TcpListener> {
 }
 
 async fn accept_loop(listener: TcpListener, responses: Responses, limit: Arc<Semaphore>) {
+    let mut connections = JoinSet::new();
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -199,7 +200,10 @@ async fn accept_loop(listener: TcpListener, responses: Responses, limit: Arc<Sem
             continue;
         };
         let responses = Arc::clone(&responses);
-        tokio::spawn(async move {
+        // Finished connections are forgotten; the rest belong to this loop
+        // and stop when it is aborted.
+        while connections.try_join_next().is_some() {}
+        connections.spawn(async move {
             let _ = tokio::time::timeout(CONNECTION_DEADLINE, serve(stream, &responses)).await;
             drop(permit);
         });
@@ -325,8 +329,8 @@ impl Webroot {
     }
 
     /// Removes the files this run created. A file that cannot be removed
-    /// stays on the list, so `Drop` tries again, and is reported without
-    /// its name.
+    /// is reported without its name and stays on the list: after a normal
+    /// run `Drop` tries once more; after a signal this is the only try.
     fn cleanup(&mut self) {
         let dir = &self.challenge_dir;
         self.created.retain(|token| {
@@ -468,10 +472,16 @@ mod tests {
         stream.write_all(b"GET /.well-known/acme-challenge/drop-token HTTP/1.1\r\n").await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         drop(standalone);
-        stream.write_all(b"Host: x\r\n\r\n").await.unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).await.unwrap();
-        assert!(response.starts_with("HTTP/1.1 404 Not Found\r\n"), "{response}");
+        // The connection is closed with the responder, or at most answers
+        // 404. Either way the rest of the request gets no key authorization.
+        let _ = stream.write_all(b"Host: x\r\n\r\n").await;
+        let mut response = Vec::new();
+        let _ = stream.read_to_end(&mut response).await;
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.is_empty() || response.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "{response}"
+        );
         assert!(!response.contains("thumb"), "{response}");
     }
 
