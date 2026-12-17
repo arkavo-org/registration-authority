@@ -9,6 +9,7 @@
 //! two commands.
 
 pub mod acme;
+pub mod chain;
 mod error;
 mod fsx;
 pub mod http;
@@ -17,6 +18,7 @@ pub mod keys;
 pub mod names;
 pub mod profile;
 pub mod secret;
+pub mod store;
 pub mod tls;
 pub mod url;
 
