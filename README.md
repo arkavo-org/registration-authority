@@ -136,7 +136,7 @@ brew install arkavo-org/arkavo/certark
 certark --version
 ```
 
-The full name adds the tap and trusts this one formula. For the short name, add the tap and trust it first; since Homebrew 7 a tap that is only added is refused:
+The full name adds the tap and trusts this one formula. For the short name, add the tap and trust it first; Homebrew 7.0 (tried with 7.0.21) refuses a tap that is only added:
 
 ```sh
 brew tap arkavo-org/arkavo
