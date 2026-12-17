@@ -277,9 +277,11 @@ fn a_reader_that_opens_the_files_separately_checks_and_retries() {
                 loop {
                     attempts += 1;
                     assert!(attempts < 1000, "a matching pair was never read");
-                    // This test switches hundreds of times a second, so a
-                    // version can be pruned while a path through the link
-                    // is being resolved. That is a reason to read again too.
+                    // A read can also fail outright. On a GitHub macOS
+                    // runner one open through the link failed with EINVAL
+                    // while this test switched hundreds of times a second;
+                    // the cause is not established. A reader treats a
+                    // failed read like a mismatch and reads again.
                     let key = std::fs::read_to_string(live.join(KEY_FILE));
                     std::thread::yield_now();
                     let chain = std::fs::read_to_string(live.join(CHAIN_FILE));

@@ -189,7 +189,7 @@ Point a server at `live/<cert-name>/privkey.pem` and `live/<cert-name>/fullchain
 
 A new key and chain are written to a new numbered directory, and `live/<cert-name>` is switched to it with one `rename`. A failure before that step leaves the previous pair live. `certark` keeps the live version and the one before it and deletes older ones.
 
-**Check the pair when you load it.** A process that opens `privkey.pem` and `fullchain.pem` one after the other through `live/<cert-name>/` can open the first file before a switch and the second after it. After loading, check that the private key matches the certificate's public key, and read both files again if it does not. A process that resolves `live/<cert-name>` once and reads both files from the resolved directory always gets a matching pair.
+**Check the pair when you load it.** A process that opens `privkey.pem` and `fullchain.pem` one after the other through `live/<cert-name>/` can open the first file before a switch and the second after it. After loading, check that the private key matches the certificate's public key, and read both files again if it does not or if a file could not be opened. A process that resolves `live/<cert-name>` once and reads both files from the resolved directory always gets a matching pair.
 
 The configuration directory belongs to the user that runs `certark` and is closed to everyone else, including the directories above `fullchain.pem`. Run `certark` as the user that loads the key, or as root with a service manager that hands the files to the service. `certark` refuses a configuration directory that is a symlink, that another user owns, or that group or others can write to. One run at a time uses a configuration directory; a second run exits with an error.
 
