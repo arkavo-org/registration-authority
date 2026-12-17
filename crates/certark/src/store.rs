@@ -563,9 +563,12 @@ impl Staging {
             version.as_str(),
         )
         .map_err(|err| Error::io("cannot publish the new version", err))?;
-        self.published = true;
+        // From here the directory has its number. If the sync fails, `Drop`
+        // removes it under that name, so no unused version is left behind.
+        self.name.clone_from(&version);
         fsx::sync_dir(&self.archive)
             .map_err(|err| Error::io("cannot sync the archive directory", err))?;
+        self.published = true;
         Ok(Published { version })
     }
 }

@@ -167,6 +167,10 @@ impl Drop for Standalone {
         for task in &self.tasks {
             task.abort();
         }
+        // A connection accepted just before this still has the map. With
+        // the map empty it answers 404, so a run that was stopped serves
+        // no key authorization afterwards.
+        self.cleanup();
     }
 }
 
@@ -443,6 +447,32 @@ mod tests {
         responder.cleanup();
         let gone = fetch("/.well-known/acme-challenge/tcp-token").await;
         assert!(gone.starts_with("HTTP/1.1 404 Not Found\r\n"), "{gone}");
+    }
+
+    /// A connection that was accepted before the responder was dropped
+    /// gets no key authorization afterwards.
+    #[tokio::test]
+    async fn a_dropped_listener_serves_nothing_to_an_open_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let token = Token::parse("drop-token").unwrap();
+        let authorization = KeyAuthorization::new(&token, "thumb");
+        let localhost = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        let standalone = Standalone::bind(localhost, 0).unwrap();
+        standalone.provision(&token, &authorization);
+        let address = standalone.local_addresses()[0];
+
+        // Connected and half a request sent, so the connection is being
+        // served when the responder goes away.
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream.write_all(b"GET /.well-known/acme-challenge/drop-token HTTP/1.1\r\n").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        drop(standalone);
+        stream.write_all(b"Host: x\r\n\r\n").await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 404 Not Found\r\n"), "{response}");
+        assert!(!response.contains("thumb"), "{response}");
     }
 
     #[test]

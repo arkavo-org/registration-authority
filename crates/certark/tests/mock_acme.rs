@@ -72,6 +72,9 @@ struct Script {
     /// Once the challenge is answered, send the token as the status of
     /// the authorization.
     status_is_the_token: bool,
+    /// The authorization is `invalid` the first time it is read, with an
+    /// error that repeats the token.
+    invalid_from_the_start: bool,
     /// Refuse the challenge response with an HTTP problem that repeats the
     /// token and the key authorization.
     challenge_refused_with_secrets: bool,
@@ -149,7 +152,8 @@ impl Mock {
 
     fn order(&self, state: &State, polling: bool) -> Value {
         let authorized = state.valid.iter().all(|valid| *valid);
-        let status = if state.failed.iter().any(Option::is_some) {
+        let failed = state.failed.iter().any(Option::is_some);
+        let status = if failed && !state.script.invalid_from_the_start {
             "invalid"
         } else if state.csr.is_some() {
             if polling { "valid" } else { "processing" }
@@ -365,6 +369,14 @@ impl Mock {
                 state.failed = vec![None; state.names.len()];
                 state.csr = None;
                 state.orders_sent = 0;
+                if state.script.invalid_from_the_start {
+                    for index in 0..state.names.len() {
+                        state.failed[index] = Some(format!(
+                            "fetching /.well-known/acme-challenge/{}: timeout",
+                            token(index)
+                        ));
+                    }
+                }
                 let order_url = self.url(&state, "order", "/order/1");
                 let mut response = json_reply(StatusCode::CREATED, &self.order(&state, false));
                 state.orders_sent += 1;
@@ -1070,5 +1082,23 @@ async fn a_token_sent_as_a_status_is_not_shown() {
     let text = format!("{err}\n{err:?}");
     assert!(!text.contains(&token(0)), "the token is shown: {text}");
     assert!(text.contains("a status certark does not know"), "{text}");
+    run.assert_nothing_installed();
+}
+
+/// A token is kept out of the message from the first time it is seen, not
+/// only once certark has answered the challenge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_in_an_authorization_that_starts_invalid_is_not_shown() {
+    let run = Run::start(Script {
+        invalid_from_the_start: true,
+        ..Script::default()
+    })
+    .await;
+    let err = certonly(&run.options(&[NAME])).await.unwrap_err();
+    let text = format!("{err}\n{err:?}");
+    assert!(text.contains("is invalid"), "{text}");
+    assert!(text.contains("[redacted]"), "{text}");
+    assert!(!text.contains(&token(0)), "the token is shown: {text}");
+    assert!(run.mock.state.lock().unwrap().key_authorizations.is_empty(), "no challenge was answered");
     run.assert_nothing_installed();
 }

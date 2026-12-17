@@ -263,7 +263,20 @@ impl AcmeClient {
             .post_as_get("authorization", account, url, None, MAX_JSON)
             .await?;
         let response = self.success(response)?;
-        Ok((parse_json(&response)?, retry_after(&response.headers)))
+        let authorization: Authorization = parse_json(&response)?;
+        // Every token is registered as soon as it is seen, whatever the
+        // status and whatever its shape, so that an authorization that
+        // arrives already `invalid` cannot show one in its error text.
+        let thumbprint = account.key.thumbprint();
+        for token in authorization
+            .challenges
+            .iter()
+            .filter_map(|challenge| challenge.token.as_deref())
+        {
+            self.redactor.add(token);
+            self.redactor.add(&format!("{token}.{thumbprint}"));
+        }
+        Ok((authorization, retry_after(&response.headers)))
     }
 
     /// Tells the server the challenge response is in place. The payload is
