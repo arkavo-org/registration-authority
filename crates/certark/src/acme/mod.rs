@@ -173,6 +173,7 @@ impl AcmeClient {
             .post("newAccount (lookup)", key, &KeyId::Jwk, &url, Some(&payload), None)
             .await?;
         if response.status.as_u16() == 200 {
+            require_valid_account(&response)?;
             return self.location(&response).map(Some);
         }
         let error = self.problem(&response);
@@ -201,15 +202,7 @@ impl AcmeClient {
             .post("newAccount", key, &KeyId::Jwk, &url, Some(&payload), None)
             .await?;
         let response = self.success(response)?;
-        let body: Value = parse_json(&response)?;
-        if let Some(status) = body.get("status").and_then(Value::as_str)
-            && status != "valid"
-        {
-            return Err(Error::Protocol(format!(
-                "the account is `{}`, not `valid`",
-                printable(status)
-            )));
-        }
+        require_valid_account(&response)?;
         self.location(&response)
     }
 
@@ -239,26 +232,7 @@ impl AcmeClient {
         let response = self.success(response)?;
         let order: Order = parse_json(&response)?;
         let order_url = self.location(&response)?;
-        if let Some(echoed) = &order.profile
-            && echoed != profile
-        {
-            return Err(Error::Protocol(format!(
-                "the server applied profile `{}`, not `{profile}`",
-                printable(echoed)
-            )));
-        }
-        let recorded: BTreeSet<String> = order
-            .identifiers
-            .iter()
-            .filter(|identifier| identifier.kind == "dns")
-            .map(|identifier| identifier.value.to_ascii_lowercase())
-            .collect();
-        let requested: BTreeSet<String> = names.iter().cloned().collect();
-        if recorded != requested || recorded.len() != order.identifiers.len() {
-            return Err(Error::Protocol(
-                "the order does not have the requested identifiers".into(),
-            ));
-        }
+        check_order(&order, names, profile)?;
         Ok((order_url, order))
     }
 
@@ -537,6 +511,49 @@ impl std::fmt::Debug for AcmeClient {
     }
 }
 
+/// An account object must say `valid` (RFC 8555 §7.1.2). A deactivated or
+/// revoked account is not one certark can use.
+fn require_valid_account(response: &HttpResponse) -> Result<()> {
+    let body: Value = parse_json(response)?;
+    match body.get("status").and_then(Value::as_str) {
+        Some("valid") => Ok(()),
+        Some(status) => Err(Error::Protocol(format!(
+            "the account is `{}`, not `valid`",
+            printable(status)
+        ))),
+        None => Err(Error::Protocol("the account has no status".into())),
+    }
+}
+
+/// Checks that an order object is for the requested names and profile.
+/// Applied to every copy of the order the server sends (RFC 8555 §7.1.3).
+///
+/// # Errors
+/// Fails if the identifiers or the echoed profile differ.
+pub(crate) fn check_order(order: &Order, names: &[String], profile: &str) -> Result<()> {
+    if let Some(echoed) = &order.profile
+        && echoed != profile
+    {
+        return Err(Error::Protocol(format!(
+            "the server applied profile `{}`, not `{profile}`",
+            printable(echoed)
+        )));
+    }
+    let recorded: BTreeSet<String> = order
+        .identifiers
+        .iter()
+        .filter(|identifier| identifier.kind == "dns")
+        .map(|identifier| identifier.value.to_ascii_lowercase())
+        .collect();
+    let requested: BTreeSet<String> = names.iter().cloned().collect();
+    if recorded != requested || recorded.len() != order.identifiers.len() {
+        return Err(Error::Protocol(
+            "the order does not have the requested identifiers".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn off_origin() -> Error {
     Error::Protocol(
         "the server returned a URL on another origin; certark only talks to the origin of --server"
@@ -581,8 +598,10 @@ fn problem_kind(response: &HttpResponse) -> Option<String> {
 /// MUST ignore invalid nonce values).
 fn nonce_from(headers: &HeaderMap) -> Option<String> {
     let value = headers.get("replay-nonce")?.to_str().ok()?;
+    // A base64url string never has a length of 1 modulo 4.
     let valid = !value.is_empty()
         && value.len() <= 512
+        && value.len() % 4 != 1
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
@@ -703,7 +722,7 @@ mod tests {
         assert_eq!(nonce_from(&headers), None);
         headers.insert("replay-nonce", "abc-DEF_123".parse().unwrap());
         assert_eq!(nonce_from(&headers).as_deref(), Some("abc-DEF_123"));
-        for bad in ["a b", "a=", "a.b", "a/b"] {
+        for bad in ["a b", "a=", "a.b", "a/b", "abcde", "a"] {
             headers.insert("replay-nonce", bad.parse().unwrap());
             assert_eq!(nonce_from(&headers), None, "{bad}");
         }

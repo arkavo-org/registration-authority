@@ -2,7 +2,7 @@
 
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::Instant;
 
@@ -42,7 +42,7 @@ pub enum Http01Method {
 /// Deadlines and polling intervals.
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
-    /// Longest time one run may take after the directory is read.
+    /// Longest time one run may take, from start to installed pair.
     pub deadline: Duration,
     /// Wait between polls when the server names none.
     pub default_poll: Duration,
@@ -113,8 +113,9 @@ pub struct Issued {
 /// pair. Running it again reuses the account, creates a new subscriber key
 /// and replaces the pair.
 ///
-/// `SIGINT` or `SIGTERM` stops the run: challenge files this run created
-/// are removed and no partial pair is left.
+/// `SIGINT`, `SIGTERM` or the deadline stops the run: challenge files this
+/// run created are removed and no partial pair is left. Once the chain has
+/// been checked, the install itself runs to the end.
 ///
 /// # Errors
 /// Fails without changing the installed pair if any step fails.
@@ -123,9 +124,14 @@ pub async fn certonly(options: &CertonlyOptions) -> Result<Issued> {
     tokio::select! {
         outcome = run => outcome,
         () = interrupted() => Err(Error::Interrupted),
+        () = tokio::time::sleep(options.timing.deadline) => {
+            Err(Error::Timeout("before the certificate was installed".into()))
+        }
     }
-    // On a signal `run` is dropped here: the webroot responder removes its
-    // files and an unpublished staging directory is deleted, both in `Drop`.
+    // On a signal or at the deadline `run` is dropped here: the webroot
+    // responder removes its files and an unpublished staging directory is
+    // deleted, both in `Drop`. The last step, from writing the new version
+    // to switching the link, has no await and so is never cut short.
 }
 
 async fn interrupted() {
@@ -142,6 +148,10 @@ async fn interrupted() {
 }
 
 async fn run(options: &CertonlyOptions) -> Result<Issued> {
+    let pace = Pace {
+        timing: options.timing,
+        deadline: Instant::now() + options.timing.deadline,
+    };
     let names = normalize_names(&options.domains)?;
     let cert_name = match &options.cert_name {
         Some(name) => name.clone(),
@@ -186,11 +196,6 @@ async fn run(options: &CertonlyOptions) -> Result<Issued> {
         Http01Method::Webroot { path } => Responder::Webroot(Webroot::open(path)?),
     };
 
-    let deadline = Instant::now() + options.timing.deadline;
-    let pace = Pace {
-        timing: options.timing,
-        deadline,
-    };
     let (order_url, order) = client.new_order(&account, &names, &profile).await?;
     let authorized = authorize(
         &mut client,
@@ -206,10 +211,32 @@ async fn run(options: &CertonlyOptions) -> Result<Issued> {
     drop(responder);
     authorized?;
 
-    let certificate_url =
-        finalize(&mut client, &account, &order_url, &csr, &pace).await?;
+    let certificate_url = finalize(
+        &mut client,
+        &account,
+        &order_url,
+        &csr,
+        (&names, &profile),
+        &pace,
+    )
+    .await?;
     let pem = client.certificate(&account, &certificate_url).await?;
     let leaf = chain::validate(&pem, subscriber.public_key(), &names, SystemTime::now())?;
+
+    // A certificate whose validity starts a little ahead of this host's
+    // clock is installed when it starts, not before: until then it would
+    // replace a working certificate with one that clients refuse.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    if leaf.not_before > now {
+        let wait = leaf.not_before.saturating_sub(now) + Duration::from_secs(1);
+        tracing::info!(
+            seconds = wait.as_secs(),
+            "the certificate is not valid yet; waiting before installing it"
+        );
+        tokio::time::sleep(wait).await;
+    }
 
     let meta = LineageMeta {
         directory: server.canonical(),
@@ -244,13 +271,19 @@ async fn run(options: &CertonlyOptions) -> Result<Issued> {
 
 fn check_email(email: &str) -> Result<()> {
     let address = email.strip_prefix("mailto:").unwrap_or(email);
+    // Only characters that need no percent-encoding in a `mailto:` URI
+    // (RFC 6068 §2), so the address goes into the URI as it is.
+    let plain = |part: &str, extra: &[u8]| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
+    };
     let valid = address.len() <= 254
-        && address.split('@').count() == 2
-        && !address.starts_with('@')
-        && !address.ends_with('@')
-        && address
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && !matches!(b, b',' | b'?' | b'<' | b'>' | b'"'));
+        && matches!(
+            address.split_once('@'),
+            Some((local, domain)) if plain(local, b"._+-") && plain(domain, b".-")
+        );
     if valid {
         Ok(())
     } else {
@@ -474,6 +507,7 @@ async fn finalize(
     account: &Account,
     order_url: &AcmeUrl,
     csr: &[u8],
+    (names, profile): (&[String], &str),
     pace: &Pace,
 ) -> Result<AcmeUrl> {
     let mut attempts = 0;
@@ -483,6 +517,8 @@ async fn finalize(
             Some(answer) => answer,
             None => client.order(account, order_url).await?,
         };
+        // Every copy of the order must still be the order that was placed.
+        crate::acme::check_order(&order, names, profile)?;
         match order.status.as_str() {
             "valid" => {
                 let raw = order.certificate.as_deref().ok_or_else(|| {
@@ -527,10 +563,13 @@ async fn finalize(
     }
 }
 
+/// Failures after which the order itself says what to do next. That
+/// includes `orderNotReady`: the order may have moved to `processing`
+/// between the read and the finalize request.
 fn is_transient(err: &Error) -> bool {
     match err {
         Error::Http(_) | Error::Timeout(_) | Error::Io { .. } => true,
-        Error::Acme { status, .. } => *status >= 500,
+        Error::Acme { status, kind, .. } => *status >= 500 || kind == "orderNotReady",
         _ => false,
     }
 }
@@ -546,6 +585,9 @@ mod tests {
         }
         for bad in [
             "",
+            "ops#east@example.net",
+            "ops%40x@example.net",
+            "ops&cc=x@example.net",
             "ops",
             "@example.net",
             "ops@",
