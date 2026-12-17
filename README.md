@@ -129,14 +129,22 @@ It works with `arkavo-ra` (profile `mtc`) and is written for Let's Encrypt's `mt
 
 ### Install
 
-With Homebrew, on macOS (Apple silicon) or Linux (x86_64 and arm64), from the first release that contains `certark` (the release after 0.1.2):
+With Homebrew, on macOS 27 or later (Apple silicon) or Linux (x86_64 and arm64), from the first release that contains `certark` (the release after 0.1.2):
 
 ```sh
 brew install arkavo-org/arkavo/certark
 certark --version
 ```
 
-Homebrew installs the prebuilt binary from this repository's release. The macOS binary needs macOS 14 or later; the Linux binaries need glibc 2.34 or later (Debian 12, Ubuntu 22.04, RHEL 9). Each release archive is named `certark-<version>-<target>.tar.gz`, is listed in the release's `SHA256SUMS`, and carries a build provenance attestation:
+The full name adds the tap and trusts this one formula. For the short name, add the tap and trust it first; since Homebrew 7 a tap that is only added is refused:
+
+```sh
+brew tap arkavo-org/arkavo
+brew trust arkavo-org/arkavo
+brew install certark
+```
+
+Homebrew installs the prebuilt binary from this repository's release. The macOS binary needs macOS 27 or later; the Linux binaries need glibc 2.34 or later (Debian 12, Ubuntu 22.04, RHEL 9). Each release archive is named `certark-<version>-<target>.tar.gz`, is listed in the release's `SHA256SUMS`, and carries a build provenance attestation:
 
 ```sh
 gh attestation verify certark-<version>-aarch64-apple-darwin.tar.gz \
