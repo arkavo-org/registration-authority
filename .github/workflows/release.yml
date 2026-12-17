@@ -15,11 +15,15 @@ concurrency:
 
 jobs:
   release:
-    uses: arkavo-org/release-workflows/.github/workflows/rust-release.yml@8164e70c0ae86a35b087d36e58657ff8c0ee6bc5
+    # NOT FOR A TAG YET: this SHA is the head of arkavo-org/release-workflows pull request 4
+    # (optional aarch64-apple-darwin build). Pin the merged commit before the next release.
+    uses: arkavo-org/release-workflows/.github/workflows/rust-release.yml@bf256ab894581cdbaca3d65548c31d2d6ec61247
     with:
       release_name: arkavo-ra
       workspace_dir: "."
-      binaries_spec: "arkavo-ra:arkavo-ra:,arkavo-ra:arkavo-mpic-vantage:"
+      binaries_spec: "arkavo-ra:arkavo-ra:,arkavo-ra:arkavo-mpic-vantage:,certark:certark:"
+      # Built for aarch64-apple-darwin as well; the servers are Linux-only.
+      darwin_binaries_spec: "certark:certark:"
       test_profile: ra-acme
     permissions:
       contents: write

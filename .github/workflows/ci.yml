@@ -38,7 +38,8 @@ jobs:
     # certark is released for macOS (Homebrew), so it is compiled and tested
     # there on every change and not for the first time at tag time.
     name: certark on macOS
-    runs-on: macos-latest
+    # GitHub's macOS 27 image: the release binary is for macOS 27 and later.
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
