@@ -144,7 +144,7 @@ brew trust arkavo-org/arkavo
 brew install certark
 ```
 
-Homebrew installs the prebuilt binary from this repository's release. The macOS binary needs macOS 27 or later; the Linux binaries need glibc 2.34 or later (Debian 12, Ubuntu 22.04, RHEL 9). Each release archive is named `certark-<version>-<target>.tar.gz`, is listed in the release's `SHA256SUMS`, and carries a build provenance attestation:
+Homebrew installs the prebuilt binary from this repository's release. The macOS binary needs macOS 27 or later; the Linux binaries are built on Debian 12 and checked to need no glibc newer than 2.36 (the ones built so far need 2.34). Each release archive is named `certark-<version>-<target>.tar.gz`, is listed in the release's `SHA256SUMS`, and carries a build provenance attestation:
 
 ```sh
 gh attestation verify certark-<version>-aarch64-apple-darwin.tar.gz \
