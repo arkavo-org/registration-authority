@@ -359,3 +359,24 @@ async fn a_failed_challenge_is_reported_without_the_token() {
     assert!(text.contains(NAME), "{text}");
     assert_nothing_installed(config.path());
 }
+
+/// A certificate that starts a little ahead of this host's clock is
+/// installed when its validity starts, not before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_certificate_is_not_installed_before_it_is_valid() {
+    let _port = PORT_80.lock().await;
+    let mut setup = RaSetup::new(&[NAME]);
+    setup.ca_mode = CaMode::StartsSoon;
+    let ra = Ra::start(setup).await;
+    let config = tempfile::tempdir().unwrap();
+
+    certonly(&ra.options(config.path(), &[NAME])).await.unwrap();
+
+    let installed_at = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap();
+    let leaf = leaf_of(&config.path().join("live").join(NAME));
+    assert!(
+        leaf.not_before <= installed_at,
+        "installed {:?} before the validity started",
+        leaf.not_before - installed_at
+    );
+}

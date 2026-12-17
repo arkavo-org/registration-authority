@@ -288,6 +288,8 @@ pub enum CaMode {
     Expired,
     /// A certificate signed like classical X.509.
     NotMtc,
+    /// A good certificate whose validity starts two seconds from now.
+    StartsSoon,
     /// The CA refuses the request.
     Reject,
 }
@@ -342,6 +344,7 @@ impl StubCa {
                 spec.not_after = unix_now() - 86_400;
             }
             CaMode::NotMtc => spec.algorithm = CertAlgorithm::MlDsa65,
+            CaMode::StartsSoon => spec.not_before = unix_now() + 2,
             CaMode::Good | CaMode::AppendPrivateKey | CaMode::Reject => {}
         }
         let mut pem = spec.pem();

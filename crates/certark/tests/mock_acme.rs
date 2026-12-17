@@ -67,6 +67,17 @@ struct Script {
     foreign_is_http: bool,
     /// Never answer the challenge response.
     challenge_hangs: bool,
+    /// Wait this long before answering each request.
+    delay: Duration,
+    /// Refuse the challenge response with an HTTP problem that repeats the
+    /// token and the key authorization.
+    challenge_refused_with_secrets: bool,
+    /// The status of the account that `onlyReturnExisting` finds.
+    account_status: Option<&'static str>,
+    /// Answer finalize with `orderNotReady` this many times.
+    finalize_not_ready: usize,
+    /// Name another identifier in every copy of the order after the first.
+    order_changes: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -79,6 +90,8 @@ struct Recorded {
     protected: Value,
     /// `None` for the empty payload of POST-as-GET.
     payload: Option<Value>,
+    /// The nonce the server's previous response carried.
+    previous_nonce: String,
 }
 
 #[derive(Default)]
@@ -96,6 +109,8 @@ struct State {
     key_authorizations: Vec<String>,
     /// Redirects answered.
     redirects: usize,
+    last_nonce: String,
+    orders_sent: usize,
 }
 
 struct Mock {
@@ -123,8 +138,9 @@ impl Mock {
 
     fn nonce(state: &mut State) -> String {
         state.counter += 1;
-        let nonce = format!("nonce-{}", state.counter);
+        let nonce = format!("n{:07}", state.counter);
         state.nonces.insert(nonce.clone());
+        state.last_nonce.clone_from(&nonce);
         nonce
     }
 
@@ -139,9 +155,15 @@ impl Mock {
         } else {
             "pending"
         };
+        let changed = state.script.order_changes && state.orders_sent > 0;
+        let names: Vec<&str> = if changed {
+            vec!["other.example.test"]
+        } else {
+            state.names.iter().map(String::as_str).collect()
+        };
         let mut order = json!({
             "status": status,
-            "identifiers": state.names.iter().map(|n| json!({"type": "dns", "value": n})).collect::<Vec<_>>(),
+            "identifiers": names.iter().map(|n| json!({"type": "dns", "value": n})).collect::<Vec<_>>(),
             "authorizations": (0..state.names.len())
                 .map(|i| self.url(state, "authz", &format!("/authz/{i}")))
                 .collect::<Vec<_>>(),
@@ -190,6 +212,10 @@ impl Mock {
         if self.leaves_unanswered(&parts) {
             return std::future::pending().await;
         }
+        let delay = self.state.lock().unwrap().script.delay;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         self.respond(&parts, &body)
     }
 
@@ -206,6 +232,7 @@ impl Mock {
                 .map(|value| value.to_str().unwrap().to_owned())
         };
         let mut state = self.state.lock().unwrap();
+        let previous_nonce = state.last_nonce.clone();
         let nonce = Self::nonce(&mut state);
         let reply = |status: StatusCode, content_type: &str, body: Vec<u8>| {
             Response::builder()
@@ -285,6 +312,7 @@ impl Mock {
             accept: header("accept"),
             protected: protected.clone(),
             payload: payload.clone(),
+            previous_nonce,
         });
         let sent_nonce = protected["nonce"].as_str().unwrap_or_default().to_owned();
         if !state.nonces.remove(&sent_nonce) || sent_nonce == nonce {
@@ -307,7 +335,11 @@ impl Mock {
                     return problem(StatusCode::BAD_REQUEST, "accountDoesNotExist", "no account");
                 }
                 let status = if lookup { StatusCode::OK } else { StatusCode::CREATED };
-                let mut response = json_reply(status, &json!({"status": "valid"}));
+                let account_status = match (lookup, state.script.account_status) {
+                    (true, Some(status)) => status,
+                    _ => "valid",
+                };
+                let mut response = json_reply(status, &json!({"status": account_status}));
                 response.headers_mut().insert("Location", account_url.parse().unwrap());
                 response
             }
@@ -323,8 +355,10 @@ impl Mock {
                 state.valid = vec![state.script.authorizations_valid; state.names.len()];
                 state.failed = vec![None; state.names.len()];
                 state.csr = None;
+                state.orders_sent = 0;
                 let order_url = self.url(&state, "order", "/order/1");
                 let mut response = json_reply(StatusCode::CREATED, &self.order(&state, false));
+                state.orders_sent += 1;
                 response.headers_mut().insert("Location", order_url.parse().unwrap());
                 response
             }
@@ -334,6 +368,7 @@ impl Mock {
                     state.script.processing_polls -= 1;
                 }
                 let mut response = json_reply(StatusCode::OK, &self.order(&state, !processing));
+                state.orders_sent += 1;
                 if processing {
                     let value = if state.script.retry_after_date {
                         http_date(SystemTime::now() + Duration::from_secs(1))
@@ -349,6 +384,10 @@ impl Mock {
                 if state.script.finalize_failures > 0 {
                     state.script.finalize_failures -= 1;
                     return problem(StatusCode::INTERNAL_SERVER_ERROR, "serverInternal", "try again");
+                }
+                if state.script.finalize_not_ready > 0 {
+                    state.script.finalize_not_ready -= 1;
+                    return problem(StatusCode::FORBIDDEN, "orderNotReady", "not ready");
                 }
                 state.csr = Some(URL_SAFE_NO_PAD.decode(csr).unwrap());
                 let done = state.script.processing_polls == 0;
@@ -383,6 +422,13 @@ impl Mock {
                 let file = self.webroot.join(".well-known/acme-challenge").join(token(index));
                 let served = std::fs::read_to_string(&file).unwrap_or_default();
                 state.key_authorizations.push(served.clone());
+                if state.script.challenge_refused_with_secrets {
+                    return problem(
+                        StatusCode::FORBIDDEN,
+                        "unauthorized",
+                        &format!("token {} answered \"{served}\"", token(index)),
+                    );
+                }
                 if state.script.challenge_repeats_secrets {
                     state.failed[index] = Some(format!(
                         "fetched /.well-known/acme-challenge/{} and got \"{served}\"\u{1b}[31m",
@@ -643,7 +689,14 @@ async fn a_refused_nonce_is_retried_three_times() {
         .iter()
         .map(|request| request.protected["nonce"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(nonces.len(), 4, "each retry used the nonce from the refusal");
+    assert_eq!(nonces.len(), 4, "no nonce was used twice");
+    for request in &accounts {
+        assert_eq!(
+            request.protected["nonce"],
+            json!(request.previous_nonce),
+            "each attempt used the nonce the previous answer carried"
+        );
+    }
 
     let run = Run::start(Script {
         bad_nonces: 4,
@@ -777,22 +830,31 @@ async fn urls_on_another_origin_are_refused() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn secrets_in_a_problem_document_are_not_shown() {
-    let run = Run::start(Script {
-        challenge_repeats_secrets: true,
-        ..Script::default()
-    })
-    .await;
-    let err = certonly(&run.options(&[NAME])).await.unwrap_err();
-    let text = format!("{err}\n{err:?}");
-    let served = run.mock.state.lock().unwrap().key_authorizations.clone();
-    assert_eq!(served.len(), 1);
-    assert!(served[0].starts_with(&token(0)), "the server saw the response");
-    assert!(!text.contains(&served[0]), "the key authorization is shown: {text}");
-    assert!(!text.contains(&token(0)), "the token is shown: {text}");
-    assert!(text.contains("[redacted]"), "{text}");
-    assert!(!text.contains('\u{1b}'), "a control character is shown: {text:?}");
-    assert!(text.contains(NAME), "{text}");
-    run.assert_nothing_installed();
+    // Once as the `error` member of a failed challenge, once as the body
+    // of an HTTP error answer: the two are handled by different code.
+    for embedded in [true, false] {
+        let run = Run::start(Script {
+            challenge_repeats_secrets: embedded,
+            challenge_refused_with_secrets: !embedded,
+            ..Script::default()
+        })
+        .await;
+        let err = certonly(&run.options(&[NAME])).await.unwrap_err();
+        let text = format!("{err}\n{err:?}");
+        let served = run.mock.state.lock().unwrap().key_authorizations.clone();
+        assert_eq!(served.len(), 1);
+        assert!(served[0].starts_with(&token(0)), "the server saw the response");
+        assert!(!text.contains(&served[0]), "the key authorization is shown: {text}");
+        assert!(!text.contains(&token(0)), "the token is shown: {text}");
+        assert!(text.contains("[redacted]"), "{text}");
+        assert!(!text.contains('\u{1b}'), "a control character is shown: {text:?}");
+        if embedded {
+            assert!(text.contains(NAME), "{text}");
+        } else {
+            assert_eq!(err.acme_kind(), Some("unauthorized"), "{text}");
+        }
+        run.assert_nothing_installed();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -920,4 +982,68 @@ async fn a_signal_stops_the_run_and_cleans_up() {
         run.assert_nothing_installed();
         certark::store::ConfigDir::open_locked(run.config.path()).unwrap();
     }
+}
+
+/// The deadline covers the whole run, not only the waits between polls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_answers_run_into_the_deadline() {
+    let run = Run::start(Script {
+        delay: Duration::from_millis(300),
+        ..Script::default()
+    })
+    .await;
+    let mut options = run.options(&[NAME]);
+    options.timing.deadline = Duration::from_secs(1);
+    let started = std::time::Instant::now();
+    let err = certonly(&options).await.unwrap_err();
+    assert!(matches!(err, Error::Timeout(_)), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    run.assert_nothing_installed();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deactivated_account_is_not_recovered() {
+    // A key on disk without a record, and a server that knows the key but
+    // has the account deactivated.
+    let run = Run::start(Script {
+        bad_nonces: 4,
+        ..Script::default()
+    })
+    .await;
+    certonly(&run.options(&[NAME])).await.unwrap_err();
+    {
+        let mut state = run.mock.state.lock().unwrap();
+        state.script.account_exists = true;
+        state.script.account_status = Some("deactivated");
+    }
+    let err = certonly(&run.options(&[NAME])).await.unwrap_err();
+    assert!(err.to_string().contains("`deactivated`"), "{err}");
+    assert!(find_files(run.config.path(), "account.json").is_empty(), "nothing was recorded");
+    assert!(run.posts_to("/new-order").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn order_not_ready_means_look_at_the_order_again() {
+    let run = Run::start(Script {
+        finalize_not_ready: 1,
+        ..Script::default()
+    })
+    .await;
+    certonly(&run.options(&[NAME])).await.unwrap();
+    assert!(installed(run.config.path(), NAME));
+    assert_eq!(run.posts_to("/finalize/1").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_order_that_changes_is_refused() {
+    let run = Run::start(Script {
+        order_changes: true,
+        ..Script::default()
+    })
+    .await;
+    let err = certonly(&run.options(&[NAME])).await.unwrap_err();
+    assert!(matches!(err, Error::Protocol(_)), "{err}");
+    assert!(err.to_string().contains("requested identifiers"), "{err}");
+    assert!(run.posts_to("/finalize/1").is_empty(), "no CSR was sent for the changed order");
+    run.assert_nothing_installed();
 }

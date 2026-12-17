@@ -494,3 +494,70 @@ fn a_certificate_encoded_by_arkavo_ca_is_recognised() {
     let after = SystemTime::UNIX_EPOCH + leaf.not_after + Duration::from_secs(1);
     assert!(certark::chain::validate(pem, &public, &names, after).is_err());
 }
+
+/// The case the stress test above only sometimes meets, step by step: the
+/// key is opened before a switch and the chain after it.
+#[test]
+fn a_read_across_a_switch_is_detected_and_repeated() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ConfigDir::open_locked(dir.path()).unwrap();
+    let lineage = config.lineage(NAME).unwrap();
+    let live = config.live_path(NAME);
+    install(&lineage, 1);
+
+    let key = std::fs::read_to_string(live.join(KEY_FILE)).unwrap();
+    install(&lineage, 2);
+    let chain = std::fs::read_to_string(live.join(CHAIN_FILE)).unwrap();
+    assert_eq!((key.as_str(), chain.as_str()), ("key-1", "chain-2"), "a mixed pair");
+
+    // The reader's check sees the mismatch, and the second read is whole.
+    assert_ne!(key.trim_start_matches("key-"), chain.trim_start_matches("chain-"));
+    assert_eq!(pair(&live), ("key-2".into(), "chain-2".into()));
+}
+
+#[test]
+fn the_longest_certificate_name_can_be_switched() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ConfigDir::open_locked(dir.path()).unwrap();
+    let name = format!("{}.example.test", "a".repeat(240));
+    assert_eq!(name.len(), 253);
+    let lineage = config.lineage(&name).unwrap();
+    install(&lineage, 1);
+    install(&lineage, 2);
+    assert_eq!(pair(&config.live_path(&name)), ("key-2".into(), "chain-2".into()));
+}
+
+#[test]
+fn an_account_key_file_is_complete_or_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ConfigDir::open_locked(dir.path()).unwrap();
+    let server = AcmeUrl::parse("https://ra.example.test/acme/directory").unwrap();
+    let accounts = config.accounts(&server).unwrap();
+    let slot = accounts.slot(AccountKeyType::MlDsa65).unwrap();
+
+    // What a run that stopped half way through the write leaves: a partial
+    // temporary file, and nothing under the key's name.
+    let slot_dir = std::fs::read_dir(dir.path().join("accounts"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("ml-dsa-65");
+    let partial = slot_dir.join(".account_key.pem.tmp-0123456789abcdef");
+    std::fs::write(&partial, "-----BEGIN PRIVATE KEY-----\nMIIB").unwrap();
+    assert!(slot.load_key().unwrap().is_none(), "a partial write is not a key");
+    assert!(accounts.existing_key_types().unwrap().is_empty());
+
+    // The next run writes a whole key and removes the leftover.
+    let key = AccountKey::generate(AccountKeyType::MlDsa65).unwrap();
+    slot.save_key(&key).unwrap();
+    assert!(!partial.exists());
+    assert_eq!(slot.load_key().unwrap().unwrap().thumbprint(), key.thumbprint());
+    let names: Vec<String> = std::fs::read_dir(&slot_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["account_key.pem"]);
+    assert_eq!(mode_of(&slot_dir.join("account_key.pem")), 0o600);
+}

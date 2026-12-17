@@ -157,7 +157,7 @@ Run the same command again to renew: it reuses the account, creates a new key, a
 | :--- | :--- | :--- |
 | `--config-dir <DIR>` | `$CERTARK_CONFIG_DIR`, or `/etc/certark` | Where accounts, keys and certificates are kept. |
 | `--server <URL>` | *(required)* | ACME directory URL. `https` only. |
-| `--ca-root <PATH>` | *(operating system roots)* | PEM root of a private issuer. Selects TLS 1.3 with hybrid key exchange (`X25519MLKEM768` / `MLKEM1024`) and ML-DSA signatures only, which is what `arkavo-ra` serves. |
+| `--ca-root <PATH>` | *(operating system roots)* | PEM root of a private issuer. Selects TLS 1.3 with post-quantum key exchange only (`X25519MLKEM768` or `MLKEM1024`) and ML-DSA signatures only, which is what `arkavo-ra` serves. |
 | `-d, --domain <NAME>` | *(required)* | DNS name. Repeat for more names. No wildcards or IP addresses. |
 | `--standalone` | | Answer `http-01` with `certark`'s own listener on `[::]:80` and `0.0.0.0:80`. Change the address or port with `--http-01-address` and `--http-01-port`; the server still connects to port 80. |
 | `--webroot -w <DIR>` | | Answer `http-01` by writing a file under `<DIR>/.well-known/acme-challenge/` and removing it afterwards. |
