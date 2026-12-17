@@ -120,9 +120,7 @@ fn generate_mtls_bundle() -> Result<MtlsBundle, String> {
     let cli_key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cli_key.serialize_der()));
 
     let mut client_roots = RootCertStore::empty();
-    client_roots
-        .add(cli_root_der)
-        .map_err(|e| e.to_string())?;
+    client_roots.add(cli_root_der).map_err(|e| e.to_string())?;
     let server_tls = Arc::new(
         pqtls::server_config(vec![srv_cert_der], srv_key_der, Some(client_roots))
             .map_err(|e| e.to_string())?,
@@ -132,9 +130,8 @@ fn generate_mtls_bundle() -> Result<MtlsBundle, String> {
     server_roots
         .add(srv_root_der.clone())
         .map_err(|e| e.to_string())?;
-    let client_tls =
-        pqtls::client_config(server_roots, Some((vec![cli_cert_der], cli_key_der)))
-            .map_err(|e| e.to_string())?;
+    let client_tls = pqtls::client_config(server_roots, Some((vec![cli_cert_der], cli_key_der)))
+        .map_err(|e| e.to_string())?;
 
     let mut untrusted_roots = RootCertStore::empty();
     untrusted_roots
@@ -231,8 +228,9 @@ impl CaClient for StubCa {
     fn issue<'a>(
         &'a self,
         request: IssueRequest,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<IssueResponse, CaError>> + Send + 'a>>
-    {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<IssueResponse, CaError>> + Send + 'a>,
+    > {
         Box::pin(async move {
             Ok(IssueResponse {
                 issuance_id: format!("iss-{}", request.request_id),
@@ -284,9 +282,7 @@ impl CaClient for StubCa {
 }
 
 async fn http_get_plain(addr: SocketAddr, path: &str) -> Result<(u16, String, String), String> {
-    let mut stream = TcpStream::connect(addr)
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut stream = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
     let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
     stream
         .write_all(req.as_bytes())
@@ -318,9 +314,7 @@ async fn pq_https_post(
     content_type: &str,
     body: &[u8],
 ) -> Result<(u16, String), String> {
-    let tcp = TcpStream::connect(addr)
-        .await
-        .map_err(|e| e.to_string())?;
+    let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
     let sni = ServerName::try_from("127.0.0.1").map_err(|e| e.to_string())?;
     let mut stream = TlsConnector::from(Arc::new(tls))
         .connect(sni, tcp)
@@ -501,8 +495,14 @@ async fn http_ca_wire_cose_headers_match_configured_kid_and_audience() -> Result
 async fn spawn_live_vantage(
     tls: Arc<ServerConfig>,
     app: VantageApp,
-) -> Result<(SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<std::io::Result<()>>), String>
-{
+) -> Result<
+    (
+        SocketAddr,
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    ),
+    String,
+> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let (tx, rx) = watch::channel(false);
@@ -539,7 +539,10 @@ async fn mpic_corroborator_against_live_vantages_quorum_disagreement_and_unreach
         key_auth.as_bytes().to_vec(),
     );
     let agree_dns = Arc::new(MapDns01Resolver::new());
-    agree_dns.set_txt(&format!("_acme-challenge.{domain}"), vec![expected_txt.clone()]);
+    agree_dns.set_txt(
+        &format!("_acme-challenge.{domain}"),
+        vec![expected_txt.clone()],
+    );
     let mut agree_tls = HashMap::new();
     agree_tls.insert(domain.to_owned(), expected_digest);
 
@@ -666,7 +669,10 @@ async fn mpic_corroborator_against_live_vantages_quorum_disagreement_and_unreach
         br#"{"method":"http-01","domain":"app.example.com"}"#,
     )
     .await;
-    assert!(unauth_res.is_err(), "client without mTLS cert must fail TLS");
+    assert!(
+        unauth_res.is_err(),
+        "client without mTLS cert must fail TLS"
+    );
 
     // 4. Malformed requests & wrong content type fail closed without echoing secrets.
     let (status_ct, body_ct) = pq_https_post(
@@ -695,9 +701,17 @@ async fn mpic_corroborator_against_live_vantages_quorum_disagreement_and_unreach
 
     // 5. Verify vantage metrics contain counts and zero secrets/domains.
     let prom = v1_metrics.render_prometheus();
-    assert!(prom.contains(r#"arkavo_mpic_corroborations_total{method="http-01",outcome="corroborated"} 2"#));
-    assert!(prom.contains(r#"arkavo_mpic_corroborations_total{method="dns-01",outcome="corroborated"} 1"#));
-    assert!(prom.contains(r#"arkavo_mpic_corroborations_total{method="tls-alpn-01",outcome="corroborated"} 1"#));
+    assert!(prom.contains(
+        r#"arkavo_mpic_corroborations_total{method="http-01",outcome="corroborated"} 2"#
+    ));
+    assert!(
+        prom.contains(
+            r#"arkavo_mpic_corroborations_total{method="dns-01",outcome="corroborated"} 1"#
+        )
+    );
+    assert!(prom.contains(
+        r#"arkavo_mpic_corroborations_total{method="tls-alpn-01",outcome="corroborated"} 1"#
+    ));
     assert!(!prom.contains(token));
     assert!(!prom.contains(&expected_sha));
     assert!(!prom.contains(domain));
@@ -1038,10 +1052,8 @@ blocked_cidrs = ["34.118.224.0/20"]
             "http-01 must block {target}"
         );
     }
-    let tls_resolver = arkavo_ra::OverrideResolver::with_blocked_cidrs(
-        HashMap::new(),
-        cfg_cidr.blocked_cidrs,
-    );
+    let tls_resolver =
+        arkavo_ra::OverrideResolver::with_blocked_cidrs(HashMap::new(), cfg_cidr.blocked_cidrs);
     let tls_client = arkavo_ra::TcpTlsAlpn01::new(tls_resolver);
     for target in ["168.63.129.16", "192.0.0.192", "34.118.224.10"] {
         assert_eq!(
@@ -1090,7 +1102,11 @@ async fn admin_healthz_readyz_and_metrics_endpoints() -> Result<(), String> {
     let (status, headers, body) = http_get_plain(addr, "/healthz").await?;
     assert_eq!(status, 200);
     assert_eq!(body, r#"{"status":"ok"}"#);
-    assert!(headers.to_ascii_lowercase().contains("cache-control: no-store"));
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store")
+    );
 
     // Before any CA observation or /readyz probe, ra_ca_reachable is omitted
     // so fresh/idle RAs do not trigger false unreachable alerts.
@@ -1136,7 +1152,9 @@ async fn admin_healthz_readyz_and_metrics_endpoints() -> Result<(), String> {
     assert_eq!(status, 200);
     assert!(headers.to_ascii_lowercase().contains("text/plain"));
     assert!(body.contains(r#"arkavo_ra_acme_orders_total{outcome="created"} 1"#));
-    assert!(body.contains(r#"arkavo_ra_acme_challenges_total{method="http-01",outcome="valid"} 1"#));
+    assert!(
+        body.contains(r#"arkavo_ra_acme_challenges_total{method="http-01",outcome="valid"} 1"#)
+    );
     assert!(body.contains(r#"arkavo_ra_ca_calls_total{op="issue",outcome="ok"} 1"#));
     assert!(body.contains(r#"arkavo_ra_ca_call_duration_seconds_count{op="issue"} 1"#));
 
@@ -1149,13 +1167,8 @@ async fn admin_healthz_readyz_and_metrics_endpoints() -> Result<(), String> {
     let strict_listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let strict_addr = strict_listener.local_addr().map_err(|e| e.to_string())?;
     let (s_tx, s_rx) = watch::channel(false);
-    let strict_router = ra_admin_router(
-        store,
-        ca,
-        Arc::clone(&metrics),
-        Arc::clone(&draining),
-        true,
-    );
+    let strict_router =
+        ra_admin_router(store, ca, Arc::clone(&metrics), Arc::clone(&draining), true);
     let strict_task = tokio::spawn(serve_admin(
         strict_listener,
         strict_router,
@@ -1370,7 +1383,10 @@ async fn graceful_shutdown_drains_inflight_request_and_checkpoints_wal() -> Resu
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(refused, "listener must stop accepting new connections on shutdown");
+    assert!(
+        refused,
+        "listener must stop accepting new connections on shutdown"
+    );
     assert!(
         !srv.is_finished(),
         "server must remain draining until in-flight request finishes"
@@ -1378,9 +1394,7 @@ async fn graceful_shutdown_drains_inflight_request_and_checkpoints_wal() -> Resu
 
     // Release the in-flight handler and verify the client receives 200 OK.
     release.notify_one();
-    let (status, resp_body) = client_task
-        .await
-        .map_err(|e| e.to_string())??;
+    let (status, resp_body) = client_task.await.map_err(|e| e.to_string())??;
     assert_eq!(status, 200);
     assert_eq!(resp_body, r#"{"corroborated":true}"#);
 
@@ -1428,12 +1442,18 @@ async fn graceful_shutdown_drains_inflight_request_and_checkpoints_wal() -> Resu
     let pre_len = std::fs::metadata(&wal_path)
         .map_err(|e| e.to_string())?
         .len();
-    assert!(pre_len > 0, "WAL should contain uncommitted frames before checkpoint");
+    assert!(
+        pre_len > 0,
+        "WAL should contain uncommitted frames before checkpoint"
+    );
     store.checkpoint_wal().map_err(|e| e.to_string())?;
     let post_len = std::fs::metadata(&wal_path)
         .map_err(|e| e.to_string())?
         .len();
-    assert_eq!(post_len, 0, "WAL should be truncated to 0 bytes after checkpoint");
+    assert_eq!(
+        post_len, 0,
+        "WAL should be truncated to 0 bytes after checkpoint"
+    );
 
     // Verify drain_timeout aborts stuck handlers cleanly and returns within budget.
     let stuck_entered = Arc::new(Notify::new());
@@ -1507,10 +1527,7 @@ async fn binaries_handle_sigterm_gracefully_with_toml_config_and_admin_listener(
     let cli_root_path = dir.path().join("client-root.crt");
     let db_path = dir.path().join("ra.db");
 
-    write_private_file(
-        &cose_path,
-        &cose.to_pkcs8_pem().map_err(|e| e.to_string())?,
-    )?;
+    write_private_file(&cose_path, &cose.to_pkcs8_pem().map_err(|e| e.to_string())?)?;
     std::fs::write(&srv_cert_path, &bundle.server_cert_pem).map_err(|e| e.to_string())?;
     write_private_file(&srv_key_path, &bundle.server_key_pem)?;
     std::fs::write(&cli_cert_path, &bundle.client_cert_pem).map_err(|e| e.to_string())?;
@@ -1643,7 +1660,10 @@ shutdown_timeout = 5
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(v_ready, "arkavo-mpic-vantage admin /readyz did not become ready");
+    assert!(
+        v_ready,
+        "arkavo-mpic-vantage admin /readyz did not become ready"
+    );
 
     let kill_v = std::process::Command::new("kill")
         .args(["-TERM", &v_child.id().to_string()])
@@ -1805,9 +1825,7 @@ client_auth_root = "/etc/v/client-root.crt"
             expected: HashMap::new(),
         }),
     );
-    let allowlist = vec![
-        arkavo_ra::IpCidr::parse("198.51.100.0/24").map_err(|e| e.to_string())?,
-    ];
+    let allowlist = vec![arkavo_ra::IpCidr::parse("198.51.100.0/24").map_err(|e| e.to_string())?];
     let srv_tls = Arc::clone(&bundle.server_tls);
     let handle = tokio::spawn(async move {
         let _ = arkavo_ra::vantage::serve_with_shutdown_and_allowlist(

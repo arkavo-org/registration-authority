@@ -134,11 +134,8 @@ async fn respond_challenge(
             ));
         }
         ClaimChallenge::AlreadyProcessing(view) => {
-            let mut resp = problem::json_response(
-                StatusCode::OK,
-                &json::challenge_body(&app, &view),
-                None,
-            );
+            let mut resp =
+                problem::json_response(StatusCode::OK, &json::challenge_body(&app, &view), None);
             resp.headers_mut().insert(
                 http::header::RETRY_AFTER,
                 http::HeaderValue::from_static("1"),
@@ -194,7 +191,8 @@ async fn respond_challenge(
         let detail = match app.store.blocking(move |s| s.challenge(&fresh_id)).await {
             Ok(Some(c))
                 if c.authz_status != "pending"
-                    && try_unix_now_i64().is_some_and(|now| c.authz_expires > now && c.order_expires > now) =>
+                    && try_unix_now_i64()
+                        .is_some_and(|now| c.authz_expires > now && c.order_expires > now) =>
             {
                 "challenge is not pending"
             }
@@ -257,11 +255,7 @@ enum ChallengeOutcome {
     TransientRetry,
 }
 
-async fn challenge_outcome(
-    app: &App,
-    view: &ChallengeView,
-    key_auth: &[u8],
-) -> ChallengeOutcome {
+async fn challenge_outcome(app: &App, view: &ChallengeView, key_auth: &[u8]) -> ChallengeOutcome {
     let local_err = match view.challenge_type.as_str() {
         "http-01" => verify_local_http01(app, &view.name, &view.token, key_auth).await,
         "dns-01" => verify_local_dns01(app, &view.name, key_auth).await,

@@ -15,6 +15,9 @@ repository = "https://github.com/arkavo-org/registration-authority"
 # specific revision for standalone builds and releases. For local
 # co-development with a sibling checkout, use a Cargo [patch] override
 # (see README.md).
+# Used by the certark tests. The version is required by `wildcards = "deny"`
+# in deny.toml; it must admit the workspace version above.
+arkavo-ra = { path = "crates/arkavo-ra", version = "0.1", default-features = false }
 arkavo-ca-api = { git = "https://github.com/arkavo-org/certificate-authority", rev = "36ec080897ab723db3e74a052cfeb4877646c5c3", version = "0.1.0" }
 
 aws-lc-rs = "1.19"
@@ -31,11 +34,14 @@ hyper-util = { version = "0.1", default-features = false, features = ["tokio", "
 instant-acme = { version = "0.8", default-features = false, features = ["aws-lc-rs"] }
 libc = "0.2"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs_unstable", "pem"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls-native-certs = { version = "0.8", default-features = false }
 rustls-pki-types = { version = "1.16", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+socket2 = { version = "0.6", default-features = false }
 tempfile = "3"
 thiserror = "2"
 time = { version = "0.3", default-features = false, features = ["std"] }
@@ -46,6 +52,7 @@ tower = { version = "0.5", default-features = false, features = ["limit", "timeo
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "json"] }
 x509-cert = { version = "0.3", default-features = false, features = ["std"] }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

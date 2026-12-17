@@ -176,17 +176,17 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
                 "mpic_vantage requires --mpic-root (dedicated vantage trust root)".into(),
             ));
         };
-        let (vantage_client_chain, vantage_client_key) =
-            match (mpic_client_chain, mpic_client_key) {
-                (Some(chain), Some(key)) => (chain, key),
-                _ => {
-                    tracing::warn!(
-                        target: "arkavo_ra",
-                        "reusing CA mTLS client certificate for MPIC vantages; configure --mpic-client-cert and --mpic-client-key for separate vantage identity"
-                    );
-                    (client_chain, client_key)
-                }
-            };
+        let (vantage_client_chain, vantage_client_key) = match (mpic_client_chain, mpic_client_key)
+        {
+            (Some(chain), Some(key)) => (chain, key),
+            _ => {
+                tracing::warn!(
+                    target: "arkavo_ra",
+                    "reusing CA mTLS client certificate for MPIC vantages; configure --mpic-client-cert and --mpic-client-key for separate vantage identity"
+                );
+                (client_chain, client_key)
+            }
+        };
         let mpic_tls =
             serve::ca_client_config_from(&mpic_roots, vantage_client_chain, vantage_client_key)?;
         let corroborator = PqMtlsCorroborator::new(&cfg.mpic_vantage, quorum, mpic_tls)?;
@@ -244,9 +244,13 @@ pub async fn run(cli: Cli) -> Result<(), RaError> {
                     }
                 }
             });
-            if let Err(err) =
-                admin::serve_admin(admin_listener, admin_router, admin_shutdown_rx, drain_timeout)
-                    .await
+            if let Err(err) = admin::serve_admin(
+                admin_listener,
+                admin_router,
+                admin_shutdown_rx,
+                drain_timeout,
+            )
+            .await
             {
                 tracing::warn!(target: "arkavo_ra", error = %err, "admin.listener_failed");
             }

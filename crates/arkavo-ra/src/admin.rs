@@ -114,10 +114,7 @@ pub fn ra_admin_router(
 }
 
 /// Builds the admin router for `arkavo-mpic-vantage` (`GET /healthz`, `/readyz`, `/metrics`).
-pub fn vantage_admin_router(
-    metrics: Arc<VantageMetrics>,
-    draining: Arc<AtomicBool>,
-) -> Router {
+pub fn vantage_admin_router(metrics: Arc<VantageMetrics>, draining: Arc<AtomicBool>) -> Router {
     let state = AdminState {
         ready: Arc::new(move || {
             let draining = Arc::clone(&draining);
@@ -160,11 +157,19 @@ async fn admin_middleware_error(err: tower::BoxError) -> Response {
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
     };
-    plain_response(status, "application/json", r#"{"status":"error"}"#.to_owned())
+    plain_response(
+        status,
+        "application/json",
+        r#"{"status":"error"}"#.to_owned(),
+    )
 }
 
 async fn healthz() -> Response {
-    plain_response(StatusCode::OK, "application/json", r#"{"status":"ok"}"#.to_owned())
+    plain_response(
+        StatusCode::OK,
+        "application/json",
+        r#"{"status":"ok"}"#.to_owned(),
+    )
 }
 
 async fn readyz(State(state): State<AdminState>) -> Response {

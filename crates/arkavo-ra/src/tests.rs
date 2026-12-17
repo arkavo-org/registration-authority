@@ -4035,7 +4035,11 @@ mod protocol_tests {
                 "urn:ietf:params:acme:error:invalidContact",
             ),
             (
-                json!((0..9).map(|i| format!("mailto:u{i}@example.test")).collect::<Vec<_>>()),
+                json!(
+                    (0..9)
+                        .map(|i| format!("mailto:u{i}@example.test"))
+                        .collect::<Vec<_>>()
+                ),
                 "urn:ietf:params:acme:error:invalidContact",
             ),
         ] {
@@ -4063,11 +4067,10 @@ mod protocol_tests {
         let (_, _, bytes) = post_jose(&router, path_of(authz_url), body).await;
         let authz: Value = serde_json::from_slice(&bytes).expect("authz");
         let (chall_url, token) = find_challenge(&authz, "http-01");
-        slow_http01
-            .expected
-            .lock()
-            .expect("lock")
-            .insert(token.to_owned(), format!("{token}.{}", key.thumbprint()).into_bytes());
+        slow_http01.expected.lock().expect("lock").insert(
+            token.to_owned(),
+            format!("{token}.{}", key.thumbprint()).into_bytes(),
+        );
 
         // L7: Two concurrent POSTs to the same challenge only trigger ONE validation.
         let n1 = get_nonce(&router).await;
@@ -4115,7 +4118,12 @@ mod protocol_tests {
 
         // Deactivate account.
         let nonce = get_nonce(&router).await;
-        let deact = key.sign_jws_kid(&kid, &kid, Some(&nonce), Some(&json!({"status": "deactivated"})));
+        let deact = key.sign_jws_kid(
+            &kid,
+            &kid,
+            Some(&nonce),
+            Some(&json!({"status": "deactivated"})),
+        );
         let (status, _, _) = post_jose(&router, path_of(&kid), deact).await;
         assert_eq!(status, StatusCode::OK);
 
@@ -4136,7 +4144,8 @@ mod protocol_tests {
     }
 
     #[tokio::test]
-    async fn transient_mpic_outage_returns_retryable_503_and_transient_ca_502_does_not_invalidate_order() {
+    async fn transient_mpic_outage_returns_retryable_503_and_transient_ca_502_does_not_invalidate_order()
+     {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Store::open(&dir.path().join("ra.db")).expect("store");
         let mock_http01 = Arc::new(MockHttp01::new());
@@ -4187,7 +4196,8 @@ mod protocol_tests {
         );
         let key = TestKey::es256();
         let kid = create_account(&mpic_router, &key).await;
-        let (_ord_url, ord_json) = create_order(&mpic_router, &key, &kid, "outage.example.com").await;
+        let (_ord_url, ord_json) =
+            create_order(&mpic_router, &key, &kid, "outage.example.com").await;
         let authz_url = ord_json["authorizations"][0].as_str().expect("authz");
         let nonce = get_nonce(&mpic_router).await;
         let body = key.sign_jws_kid(&kid, authz_url, Some(&nonce), None);
@@ -4292,7 +4302,8 @@ mod protocol_tests {
             .without_ca_poll_delay(),
         );
 
-        let (ord2_url, ord2_json) = create_order(&ca_router, &key, &kid, "flaky.example.test").await;
+        let (ord2_url, ord2_json) =
+            create_order(&ca_router, &key, &kid, "flaky.example.test").await;
         pass_single_http01(&ca_router, &mock_http01, &key, &kid, &ord2_json).await;
         let fin_url = ord2_json["finalize"].as_str().expect("fin");
         let csr_a = build_csr("flaky.example.test");
@@ -4340,7 +4351,8 @@ mod protocol_tests {
         // Poll 2 hits ambiguous unmapped 401 -> still stays `processing` with Retry-After!
         let nonce = get_nonce(&ca_router).await;
         let poll_ord_401 = key.sign_jws_kid(&kid, &ord2_url, Some(&nonce), None);
-        let (status, headers, bytes) = post_jose(&ca_router, path_of(&ord2_url), poll_ord_401).await;
+        let (status, headers, bytes) =
+            post_jose(&ca_router, path_of(&ord2_url), poll_ord_401).await;
         assert_eq!(status, StatusCode::OK);
         assert!(headers.contains_key(http::header::RETRY_AFTER));
         let proc_ord_2: Value = serde_json::from_slice(&bytes).expect("proc2");
@@ -4393,7 +4405,8 @@ mod protocol_tests {
             Arc::new(PermanentStatusErrorCa),
             mock_http01.clone() as Arc<dyn Http01Client>,
         ));
-        let (ord3_url, ord3_json) = create_order(&perm_router, &key, &kid, "perm404.example.test").await;
+        let (ord3_url, ord3_json) =
+            create_order(&perm_router, &key, &kid, "perm404.example.test").await;
         pass_single_http01(&perm_router, &mock_http01, &key, &kid, &ord3_json).await;
         let fin3_url = ord3_json["finalize"].as_str().expect("fin3");
         let csr3 = build_csr("perm404.example.test");
@@ -4481,7 +4494,8 @@ mod protocol_tests {
             mock_http01.clone() as Arc<dyn Http01Client>,
         );
         let rec_router = crate::acme::router(rec_app.clone());
-        let (ord4_url, ord4_json) = create_order(&rec_router, &key, &kid, "recover.example.test").await;
+        let (ord4_url, ord4_json) =
+            create_order(&rec_router, &key, &kid, "recover.example.test").await;
         pass_single_http01(&rec_router, &mock_http01, &key, &kid, &ord4_json).await;
         let csr4 = build_csr("recover.example.test");
         let ord4_id = id_of(&ord4_url);
@@ -4540,7 +4554,8 @@ mod protocol_tests {
             Arc::new(BadStatus400Ca),
             mock_http01.clone() as Arc<dyn Http01Client>,
         ));
-        let (ord5_url, ord5_json) = create_order(&bad400_router, &key, &kid, "bad400.example.test").await;
+        let (ord5_url, ord5_json) =
+            create_order(&bad400_router, &key, &kid, "bad400.example.test").await;
         pass_single_http01(&bad400_router, &mock_http01, &key, &kid, &ord5_json).await;
         let fin5_url = ord5_json["finalize"].as_str().expect("fin5");
         let csr5 = build_csr("bad400.example.test");

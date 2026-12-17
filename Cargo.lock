@@ -252,6 +252,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "certark"
+version = "0.1.2"
+dependencies = [
+ "arkavo-ca-api",
+ "arkavo-ra",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "der",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "rustix",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "x509-cert",
+ "zeroize",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

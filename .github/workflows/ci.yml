@@ -34,6 +34,25 @@ jobs:
       - run: cargo +1.100 clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo +1.100 build --workspace --locked --bins
 
+  certark-macos:
+    # certark is released for macOS (Homebrew), so it is compiled and tested
+    # there on every change and not for the first time at tag time.
+    name: certark on macOS
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100 --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: certark-macos-1.100
+      - run: cargo +1.100 build --locked -p certark --bin certark
+      - run: ./target/debug/certark --version
+      # macOS lets an unprivileged process bind port 80 on the wildcard
+      # address, which is what the http-01 tests do.
+      - run: cargo +1.100 test --locked -p certark -- --test-threads=1
+
   security:
     name: Security audit & dependency policy
     runs-on: ubuntu-latest

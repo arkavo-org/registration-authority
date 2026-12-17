@@ -186,7 +186,9 @@ impl IpCidr {
         if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
             return Err("invalid CIDR prefix length");
         }
-        let prefix_len: u8 = prefix_str.parse().map_err(|_| "invalid CIDR prefix length")?;
+        let prefix_len: u8 = prefix_str
+            .parse()
+            .map_err(|_| "invalid CIDR prefix length")?;
         let addr: IpAddr = addr_str.parse().map_err(|_| "invalid CIDR IP address")?;
         match addr {
             IpAddr::V4(v4) => {
@@ -301,16 +303,16 @@ async fn resolve_with_blocklist(
     }
     let fqdn = format!("{trimmed}.");
     let addresses = match dns {
-        Some(dns) => dns
-            .lookup_addresses(&fqdn)
-            .await
-            .map_err(|err| match err {
-                Dns01Error::Timeout => Http01Error::Timeout,
-                _ => Http01Error::Resolve,
-            })?,
+        Some(dns) => dns.lookup_addresses(&fqdn).await.map_err(|err| match err {
+            Dns01Error::Timeout => Http01Error::Timeout,
+            _ => Http01Error::Resolve,
+        })?,
         None => lookup_system(fqdn).await?,
     };
-    if addresses.iter().any(|ip| !is_allowed_ip(*ip, blocked_cidrs)) {
+    if addresses
+        .iter()
+        .any(|ip| !is_allowed_ip(*ip, blocked_cidrs))
+    {
         return Err(Http01Error::Resolve);
     }
     addresses.first().copied().ok_or(Http01Error::Resolve)
@@ -571,7 +573,10 @@ async fn read_response(stream: &mut TcpStream) -> Result<Http01Outcome, Http01Er
         if buf.len() > HEADER_LIMIT + BODY_LIMIT {
             return Err(Http01Error::TooLarge);
         }
-        let n = stream.read(&mut tmp).await.map_err(|_| Http01Error::Connect)?;
+        let n = stream
+            .read(&mut tmp)
+            .await
+            .map_err(|_| Http01Error::Connect)?;
         if n == 0 {
             return Err(Http01Error::Protocol);
         }
@@ -611,7 +616,10 @@ async fn read_fixed_body(
     let mut body = initial.to_vec();
     let mut tmp = [0u8; 1024];
     while body.len() < len {
-        let n = stream.read(&mut tmp).await.map_err(|_| Http01Error::Connect)?;
+        let n = stream
+            .read(&mut tmp)
+            .await
+            .map_err(|_| Http01Error::Connect)?;
         if n == 0 {
             return Err(Http01Error::Protocol);
         }
@@ -662,7 +670,10 @@ async fn read_chunked_body(stream: &mut TcpStream, initial: &[u8]) -> Result<Vec
                 }
             }
         }
-        let next_len = decoded.len().checked_add(size).ok_or(Http01Error::TooLarge)?;
+        let next_len = decoded
+            .len()
+            .checked_add(size)
+            .ok_or(Http01Error::TooLarge)?;
         if next_len > BODY_LIMIT {
             return Err(Http01Error::TooLarge);
         }
@@ -704,7 +715,10 @@ impl ChunkReader {
 
     async fn fill(&mut self, stream: &mut TcpStream) -> Result<usize, Http01Error> {
         let mut tmp = [0u8; 1024];
-        let n = stream.read(&mut tmp).await.map_err(|_| Http01Error::Connect)?;
+        let n = stream
+            .read(&mut tmp)
+            .await
+            .map_err(|_| Http01Error::Connect)?;
         if n == 0 {
             return Err(Http01Error::Protocol);
         }
@@ -928,7 +942,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn custom_blocked_cidrs_parse_and_reject_ipv4_ipv6_and_mapped_addrs() -> Result<(), String> {
+    async fn custom_blocked_cidrs_parse_and_reject_ipv4_ipv6_and_mapped_addrs() -> Result<(), String>
+    {
         let v4_cidr = IpCidr::parse("34.118.224.5/20").map_err(str::to_owned)?;
         assert_eq!(v4_cidr.to_string(), "34.118.224.0/20");
         let v6_cidr = IpCidr::parse("2606:2800:220::1/48").map_err(str::to_owned)?;
@@ -981,7 +996,12 @@ mod tests {
                 .map_err(|e: std::net::AddrParseError| e.to_string())?;
             assert!(!is_allowed_ip(ip, &blocked), "{denied} should be blocked");
         }
-        for ok in ["34.118.223.255", "34.118.240.1", "2606:2800:221::1", "1.1.1.1"] {
+        for ok in [
+            "34.118.223.255",
+            "34.118.240.1",
+            "2606:2800:221::1",
+            "1.1.1.1",
+        ] {
             let ip: IpAddr = ok
                 .parse()
                 .map_err(|e: std::net::AddrParseError| e.to_string())?;
@@ -1000,9 +1020,18 @@ mod tests {
             resolver.resolve("mtc.example.test").await,
             Ok(IpAddr::V4(Ipv4Addr::new(34, 118, 224, 5)))
         );
-        assert_eq!(resolver.resolve("34.118.224.1").await, Err(Http01Error::Resolve));
-        assert_eq!(resolver.resolve("168.63.129.16").await, Err(Http01Error::Resolve));
-        assert_eq!(resolver.resolve("192.0.0.192").await, Err(Http01Error::Resolve));
+        assert_eq!(
+            resolver.resolve("34.118.224.1").await,
+            Err(Http01Error::Resolve)
+        );
+        assert_eq!(
+            resolver.resolve("168.63.129.16").await,
+            Err(Http01Error::Resolve)
+        );
+        assert_eq!(
+            resolver.resolve("192.0.0.192").await,
+            Err(Http01Error::Resolve)
+        );
         assert_eq!(
             resolver.resolve("2606:2800:220::1").await,
             Err(Http01Error::Resolve)
@@ -1016,32 +1045,59 @@ mod tests {
 
     #[tokio::test]
     async fn system_resolver_blocks_loopback_and_override_allows_explicit_host() {
-        assert_eq!(SystemResolver.resolve("127.0.0.1").await, Err(Http01Error::Resolve));
-        assert_eq!(SystemResolver.resolve("168.63.129.16").await, Err(Http01Error::Resolve));
-        assert_eq!(SystemResolver.resolve("169.254.169.254").await, Err(Http01Error::Resolve));
-        assert_eq!(SystemResolver.resolve("192.0.0.192").await, Err(Http01Error::Resolve));
-        assert_eq!(SystemResolver.resolve("::1").await, Err(Http01Error::Resolve));
-        assert_eq!(SystemResolver.resolve("localhost").await, Err(Http01Error::Resolve));
+        assert_eq!(
+            SystemResolver.resolve("127.0.0.1").await,
+            Err(Http01Error::Resolve)
+        );
+        assert_eq!(
+            SystemResolver.resolve("168.63.129.16").await,
+            Err(Http01Error::Resolve)
+        );
+        assert_eq!(
+            SystemResolver.resolve("169.254.169.254").await,
+            Err(Http01Error::Resolve)
+        );
+        assert_eq!(
+            SystemResolver.resolve("192.0.0.192").await,
+            Err(Http01Error::Resolve)
+        );
+        assert_eq!(
+            SystemResolver.resolve("::1").await,
+            Err(Http01Error::Resolve)
+        );
+        assert_eq!(
+            SystemResolver.resolve("localhost").await,
+            Err(Http01Error::Resolve)
+        );
 
         let mut map = HashMap::new();
         map.insert(
             "mtc.example.test".to_string(),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
         );
-        map.insert(
-            "example.com".to_string(),
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-        );
+        map.insert("example.com".to_string(), IpAddr::V4(Ipv4Addr::LOCALHOST));
         let resolver = OverrideResolver::new(map);
         assert_eq!(
             resolver.resolve("MTC.Example.Test").await,
             Ok(IpAddr::V4(Ipv4Addr::LOCALHOST))
         );
         // Non-.test override pointing to non-global IP must be blocked (SSRF defense).
-        assert_eq!(resolver.resolve("example.com").await, Err(Http01Error::Resolve));
-        assert_eq!(resolver.resolve("127.0.0.1").await, Err(Http01Error::Resolve));
-        assert_eq!(resolver.resolve("localhost").await, Err(Http01Error::Resolve));
-        assert_eq!(resolver.resolve("intranet").await, Err(Http01Error::Resolve));
+        assert_eq!(
+            resolver.resolve("example.com").await,
+            Err(Http01Error::Resolve)
+        );
+        assert_eq!(
+            resolver.resolve("127.0.0.1").await,
+            Err(Http01Error::Resolve)
+        );
+        assert_eq!(
+            resolver.resolve("localhost").await,
+            Err(Http01Error::Resolve)
+        );
+        assert_eq!(
+            resolver.resolve("intranet").await,
+            Err(Http01Error::Resolve)
+        );
     }
 
     #[test]
@@ -1079,7 +1135,10 @@ mod tests {
 
     #[tokio::test]
     async fn validates_http1_status_line() {
-        assert_eq!(status_code("HTTP/1.1 200 OK\r\nContent-Length: 0"), Some(200));
+        assert_eq!(
+            status_code("HTTP/1.1 200 OK\r\nContent-Length: 0"),
+            Some(200)
+        );
         assert_eq!(status_code("HTTP/1.0 200\r\n"), Some(200));
         assert_eq!(status_code("HTTP/1.1 302 Found\r\nLocation: /x"), Some(302));
         for bad in [
@@ -1142,10 +1201,9 @@ mod tests {
 
         // Oversized chunked response fails with TooLarge.
         let big_size = format!("{:x}", BODY_LIMIT + 1);
-        let raw_big = format!(
-            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{big_size}\r\n"
-        )
-        .into_bytes();
+        let raw_big =
+            format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{big_size}\r\n")
+                .into_bytes();
         let addr_big = serve_once(raw_big).await.map_err(|e| e.to_string())?;
         assert_eq!(
             fetch_connected(addr_big, &req).await,

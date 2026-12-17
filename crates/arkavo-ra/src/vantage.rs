@@ -164,10 +164,7 @@ impl VantageConfig {
             None => VantageConfigFile::default(),
         };
 
-        let listen = cli
-            .listen
-            .or(file.listen)
-            .unwrap_or(DEFAULT_VANTAGE_LISTEN);
+        let listen = cli.listen.or(file.listen).unwrap_or(DEFAULT_VANTAGE_LISTEN);
         let server_cert = require_opt(cli.server_cert.or(file.server_cert), "server_cert")?;
         let server_key = require_opt(cli.server_key.or(file.server_key), "server_key")?;
         let client_auth_root = require_opt(
@@ -183,11 +180,7 @@ impl VantageConfig {
             .require_dnssec_ad
             .or(file.require_dnssec_ad)
             .unwrap_or(false);
-        if require_dnssec_ad
-            && dns_resolver
-                .iter()
-                .any(|addr| !addr.ip().is_loopback())
-        {
+        if require_dnssec_ad && dns_resolver.iter().any(|addr| !addr.ip().is_loopback()) {
             return Err(RaError::Config(
                 "require_dnssec_ad requires loopback --dns-resolver addresses (plain UDP/TCP AD bit cannot be trusted over a remote network)".into(),
             ));
@@ -325,7 +318,8 @@ async fn buffer_vantage_body(request: Request, next: Next) -> Response {
         Ok(Err(_)) => return json_response(StatusCode::PAYLOAD_TOO_LARGE, false, None),
         Err(_) => return json_response(StatusCode::REQUEST_TIMEOUT, false, None),
     };
-    next.run(Request::from_parts(parts, Body::from(bytes))).await
+    next.run(Request::from_parts(parts, Body::from(bytes)))
+        .await
 }
 
 async fn middleware_error(err: tower::BoxError) -> Response {
@@ -646,8 +640,13 @@ pub async fn run(cli: VantageCli) -> Result<(), RaError> {
         let admin_listener = std::net::TcpListener::bind(admin_addr)?;
         let admin_router = vantage_admin_router(metrics, Arc::clone(&draining));
         Some(tokio::spawn(async move {
-            if let Err(err) =
-                serve_admin(admin_listener, admin_router, admin_shutdown_rx, drain_timeout).await
+            if let Err(err) = serve_admin(
+                admin_listener,
+                admin_router,
+                admin_shutdown_rx,
+                drain_timeout,
+            )
+            .await
             {
                 tracing::warn!(
                     target: "arkavo_mpic_vantage",
@@ -716,7 +715,11 @@ mod tests {
 
     use super::validate_vantage_keys;
 
-    fn self_signed(cn: &str, key: &KeyPair, is_ca: bool) -> Result<CertificateDer<'static>, String> {
+    fn self_signed(
+        cn: &str,
+        key: &KeyPair,
+        is_ca: bool,
+    ) -> Result<CertificateDer<'static>, String> {
         let mut params = CertificateParams::default();
         params.distinguished_name = DistinguishedName::new();
         params.distinguished_name.push(DnType::CommonName, cn);
