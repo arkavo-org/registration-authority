@@ -277,10 +277,15 @@ fn a_reader_that_opens_the_files_separately_checks_and_retries() {
                 loop {
                     attempts += 1;
                     assert!(attempts < 1000, "a matching pair was never read");
-                    let key = std::fs::read_to_string(live.join(KEY_FILE)).unwrap();
+                    // This test switches hundreds of times a second, so a
+                    // version can be pruned while a path through the link
+                    // is being resolved. That is a reason to read again too.
+                    let key = std::fs::read_to_string(live.join(KEY_FILE));
                     std::thread::yield_now();
-                    let chain = std::fs::read_to_string(live.join(CHAIN_FILE)).unwrap();
-                    if key.trim_start_matches("key-") == chain.trim_start_matches("chain-") {
+                    let chain = std::fs::read_to_string(live.join(CHAIN_FILE));
+                    if let (Ok(key), Ok(chain)) = (key, chain)
+                        && key.trim_start_matches("key-") == chain.trim_start_matches("chain-")
+                    {
                         break;
                     }
                     retries += 1;
