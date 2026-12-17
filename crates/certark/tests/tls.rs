@@ -29,7 +29,7 @@ async fn get(client: &HttpClient, server: &HttpsServer) -> Result<(u16, Vec<u8>)
 
 #[tokio::test]
 async fn ca_root_selects_post_quantum_only_tls() {
-    let scratch = tempfile::tempdir().unwrap();
+    let scratch = common::private_tempdir();
 
     // An ML-DSA chain behind arkavo-ra's server policy: accepted.
     let pki = Pki::post_quantum();
@@ -42,7 +42,7 @@ async fn ca_root_selects_post_quantum_only_tls() {
 
     // Another root: refused.
     let other = Pki::post_quantum();
-    let other_dir = tempfile::tempdir().unwrap();
+    let other_dir = common::private_tempdir();
     let stranger =
         HttpClient::new(certark::tls::pq_config(&other.write_root(other_dir.path())).unwrap());
     let err = get(&stranger, &server).await.unwrap_err();
@@ -52,7 +52,7 @@ async fn ca_root_selects_post_quantum_only_tls() {
     // configuration accepts ML-DSA signatures only.
     let mixed = Pki::post_quantum_root_classical_leaf();
     let server = HttpsServer::start(mixed.default_server_config(), BODY.into()).await;
-    let mixed_dir = tempfile::tempdir().unwrap();
+    let mixed_dir = common::private_tempdir();
     let client =
         HttpClient::new(certark::tls::pq_config(&mixed.write_root(mixed_dir.path())).unwrap());
     let err = get(&client, &server).await.unwrap_err();

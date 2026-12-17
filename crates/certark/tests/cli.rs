@@ -67,7 +67,7 @@ fn version_prints_the_workspace_version() {
 
 #[test]
 fn usage_errors_exit_non_zero_before_touching_anything() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::private_tempdir();
     let config = dir.path().join("config");
     let base = [
         "certonly",
@@ -139,7 +139,7 @@ fn usage_errors_exit_non_zero_before_touching_anything() {
 
 #[test]
 fn certificates_reports_an_empty_directory() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::private_tempdir();
     let output = certark()
         .arg("certificates")
         .env("CERTARK_CONFIG_DIR", dir.path().join("none"))
@@ -187,7 +187,7 @@ fn key_material(pem: &str) -> Vec<String> {
 async fn nothing_secret_is_printed_at_debug_level() {
     let _port = PORT_80.lock().await;
     let ra = Ra::start(RaSetup::new(&[NAME])).await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::private_tempdir();
     let config = dir.path().join("config");
     let certonly = |extra: &[&str]| {
         let mut command = certark();
@@ -291,7 +291,7 @@ async fn nothing_secret_is_printed_at_debug_level() {
 /// `SSL_CERT_FILE` replaces.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_ca_root_the_system_roots_decide() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::private_tempdir();
     let pki = Pki::classical();
     let root = pki.write_root(dir.path());
     let directory = serde_json::json!({

@@ -485,9 +485,21 @@ impl Drop for Ra {
     }
 }
 
+/// A temporary directory closed to group and others, whatever the umask.
+/// certark refuses a configuration directory or a webroot below a
+/// directory that group or others can write to, and with a umask of 002
+/// `tempfile::tempdir()` makes exactly that.
+pub fn private_tempdir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .expect("tempdir")
+}
+
 impl Ra {
     pub async fn start(setup: RaSetup) -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = private_tempdir();
         let pki = Pki::post_quantum();
         let root_path = pki.write_root(dir.path());
         let ca = Arc::new(StubCa::new(setup.ca_mode, setup.logged_polls));

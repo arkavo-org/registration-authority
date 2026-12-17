@@ -557,8 +557,8 @@ impl Run {
         if script.profiles.is_empty() {
             script.profiles = vec!["mtc"];
         }
-        let scratch = tempfile::tempdir().unwrap();
-        let webroot = tempfile::tempdir().unwrap();
+        let scratch = common::private_tempdir();
+        let webroot = common::private_tempdir();
         let pki = Pki::post_quantum();
         let root = pki.write_root(scratch.path());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -599,7 +599,7 @@ impl Run {
             mock,
             root,
             webroot,
-            config: tempfile::tempdir().unwrap(),
+            config: common::private_tempdir(),
             task,
             _scratch: scratch,
         }

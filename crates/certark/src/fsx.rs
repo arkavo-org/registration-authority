@@ -108,8 +108,9 @@ pub(crate) fn find_trusted_dir(path: &Path, what: &str) -> Result<Option<OwnedFd
 
 /// Like [`find_trusted_dir`], but the last name may be a symlink too. It
 /// is followed under the same rule as every link before it: the link is
-/// read only in a directory that nobody but root and the running user can
-/// change.
+/// read only in a directory that passes the rule, in a sticky one only if
+/// the link belongs to root or to the running user, and every name of its
+/// target is looked up under the rule as well.
 ///
 /// # Errors
 /// As [`create_trusted_dir`].

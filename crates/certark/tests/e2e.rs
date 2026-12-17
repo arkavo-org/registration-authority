@@ -59,7 +59,7 @@ async fn standalone_run_installs_a_matching_pair() {
     // the order is still `processing` when finalize returns.
     setup.logged_polls = 7;
     let ra = Ra::start(setup).await;
-    let config = tempfile::tempdir().unwrap();
+    let config = common::private_tempdir();
     let config = config.path().join("certark");
 
     let issued = certonly(&ra.options(&config, &[NAME])).await.unwrap();
@@ -149,7 +149,7 @@ async fn standalone_run_installs_a_matching_pair() {
 async fn running_again_reuses_the_account_and_replaces_the_pair() {
     let _port = PORT_80.lock().await;
     let ra = Ra::start(RaSetup::new(&[NAME])).await;
-    let config = tempfile::tempdir().unwrap();
+    let config = common::private_tempdir();
     let config = config.path().to_owned();
     let options = ra.options(&config, &[NAME]);
     let live = config.join("live").join(NAME);
@@ -206,9 +206,9 @@ async fn running_again_reuses_the_account_and_replaces_the_pair() {
 async fn webroot_run_writes_and_removes_the_challenge_file() {
     let _port = PORT_80.lock().await;
     let ra = Ra::start(RaSetup::new(&[NAME])).await;
-    let webroot = tempfile::tempdir().unwrap();
+    let webroot = common::private_tempdir();
     let _web_server = StaticServer::start(webroot.path()).await;
-    let config = tempfile::tempdir().unwrap();
+    let config = common::private_tempdir();
     let mut options = ra.options(config.path(), &[NAME]);
     options.method = Http01Method::Webroot {
         path: webroot.path().to_owned(),
@@ -230,7 +230,7 @@ async fn two_names_in_one_certificate() {
     let _port = PORT_80.lock().await;
     let names = ["a.example.test", "b.example.test"];
     let ra = Ra::start(RaSetup::new(&names)).await;
-    let config = tempfile::tempdir().unwrap();
+    let config = common::private_tempdir();
     let mut options = ra.options(config.path(), &names);
     options.key_type = Some(SubscriberKeyType::MlDsa87);
 
@@ -270,7 +270,7 @@ async fn ml_dsa_account_keys_work_where_the_server_requires_them() {
         (AccountKeyType::MlDsa65, MlDsaLevel::L65),
         (AccountKeyType::MlDsa87, MlDsaLevel::L87),
     ] {
-        let config = tempfile::tempdir().unwrap();
+        let config = common::private_tempdir();
         let mut options = ra.options(config.path(), &[NAME]);
         options.account_key_type = Some(key_type);
         certonly(&options).await.unwrap();
@@ -310,7 +310,7 @@ async fn ml_dsa_account_keys_work_where_the_server_requires_them() {
     }
 
     // The default ES256 key is refused there, and the error says why.
-    let config = tempfile::tempdir().unwrap();
+    let config = common::private_tempdir();
     let err = certonly(&ra.options(config.path(), &[NAME]))
         .await
         .unwrap_err();
@@ -342,7 +342,7 @@ async fn refusals_happen_before_an_account_or_order_exists() {
     let ra = Ra::start(RaSetup::new(&[NAME])).await;
 
     // A profile the server does not advertise.
-    let config = tempfile::tempdir().unwrap();
+    let config = common::private_tempdir();
     let mut options = ra.options(config.path(), &[NAME]);
     options.profile = Some("mtcshortlived".into());
     let err = certonly(&options).await.unwrap_err();
@@ -402,7 +402,7 @@ async fn an_unacceptable_chain_installs_nothing() {
         let mut setup = RaSetup::new(&[NAME]);
         setup.ca_mode = mode;
         let ra = Ra::start(setup).await;
-        let config = tempfile::tempdir().unwrap();
+        let config = common::private_tempdir();
         let err = certonly(&ra.options(config.path(), &[NAME]))
             .await
             .unwrap_err();
@@ -418,7 +418,7 @@ async fn a_ca_refusal_fails_without_installing() {
     let mut setup = RaSetup::new(&[NAME]);
     setup.ca_mode = CaMode::Reject;
     let ra = Ra::start(setup).await;
-    let config = tempfile::tempdir().unwrap();
+    let config = common::private_tempdir();
     let err = certonly(&ra.options(config.path(), &[NAME]))
         .await
         .unwrap_err();
@@ -430,7 +430,7 @@ async fn a_ca_refusal_fails_without_installing() {
 async fn a_failed_challenge_is_reported_without_the_token() {
     let _port = PORT_80.lock().await;
     let ra = Ra::start(RaSetup::new(&[NAME])).await;
-    let config = tempfile::tempdir().unwrap();
+    let config = common::private_tempdir();
     let mut options = ra.options(config.path(), &[NAME]);
     // Nothing listens on port 80, where the server looks.
     options.method = Http01Method::Standalone {
@@ -459,7 +459,7 @@ async fn a_certificate_is_not_installed_before_it_is_valid() {
     let mut setup = RaSetup::new(&[NAME]);
     setup.ca_mode = CaMode::StartsSoon;
     let ra = Ra::start(setup).await;
-    let config = tempfile::tempdir().unwrap();
+    let config = common::private_tempdir();
 
     // A watcher notes the moment the live directory appears, which is the
     // switch itself and not the return of `certonly`.

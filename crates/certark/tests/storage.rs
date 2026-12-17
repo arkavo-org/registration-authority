@@ -61,7 +61,7 @@ fn staging_dirs(config: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn the_pair_changes_in_one_step() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::private_tempdir();
     let config = ConfigDir::open_locked(dir.path()).unwrap();
     let lineage = config.lineage(NAME).unwrap();
     let live = config.live_path(NAME);
@@ -105,7 +105,7 @@ fn the_pair_changes_in_one_step() {
 
 #[test]
 fn a_run_that_stops_at_any_step_leaves_the_old_pair() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::private_tempdir();
     let config = ConfigDir::open_locked(dir.path()).unwrap();
     let lineage = config.lineage(NAME).unwrap();
     let live = config.live_path(NAME);
@@ -162,7 +162,7 @@ fn a_run_that_stops_at_any_step_leaves_the_old_pair() {
 
 #[test]
 fn a_failed_switch_leaves_the_old_pair() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::private_tempdir();
     let config = ConfigDir::open_locked(dir.path()).unwrap();
     let lineage = config.lineage(NAME).unwrap();
     let live = config.live_path(NAME);
@@ -202,7 +202,7 @@ fn a_failed_switch_leaves_the_old_pair() {
 
 #[test]
 fn old_versions_are_pruned_to_the_current_and_the_previous() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::private_tempdir();
     let config = ConfigDir::open_locked(dir.path()).unwrap();
     let lineage = config.lineage(NAME).unwrap();
     let mut previous: Option<String> = None;
@@ -228,7 +228,7 @@ fn old_versions_are_pruned_to_the_current_and_the_previous() {
 /// never sees a mixed pair.
 #[test]
 fn a_reader_that_resolves_the_directory_once_always_gets_a_pair() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::private_tempdir();
     let config = ConfigDir::open_locked(dir.path()).unwrap();
     let lineage = config.lineage(NAME).unwrap();
     let live = config.live_path(NAME);
@@ -277,7 +277,7 @@ fn a_reader_that_resolves_the_directory_once_always_gets_a_pair() {
 /// reads again, which the README tells readers to do.
 #[test]
 fn a_reader_that_opens_the_files_separately_checks_and_retries() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::private_tempdir();
     let config = ConfigDir::open_locked(dir.path()).unwrap();
     let lineage = config.lineage(NAME).unwrap();
     let live = config.live_path(NAME);
@@ -325,7 +325,7 @@ fn a_reader_that_opens_the_files_separately_checks_and_retries() {
 
 #[test]
 fn hostile_certificate_names_are_refused() {
-    let outer = tempfile::tempdir().unwrap();
+    let outer = common::private_tempdir();
     let dir = outer.path().join("config");
     let config = ConfigDir::open_locked(&dir).unwrap();
     for name in [
@@ -359,7 +359,7 @@ fn hostile_certificate_names_are_refused() {
 
 #[test]
 fn the_configuration_directory_must_be_private_and_unshared() {
-    let outer = tempfile::tempdir().unwrap();
+    let outer = common::private_tempdir();
 
     // Created with mode 0700, including missing parents.
     let fresh = outer.path().join("a/b/config");
@@ -404,7 +404,7 @@ fn the_configuration_directory_must_be_private_and_unshared() {
 
 #[test]
 fn account_files_are_private_and_per_issuer() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::private_tempdir();
     let config = ConfigDir::open_locked(dir.path()).unwrap();
     let server = AcmeUrl::parse("https://ra.example.test/acme/directory").unwrap();
     let other = AcmeUrl::parse("https://acme-staging-v02.api.letsencrypt.org/directory").unwrap();
@@ -592,7 +592,7 @@ fn a_certificate_encoded_by_arkavo_ca_is_recognised() {
 /// key is opened before a switch and the chain after it.
 #[test]
 fn a_read_across_a_switch_is_detected_and_repeated() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::private_tempdir();
     let config = ConfigDir::open_locked(dir.path()).unwrap();
     let lineage = config.lineage(NAME).unwrap();
     let live = config.live_path(NAME);
@@ -617,7 +617,7 @@ fn a_read_across_a_switch_is_detected_and_repeated() {
 
 #[test]
 fn the_longest_certificate_name_can_be_switched() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::private_tempdir();
     let config = ConfigDir::open_locked(dir.path()).unwrap();
     let name = format!("{}.example.test", "a".repeat(240));
     assert_eq!(name.len(), 253);
@@ -632,7 +632,7 @@ fn the_longest_certificate_name_can_be_switched() {
 
 #[test]
 fn a_partial_account_key_is_not_a_key_and_is_cleaned_up() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::private_tempdir();
     let config = ConfigDir::open_locked(dir.path()).unwrap();
     let server = AcmeUrl::parse("https://ra.example.test/acme/directory").unwrap();
     let accounts = config.accounts(&server).unwrap();
@@ -688,7 +688,7 @@ fn a_partial_account_key_is_not_a_key_and_is_cleaned_up() {
 fn an_existing_configuration_directory_is_checked_and_not_changed() {
     use std::os::unix::fs::PermissionsExt;
 
-    let outer = tempfile::tempdir().unwrap();
+    let outer = common::private_tempdir();
     let existing = outer.path().join("existing");
     std::fs::create_dir(&existing).unwrap();
     std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o750)).unwrap();
@@ -715,6 +715,7 @@ fn an_existing_configuration_directory_is_checked_and_not_changed() {
 
     // A path with no last name is a directory that is already there.
     std::fs::create_dir(existing.join("sub")).unwrap();
+    std::fs::set_permissions(existing.join("sub"), std::fs::Permissions::from_mode(0o755)).unwrap();
     drop(ConfigDir::open_locked(&existing.join("sub/..")).unwrap());
     assert_eq!(mode_of(&existing), 0o750);
     assert!(ConfigDir::open_locked(&outer.path().join("missing/..")).is_err());
@@ -723,7 +724,7 @@ fn an_existing_configuration_directory_is_checked_and_not_changed() {
 /// Only what `switch` itself makes is removed as a leftover.
 #[test]
 fn a_switch_removes_its_own_leftovers_and_nothing_else() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::private_tempdir();
     let config = ConfigDir::open_locked(dir.path()).unwrap();
     let lineage = config.lineage(NAME).unwrap();
     install(&lineage, 1);
@@ -775,7 +776,7 @@ fn a_switch_removes_its_own_leftovers_and_nothing_else() {
 /// touching the live pair.
 #[test]
 fn a_published_version_can_be_discarded_before_the_switch() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::private_tempdir();
     let config = ConfigDir::open_locked(dir.path()).unwrap();
     let lineage = config.lineage(NAME).unwrap();
     let live_version = install(&lineage, 1);
@@ -811,7 +812,7 @@ fn a_published_version_can_be_discarded_before_the_switch() {
 fn a_configuration_directory_reached_through_a_shared_directory_is_refused() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    let outer = tempfile::tempdir().unwrap();
+    let outer = common::private_tempdir();
     let set_mode = |path: &Path, mode: u32| {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     };
@@ -855,6 +856,8 @@ fn a_configuration_directory_reached_through_a_shared_directory_is_refused() {
 
     // A link that leads through private directories only is fine.
     std::fs::create_dir_all(outer.path().join("private/inner")).unwrap();
+    set_mode(&outer.path().join("private"), 0o755);
+    set_mode(&outer.path().join("private/inner"), 0o755);
     symlink(
         outer.path().join("private"),
         outer.path().join("to-private"),
@@ -885,7 +888,7 @@ fn a_configuration_directory_reached_through_a_shared_directory_is_refused() {
 fn a_sticky_directory_on_the_way_is_accepted_for_this_users_entries() {
     use std::os::unix::fs::PermissionsExt;
 
-    let outer = tempfile::tempdir().unwrap();
+    let outer = common::private_tempdir();
     // Whatever the umask made of it.
     std::fs::set_permissions(outer.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let sticky = outer.path().join("sticky");
@@ -959,7 +962,7 @@ fn a_certificate_must_be_usable_at_the_moment_it_is_installed() {
 fn a_directory_that_can_be_searched_but_not_read_is_passed() {
     use std::os::unix::fs::PermissionsExt;
 
-    let outer = tempfile::tempdir().unwrap();
+    let outer = common::private_tempdir();
     std::fs::set_permissions(outer.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let passage = outer.path().join("passage");
     std::fs::create_dir(&passage).unwrap();
@@ -985,7 +988,7 @@ fn a_directory_that_can_be_searched_but_not_read_is_passed() {
 fn listing_refuses_a_directory_reached_through_a_shared_one() {
     use std::os::unix::fs::PermissionsExt;
 
-    let outer = tempfile::tempdir().unwrap();
+    let outer = common::private_tempdir();
     std::fs::set_permissions(outer.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let shared = outer.path().join("shared");
     std::fs::create_dir_all(shared.join("config/live")).unwrap();
