@@ -31,6 +31,8 @@ use self::jws::KeyId;
 use self::types::{Authorization, DirectoryDocument, Order, Problem};
 
 const MAX_JSON: usize = 256 * 1024;
+/// The most challenges one authorization may offer. Servers offer three.
+const MAX_CHALLENGES: usize = 16;
 const MAX_PEM: usize = 1024 * 1024;
 const BAD_NONCE_RETRIES: usize = 3;
 const JOSE: &str = "application/jose+json";
@@ -264,6 +266,11 @@ impl AcmeClient {
             .await?;
         let response = self.success(response)?;
         let authorization: Authorization = parse_json(&response)?;
+        if authorization.challenges.len() > MAX_CHALLENGES {
+            return Err(Error::Protocol(
+                "the authorization offers more challenges than certark accepts".into(),
+            ));
+        }
         // Every token is registered as soon as it is seen, whatever the
         // status and whatever its shape, so that an authorization that
         // arrives already `invalid` cannot show one in its error text.

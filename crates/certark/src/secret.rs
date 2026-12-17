@@ -78,41 +78,94 @@ impl fmt::Debug for KeyAuthorization {
     }
 }
 
+/// The most secrets one run registers. A real order has a handful; past
+/// this the server is not behaving like one and its text is not shown.
+const MAX_SECRETS: usize = 256;
+const WITHHELD: &str = "[the server's text is withheld]";
+
+#[derive(Default)]
+struct Secrets {
+    /// Longest first, without control characters.
+    known: Vec<Zeroizing<String>>,
+    overflow: bool,
+}
+
 /// Removes known secrets and control characters from server-supplied text.
 #[derive(Clone, Default)]
 pub struct Redactor {
-    secrets: Arc<Mutex<Vec<Zeroizing<String>>>>,
+    secrets: Arc<Mutex<Secrets>>,
 }
 
 impl Redactor {
-    /// Registers a value that must never be displayed.
+    /// Registers a value that must never be displayed. The value may be
+    /// any text a server sent: it is only ever compared, never used as a
+    /// pattern.
     pub fn add(&self, secret: &str) {
+        let secret = Zeroizing::new(
+            secret
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>(),
+        );
         if secret.is_empty() {
             return;
         }
         let mut secrets = self.secrets.lock().unwrap_or_else(PoisonError::into_inner);
-        if secrets.iter().any(|known| known.as_str() == secret) {
+        if secrets.known.iter().any(|known| **known == *secret) {
             return;
         }
-        secrets.push(Zeroizing::new(secret.to_owned()));
+        if secrets.known.len() >= MAX_SECRETS {
+            secrets.overflow = true;
+            return;
+        }
+        secrets.known.push(secret);
         // Longest first, so a key authorization goes before the token inside it.
-        secrets.sort_by_key(|known| std::cmp::Reverse(known.len()));
+        secrets
+            .known
+            .sort_by_key(|known| std::cmp::Reverse(known.len()));
     }
 
     /// Returns `text` with registered secrets replaced, control characters
     /// dropped and the length bounded.
+    ///
+    /// One pass: control characters go first, so they cannot split a secret
+    /// in two; then at each position the longest secret that starts there
+    /// is replaced. A marker is never scanned again, so the output is never
+    /// longer than the bound whatever the secrets are.
     #[must_use]
     pub fn scrub(&self, text: &str) -> String {
-        let mut out = text.to_owned();
-        {
-            let secrets = self.secrets.lock().unwrap_or_else(PoisonError::into_inner);
-            for secret in secrets.iter() {
-                if out.contains(secret.as_str()) {
-                    out = out.replace(secret.as_str(), REDACTED);
-                }
+        let secrets = self.secrets.lock().unwrap_or_else(PoisonError::into_inner);
+        if secrets.overflow {
+            return WITHHELD.to_owned();
+        }
+        let clean = Zeroizing::new(
+            text.chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>(),
+        );
+        let mut rest = clean.as_str();
+        let mut out = String::new();
+        let mut shown = 0;
+        while let Some(next) = rest.chars().next() {
+            if shown >= MAX_DISPLAY_CHARS {
+                out.push('…');
+                break;
+            }
+            if let Some(secret) = secrets
+                .known
+                .iter()
+                .find(|secret| rest.starts_with(secret.as_str()))
+            {
+                out.push_str(REDACTED);
+                shown += REDACTED.len();
+                rest = &rest[secret.len()..];
+            } else {
+                out.push(next);
+                shown += 1;
+                rest = &rest[next.len_utf8()..];
             }
         }
-        printable(&out)
+        out
     }
 }
 
@@ -211,5 +264,34 @@ mod tests {
         assert_eq!(scrubbed, "expected \"[redacted]\" at /x/[redacted][31m");
         assert!(printable(&"y".repeat(1000)).chars().count() <= 401);
         Ok(())
+    }
+
+    /// A server chooses its tokens. Short ones, ones made of the marker's
+    /// own letters and ones with control characters do not make the output
+    /// grow, and none is shown.
+    #[test]
+    fn hostile_secrets_cannot_grow_or_escape_the_output() {
+        let redactor = Redactor::default();
+        for secret in ["a", "e", "d", "r", "c", "t", "[", "]", "tok\u{1b}en"] {
+            redactor.add(secret);
+        }
+        let scrubbed = redactor.scrub(&"a".repeat(100_000));
+        assert!(scrubbed.chars().count() <= 400 + 10 + 1, "{}", scrubbed.len());
+        assert_eq!(redactor.scrub("xyz"), "xyz");
+        assert_eq!(redactor.scrub("x-a-z"), "x-[redacted]-z");
+        // A control character inside the text does not hide a secret.
+        assert_eq!(redactor.scrub("> to\u{7}ken"), "> [redacted]");
+        assert_eq!(redactor.scrub("> token"), "> [redacted]");
+    }
+
+    #[test]
+    fn too_many_secrets_withhold_the_text() {
+        let redactor = Redactor::default();
+        for n in 0..300 {
+            redactor.add(&format!("secret-{n}"));
+        }
+        let scrubbed = redactor.scrub("plain text and secret-299");
+        assert!(!scrubbed.contains("secret-299"), "{scrubbed}");
+        assert!(scrubbed.contains("withheld"), "{scrubbed}");
     }
 }
