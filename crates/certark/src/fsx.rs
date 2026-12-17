@@ -2,10 +2,13 @@
 //! lookup can be redirected through a symlink. Every open of a file or
 //! subdirectory uses `O_NOFOLLOW`, and checks run on the open descriptor.
 
+use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
 
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
 use zeroize::Zeroizing;
@@ -25,6 +28,148 @@ pub(crate) fn open_dir(path: &Path, follow: bool) -> io::Result<OwnedFd> {
         DIR_FLAGS.union(OFlags::NOFOLLOW)
     };
     Ok(rustix::fs::open(path, flags, Mode::empty())?)
+}
+
+/// The most symlinks a path may pass through.
+const MAX_LINKS: usize = 40;
+
+/// Opens the directory at `path`, creating what is missing with `mode`,
+/// and takes no step that another user could have chosen.
+///
+/// The path is walked from `/` one name at a time, each looked up in the
+/// directory opened before it. A name is looked up only in a directory
+/// that is owned by root or by the running user and is not writable by
+/// group or others. The one exception is a sticky directory such as
+/// `/tmp`: there a name is used if it is missing (and is then created by
+/// this user) or belongs to root or to the running user, because nobody
+/// else can replace such an entry. A symlink found on the way is followed
+/// under the same rule, so `/etc` on macOS works; the last name must not
+/// be a symlink.
+///
+/// `what` names the directory in messages.
+///
+/// # Errors
+/// Fails if a directory on the way belongs to another user or is writable
+/// by group or others, or if the path cannot be opened or created.
+pub(crate) fn open_trusted_dir(path: &Path, mode: u32, what: &str) -> Result<OwnedFd> {
+    let failed = |action: &str, at: &Path, err: io::Error| {
+        Error::io(format!("cannot {action} {} for {what}", at.display()), err)
+    };
+    let absolute = std::path::absolute(path)
+        .map_err(|err| Error::io(format!("cannot resolve the path of {what}"), err))?;
+    let mut pending = path_names(&absolute);
+    let euid = rustix::process::geteuid().as_raw();
+    let trusted = |uid: u32| uid == 0 || uid == euid;
+
+    let mut walked = PathBuf::from("/");
+    let mut current = open_dir(&walked, true).map_err(|err| failed("open", &walked, err))?;
+    let mut links = 0;
+    while let Some(name) = pending.pop_front() {
+        let last = pending.is_empty();
+        if name == ".." {
+            // The parent was walked through, or is checked by the next
+            // lookup made in it.
+            current = open_dir_at(&current, "..").map_err(|err| failed("open", &walked, err))?;
+            walked.pop();
+            continue;
+        }
+        let name = name.to_str().ok_or_else(|| {
+            Error::Usage(format!("the path of {what} is not UTF-8"))
+        })?;
+        let entry = match rustix::fs::statat(&current, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Some(stat),
+            Err(rustix::io::Errno::NOENT) => None,
+            Err(err) => return Err(failed("inspect", &walked.join(name), err.into())),
+        };
+
+        // May the name be looked up here at all?
+        let here = rustix::fs::fstat(&current).map_err(|err| failed("inspect", &walked, err.into()))?;
+        let here_mode = Mode::from_raw_mode(here.st_mode);
+        let shared = here_mode.intersects(Mode::WGRP | Mode::WOTH);
+        let pinned = here_mode.contains(Mode::SVTX)
+            && entry.as_ref().is_none_or(|entry| trusted(entry.st_uid));
+        if !trusted(here.st_uid) {
+            return Err(Error::Store(format!(
+                "{}, on the way to {what}, belongs to another user",
+                walked.display()
+            )));
+        }
+        if shared && !pinned {
+            return Err(Error::Store(format!(
+                "{}, on the way to {what}, is writable by group or others",
+                walked.display()
+            )));
+        }
+
+        let Some(entry) = entry else {
+            // Nothing is created on the way to a `..`: that path names a
+            // directory that should be there already.
+            if pending.iter().any(|later| later == "..") {
+                return Err(failed("open", &walked.join(name), io::ErrorKind::NotFound.into()));
+            }
+            current = ensure_dir_at(&current, name, mode)
+                .map_err(|err| failed("create", &walked.join(name), err))?;
+            walked.push(name);
+            continue;
+        };
+        match FileType::from_raw_mode(entry.st_mode) {
+            FileType::Directory => {
+                let next = open_dir_at(&current, name)
+                    .map_err(|err| failed("open", &walked.join(name), err))?;
+                // The directory opened is the one that was inspected.
+                let opened = rustix::fs::fstat(&next)
+                    .map_err(|err| failed("inspect", &walked.join(name), err.into()))?;
+                if (opened.st_dev, opened.st_ino) != (entry.st_dev, entry.st_ino) {
+                    return Err(Error::Store(format!(
+                        "{} changed while it was being opened",
+                        walked.join(name).display()
+                    )));
+                }
+                current = next;
+                walked.push(name);
+            }
+            FileType::Symlink if last => {
+                return Err(Error::Store(format!("{what} is a symlink")));
+            }
+            FileType::Symlink => {
+                links += 1;
+                if links > MAX_LINKS {
+                    return Err(Error::Store(format!(
+                        "the path of {what} passes through too many symlinks"
+                    )));
+                }
+                let target = rustix::fs::readlinkat(&current, name, Vec::new())
+                    .map_err(|err| failed("read the link", &walked.join(name), err.into()))?;
+                let target = Path::new(OsStr::from_bytes(target.as_bytes()));
+                if target.is_absolute() {
+                    walked = PathBuf::from("/");
+                    current =
+                        open_dir(&walked, true).map_err(|err| failed("open", &walked, err))?;
+                }
+                for name in path_names(target).into_iter().rev() {
+                    pending.push_front(name);
+                }
+            }
+            _ => {
+                return Err(Error::Store(format!(
+                    "{} is not a directory",
+                    walked.join(name).display()
+                )));
+            }
+        }
+    }
+    Ok(current)
+}
+
+/// The names of a path, in order, without the root and without `.`.
+fn path_names(path: &Path) -> VecDeque<OsString> {
+    path.components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name.to_owned()),
+            Component::ParentDir => Some(OsString::from("..")),
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => None,
+        })
+        .collect()
 }
 
 /// Opens `name` in `dir` as a directory, refusing a symlink.

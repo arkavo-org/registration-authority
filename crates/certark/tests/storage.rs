@@ -665,3 +665,111 @@ fn a_published_version_can_be_discarded_before_the_switch() {
     assert!(lineage.discard(&live_version).is_err(), "the live version is refused");
     assert_eq!(pair(&config.live_path(NAME)), old_pair());
 }
+
+/// No directory that another user could change decides where the
+/// configuration directory is.
+#[test]
+fn a_configuration_directory_reached_through_a_shared_directory_is_refused() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let outer = tempfile::tempdir().unwrap();
+    let set_mode = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let refused = |path: &Path| {
+        let err = ConfigDir::open_locked(path).unwrap_err();
+        assert!(err.to_string().contains("writable by group or others"), "{err}");
+        assert!(err.to_string().contains("on the way to"), "{err}");
+    };
+
+    // Writable by group or by others, and not sticky: anybody with that
+    // access can swap what a name in it leads to.
+    for mode in [0o777, 0o775, 0o757] {
+        let shared = outer.path().join(format!("shared-{mode:o}"));
+        std::fs::create_dir(&shared).unwrap();
+        set_mode(&shared, mode);
+        refused(&shared.join("config"));
+        assert!(!shared.join("config").exists(), "nothing was created");
+        refused(&shared.join("a/b/config"));
+        assert!(!shared.join("a").exists(), "nothing was created");
+
+        // An existing private directory below it is refused all the same.
+        set_mode(&shared, 0o700);
+        std::fs::create_dir(shared.join("mine")).unwrap();
+        set_mode(&shared.join("mine"), 0o700);
+        set_mode(&shared, mode);
+        refused(&shared.join("mine"));
+        refused(&shared.join("mine/below"));
+    }
+
+    // A link is followed, and what it leads through is held to the rule.
+    let shared = outer.path().join("shared-777");
+    symlink(shared.join("mine"), outer.path().join("absolute-link")).unwrap();
+    symlink("shared-777/mine", outer.path().join("relative-link")).unwrap();
+    refused(&outer.path().join("absolute-link/config"));
+    refused(&outer.path().join("relative-link/config"));
+
+    // A link that leads through private directories only is fine.
+    std::fs::create_dir_all(outer.path().join("private/inner")).unwrap();
+    symlink(outer.path().join("private"), outer.path().join("to-private")).unwrap();
+    symlink("to-private/inner", outer.path().join("to-inner")).unwrap();
+    drop(ConfigDir::open_locked(&outer.path().join("to-inner/config")).unwrap());
+    assert_eq!(mode_of(&outer.path().join("private/inner/config")), 0o700);
+
+    // The directory itself may not be a link, and links may not go round.
+    let err = ConfigDir::open_locked(&outer.path().join("to-private")).unwrap_err();
+    assert!(err.to_string().contains("is a symlink"), "{err}");
+    symlink("loop-b", outer.path().join("loop-a")).unwrap();
+    symlink("loop-a", outer.path().join("loop-b")).unwrap();
+    let err = ConfigDir::open_locked(&outer.path().join("loop-a/config")).unwrap_err();
+    assert!(err.to_string().contains("too many symlinks"), "{err}");
+
+    // Something on the way that is not a directory.
+    std::fs::write(outer.path().join("file"), "x").unwrap();
+    let err = ConfigDir::open_locked(&outer.path().join("file/config")).unwrap_err();
+    assert!(err.to_string().contains("is not a directory"), "{err}");
+}
+
+/// In a sticky directory such as `/tmp` nobody else can replace an entry
+/// that belongs to this user, so such an entry is used; a name that is
+/// missing there is created by this user.
+#[test]
+fn a_sticky_directory_on_the_way_is_accepted_for_this_users_entries() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let outer = tempfile::tempdir().unwrap();
+    let sticky = outer.path().join("sticky");
+    std::fs::create_dir(&sticky).unwrap();
+    std::fs::set_permissions(&sticky, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    assert_eq!(sticky.metadata().unwrap().permissions().mode() & 0o7777, 0o1777);
+
+    // Missing: created, private.
+    drop(ConfigDir::open_locked(&sticky.join("new")).unwrap());
+    assert_eq!(mode_of(&sticky.join("new")), 0o700);
+    // There already, and this user's: used.
+    drop(ConfigDir::open_locked(&sticky.join("new")).unwrap());
+    drop(ConfigDir::open_locked(&sticky.join("new/below")).unwrap());
+
+    // An entry of another user in a sticky directory is refused. The only
+    // such entries a test can count on belong to root.
+    if rustix_euid() != 0 {
+        let tmp = Path::new("/tmp");
+        let foreign = std::fs::read_dir(tmp).unwrap().flatten().find(|entry| {
+            use std::os::unix::fs::MetadataExt;
+            entry.metadata().is_ok_and(|meta| {
+                meta.is_dir() && meta.uid() != rustix_euid() && meta.uid() != 0
+            })
+        });
+        if let Some(foreign) = foreign {
+            let err = ConfigDir::open_locked(&foreign.path().join("certark-test")).unwrap_err();
+            assert!(!foreign.path().join("certark-test").exists(), "{err}");
+        }
+    }
+}
+
+fn rustix_euid() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    // The owner of a file this process has just created.
+    let file = tempfile::NamedTempFile::new().unwrap();
+    file.as_file().metadata().unwrap().uid()
+}

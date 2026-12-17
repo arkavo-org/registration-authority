@@ -155,7 +155,7 @@ Run the same command again to renew: it reuses the account, creates a new key, a
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--config-dir <DIR>` | `$CERTARK_CONFIG_DIR`, or `/etc/certark` | Where accounts, keys and certificates are kept. Every directory above it must be writable only by the user certark runs as, or by root: certark checks the directory itself, not the path that leads to it. |
+| `--config-dir <DIR>` | `$CERTARK_CONFIG_DIR`, or `/etc/certark` | Where accounts, keys and certificates are kept. certark refuses a directory it would reach through one that another user could change: every directory on the way must belong to root or to the user certark runs as, and must not be writable by group or others. A sticky directory such as `/tmp` is accepted for entries that belong to that user or to root. Under `sudo`, a directory below a Homebrew prefix is therefore refused, because the prefix belongs to another user. |
 | `--server <URL>` | *(required)* | ACME directory URL. `https` only. |
 | `--ca-root <PATH>` | *(operating system roots)* | PEM root of a private issuer. Selects TLS 1.3 with post-quantum key exchange only (`X25519MLKEM768` or `MLKEM1024`) and ML-DSA signatures only, which is what `arkavo-ra` serves. |
 | `-d, --domain <NAME>` | *(required)* | DNS name. Repeat for more names. No wildcards or IP addresses. |

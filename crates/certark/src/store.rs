@@ -21,7 +21,6 @@
 use std::fs::File;
 use std::io;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use aws_lc_rs::digest::{SHA256, digest};
@@ -65,39 +64,14 @@ impl ConfigDir {
     ///
     /// # Errors
     /// Fails if the directory is a symlink, is not owned by the running
-    /// user, is writable by group or others, or another run holds the lock.
+    /// user, is writable by group or others, is reached through a directory
+    /// that another user could change, or another run holds the lock.
     pub fn open_locked(path: &Path) -> Result<Self> {
         let describe = || format!("the configuration directory {}", path.display());
-        // The last component is created and opened relative to its parent
-        // in one place, so there is no moment between "is it there?" and
-        // "create it" for someone else to use. A directory that already
+        // Walked from `/` one name at a time, so that no directory another
+        // user controls decides where this leads. A directory that already
         // exists is checked and never changed.
-        let root = match path.file_name() {
-            Some(leaf) => {
-                let leaf = leaf.to_str().ok_or_else(|| {
-                    Error::Usage(format!("the name of {} is not UTF-8", describe()))
-                })?;
-                let parent = match path.parent() {
-                    Some(parent) if !parent.as_os_str().is_empty() => parent,
-                    _ => Path::new("."),
-                };
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(PRIVATE_DIR)
-                    .create(parent)
-                    .map_err(|err| {
-                        Error::io(format!("cannot create the parent of {}", describe()), err)
-                    })?;
-                let parent = fsx::open_dir(parent, true).map_err(|err| {
-                    Error::io(format!("cannot open the parent of {}", describe()), err)
-                })?;
-                fsx::ensure_dir_at(&parent, leaf, PRIVATE_DIR)
-            }
-            // `.`, `..` or `/`: a directory that is there already, and is
-            // only opened.
-            None => fsx::open_dir(path, false),
-        }
-        .map_err(|err| Error::io(format!("cannot open {}", describe()), err))?;
+        let root = fsx::open_trusted_dir(path, PRIVATE_DIR, &describe())?;
         fsx::check_private_dir(&root, &describe())?;
         let lock = rustix::fs::openat(
             &root,
