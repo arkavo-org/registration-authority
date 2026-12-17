@@ -529,7 +529,7 @@ fn the_longest_certificate_name_can_be_switched() {
 }
 
 #[test]
-fn an_account_key_file_is_complete_or_absent() {
+fn a_partial_account_key_is_not_a_key_and_is_cleaned_up() {
     let dir = tempfile::tempdir().unwrap();
     let config = ConfigDir::open_locked(dir.path()).unwrap();
     let server = AcmeUrl::parse("https://ra.example.test/acme/directory").unwrap();
@@ -561,6 +561,17 @@ fn an_account_key_file_is_complete_or_absent() {
         .collect();
     assert_eq!(names, ["account_key.pem"]);
     assert_eq!(mode_of(&slot_dir.join("account_key.pem")), 0o600);
+
+    // A second name for the key, left by a run that stopped after linking
+    // it, goes when the key is next read. A file that only looks similar
+    // is not certark's and stays.
+    let second = slot_dir.join(".account_key.pem.tmp-fedcba9876543210");
+    std::fs::hard_link(slot_dir.join("account_key.pem"), &second).unwrap();
+    let notes = slot_dir.join(".account_key.pem.tmp-notes");
+    std::fs::write(&notes, "mine").unwrap();
+    slot.load_key().unwrap().unwrap();
+    assert!(!second.exists());
+    assert!(notes.exists());
 }
 
 /// Opening never changes a directory that was already there, whoever it
@@ -591,7 +602,31 @@ fn an_existing_configuration_directory_is_checked_and_not_changed() {
     drop(ConfigDir::open_locked(&new).unwrap());
     assert_eq!(mode_of(&new), 0o700);
 
-    for bad in ["/", ".."] {
-        assert!(ConfigDir::open_locked(Path::new(bad)).is_err(), "{bad}");
-    }
+    // A path with no last name is a directory that is already there.
+    std::fs::create_dir(existing.join("sub")).unwrap();
+    drop(ConfigDir::open_locked(&existing.join("sub/..")).unwrap());
+    assert_eq!(mode_of(&existing), 0o750);
+    assert!(ConfigDir::open_locked(&outer.path().join("missing/..")).is_err());
+}
+
+/// Only what `switch` itself makes is removed as a leftover.
+#[test]
+fn a_switch_removes_its_own_leftovers_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ConfigDir::open_locked(dir.path()).unwrap();
+    let lineage = config.lineage(NAME).unwrap();
+    install(&lineage, 1);
+    let live = dir.path().join("live");
+    let leftover = live.join(".tmp-0123456789abcdef");
+    std::os::unix::fs::symlink("../archive/nowhere", &leftover).unwrap();
+    let file = live.join(".tmp-backup");
+    std::fs::write(&file, "mine").unwrap();
+    let same_shape = live.join(".tmp-fedcba9876543210");
+    std::fs::write(&same_shape, "a file, not a link").unwrap();
+
+    install(&lineage, 2);
+
+    assert!(leftover.symlink_metadata().is_err(), "the leftover link is gone");
+    assert!(file.exists() && same_shape.exists(), "other files are untouched");
+    assert_eq!(pair(&config.live_path(NAME)), ("key-2".into(), "chain-2".into()));
 }

@@ -6,7 +6,7 @@
 mod common;
 
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use arkavo_ca_api::{MlDsaKey, MlDsaLevel};
 use certark::keys::{AccountKeyType, SubscriberKeyType};
@@ -370,10 +370,25 @@ async fn a_certificate_is_not_installed_before_it_is_valid() {
     let ra = Ra::start(setup).await;
     let config = tempfile::tempdir().unwrap();
 
+    // A watcher notes the moment the live directory appears, which is the
+    // switch itself and not the return of `certonly`.
+    let live = config.path().join("live").join(NAME);
+    let watched = live.clone();
+    let watcher = std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(30) {
+            if watched.join(CHAIN_FILE).exists() {
+                return Some(SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    });
+
     certonly(&ra.options(config.path(), &[NAME])).await.unwrap();
 
-    let installed_at = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap();
-    let leaf = leaf_of(&config.path().join("live").join(NAME));
+    let installed_at = watcher.join().unwrap().expect("the pair was installed");
+    let leaf = leaf_of(&live);
     assert!(
         leaf.not_before <= installed_at,
         "installed {:?} before the validity started",

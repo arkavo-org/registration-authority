@@ -71,6 +71,8 @@ struct Script {
     delay: Duration,
     /// The certificate's validity starts this many seconds from now.
     starts_in: u64,
+    /// The certificate's validity lasts this many seconds.
+    valid_for: Option<u64>,
     /// Once the challenge is answered, send the token as the status of
     /// the authorization.
     status_is_the_token: bool,
@@ -119,6 +121,8 @@ struct State {
     redirects: usize,
     last_nonce: String,
     orders_sent: usize,
+    /// Requests for a fresh nonce.
+    nonce_requests: usize,
 }
 
 struct Mock {
@@ -303,6 +307,7 @@ impl Mock {
             );
         }
         if parts.method == Method::HEAD && path == "/nonce" {
+            state.nonce_requests += 1;
             return reply(StatusCode::OK, "text/plain", Vec::new());
         }
         if parts.method != Method::POST {
@@ -425,6 +430,9 @@ impl Mock {
                         let mut spec = CertSpec::mtc(&spki, &state.names);
                         if state.script.starts_in > 0 {
                             spec.not_before = common::unix_now() + state.script.starts_in;
+                        }
+                        if let Some(valid_for) = state.script.valid_for {
+                            spec.not_after = spec.not_before + valid_for;
                         }
                         spec.pem().into_bytes()
                     },
@@ -719,11 +727,14 @@ async fn a_refused_nonce_is_retried_three_times() {
         .map(|request| request.protected["nonce"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(nonces.len(), 4, "no nonce was used twice");
-    for request in &accounts {
+    // No nonce was fetched between the attempts, so the nonce the previous
+    // answer carried is the one the refusal carried.
+    assert_eq!(run.mock.state.lock().unwrap().nonce_requests, 1, "one fresh nonce, at the start");
+    for request in &accounts[1..] {
         assert_eq!(
             request.protected["nonce"],
             json!(request.previous_nonce),
-            "each attempt used the nonce the previous answer carried"
+            "each retry used the nonce the refusal carried"
         );
     }
 
@@ -1061,7 +1072,17 @@ async fn order_not_ready_means_look_at_the_order_again() {
     .await;
     certonly(&run.options(&[NAME])).await.unwrap();
     assert!(installed(run.config.path(), NAME));
-    assert_eq!(run.posts_to("/finalize/1").len(), 2);
+    let paths: Vec<String> = run.requests().into_iter().map(|request| request.path).collect();
+    let finalizes: Vec<usize> = paths
+        .iter()
+        .enumerate()
+        .filter_map(|(index, path)| (path == "/finalize/1").then_some(index))
+        .collect();
+    assert_eq!(finalizes.len(), 2);
+    assert!(
+        paths[finalizes[0] + 1..finalizes[1]].iter().any(|path| path == "/order/1"),
+        "the order was read between the two finalize requests: {paths:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1128,4 +1149,20 @@ async fn the_deadline_does_not_discard_an_obtained_certificate() {
     assert!(started.elapsed() > Duration::from_secs(2), "the deadline passed during the wait");
     assert!(installed(run.config.path(), NAME));
     assert_eq!(run.posts_to("/new-order").len(), 1);
+}
+
+/// The chain is checked against the clock again after the wait. A
+/// certificate that has ended by the time it could be installed is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_certificate_that_ends_during_the_wait_is_not_installed() {
+    let run = Run::start(Script {
+        starts_in: 2,
+        valid_for: Some(1),
+        ..Script::default()
+    })
+    .await;
+    let err = certonly(&run.options(&[NAME])).await.unwrap_err();
+    assert!(matches!(err, Error::Certificate(_)), "{err}");
+    assert!(err.to_string().contains("expired"), "{err}");
+    run.assert_nothing_installed();
 }
