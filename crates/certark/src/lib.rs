@@ -8,10 +8,12 @@
 //! The command line is in [`cli`]; [`certonly`] and [`certificates`] are the
 //! two commands.
 
+pub mod acme;
 mod error;
 pub mod http;
 pub mod keys;
 pub mod names;
+pub mod profile;
 pub mod secret;
 pub mod tls;
 pub mod url;
