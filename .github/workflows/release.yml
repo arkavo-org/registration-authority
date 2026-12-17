@@ -17,7 +17,7 @@ jobs:
   release:
     # NOT FOR A TAG YET: this SHA is the head of arkavo-org/release-workflows pull request 4
     # (optional aarch64-apple-darwin build). Pin the merged commit before the next release.
-    uses: arkavo-org/release-workflows/.github/workflows/rust-release.yml@bdb6d7f51931a278db042315eff6fb8a8dfdd9d9
+    uses: arkavo-org/release-workflows/.github/workflows/rust-release.yml@e700472d33ddd0f1efbb0be3da8f66070e0e440a
     with:
       release_name: arkavo-ra
       workspace_dir: "."
