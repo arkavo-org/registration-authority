@@ -164,7 +164,7 @@ cargo build --locked --release --bin certark
 
 ### First Issuance
 
-`certark` keeps its files in `/etc/certark` and, with `--standalone`, listens on port 80, so it normally runs as root. `sudo` does not search Homebrew's directory, so name the binary: `sudo "$(brew --prefix)/bin/certark" certonly ...`. Keep the configuration directory outside the Homebrew prefix; under `sudo` `certark` refuses one inside it (see `--config-dir` below).
+`certark` keeps its files in `/etc/certark` and, with `--standalone`, listens on port 80, so it normally runs as root. `sudo` does not search Homebrew's directory, so name the binary: `sudo "$(brew --prefix)/bin/certark" certonly ...`. Keep the configuration directory and a `--webroot` directory outside the Homebrew prefix; under `sudo` `certark` refuses them inside it (see `--config-dir` and `--webroot` below).
 
 Against `arkavo-ra`, which needs its root and post-quantum-only TLS:
 
