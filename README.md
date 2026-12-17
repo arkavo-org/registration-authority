@@ -142,8 +142,11 @@ Homebrew installs the prebuilt binary from this repository's release. Each relea
 gh attestation verify certark-<version>-aarch64-apple-darwin.tar.gz \
   --repo arkavo-org/registration-authority \
   --signer-workflow arkavo-org/release-workflows/.github/workflows/rust-release.yml \
-  --source-ref refs/tags/<version>
+  --source-ref refs/tags/<version> \
+  --source-digest <commit the tag names>
 ```
+
+`--source-digest` ties the archive to the commit, not only to the tag's name; `git rev-parse '<version>^{commit}'` prints it in a checkout. The Homebrew tap makes the same checks, and also requires the revision of the release workflow that this commit pins, before it changes the formula.
 
 Or build it from a checkout:
 
