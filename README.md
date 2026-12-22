@@ -125,7 +125,7 @@ arkavo-ra [--config <PATH>] [OPTIONS]
 
 `certark` is a command-line ACME client that requests Merkle Tree Certificates and nothing else. It works like `certbot certonly`: it registers an account, proves control of the names with `http-01`, creates an ML-DSA key, and installs the key and the certificate chain. It does not request classical certificates and does not edit web server configuration.
 
-It works with `arkavo-ra` (profile `mtc`) and is written for Let's Encrypt's `mtcshortlived` profile. As of 2026-12-17 Let's Encrypt advertises that profile on staging only, not on production, and `certark` has read the staging directory but has not yet completed an issuance there.
+It works with `arkavo-ra` (profile `mtc`) and is written for Let's Encrypt's `mtcshortlived` profile. As of 2026-12-22 Let's Encrypt offers that profile on staging only, not on production; `certark` obtained two certificates there on 2026-12-18 ([record](https://github.com/arkavo-org/registration-authority/issues/32)).
 
 ### Install
 
