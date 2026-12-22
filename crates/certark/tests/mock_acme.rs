@@ -89,8 +89,14 @@ struct Script {
     /// Name another identifier in every copy of the order after the first.
     order_changes: bool,
     /// Answer requests for this path with `503` this many times once the
-    /// CSR has arrived.
+    /// CSR has arrived. As from a proxy, the answer carries no nonce.
     busy_after_finalize: Option<(&'static str, usize)>,
+    /// Answer requests for a nonce with `503` this many times once the CSR
+    /// has arrived.
+    busy_nonces_after_finalize: usize,
+    /// Drop this many connections before the TLS handshake once the CSR has
+    /// arrived.
+    drops_after_finalize: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -323,6 +329,12 @@ impl Mock {
         }
         if parts.method == Method::HEAD && path == "/nonce" {
             state.nonce_requests += 1;
+            if state.csr.is_some() && state.script.busy_nonces_after_finalize > 0 {
+                state.script.busy_nonces_after_finalize -= 1;
+                let mut response = reply(StatusCode::SERVICE_UNAVAILABLE, "text/html", Vec::new());
+                response.headers_mut().remove("Replay-Nonce");
+                return response;
+            }
             return reply(StatusCode::OK, "text/plain", Vec::new());
         }
         if parts.method != Method::POST {
@@ -371,7 +383,9 @@ impl Mock {
             && *left > 0
         {
             *left -= 1;
-            return problem(StatusCode::SERVICE_UNAVAILABLE, "serverInternal", "busy");
+            let mut response = problem(StatusCode::SERVICE_UNAVAILABLE, "serverInternal", "busy");
+            response.headers_mut().remove("Replay-Nonce");
+            return response;
         }
 
         let account_url = self.url(&state, "account", "/acct/1");
@@ -591,6 +605,13 @@ impl Run {
                     let Ok((stream, _)) = listener.accept().await else {
                         break;
                     };
+                    {
+                        let mut state = mock.state.lock().unwrap();
+                        if state.csr.is_some() && state.script.drops_after_finalize > 0 {
+                            state.script.drops_after_finalize -= 1;
+                            continue;
+                        }
+                    }
                     let (acceptor, mock) = (acceptor.clone(), Arc::clone(&mock));
                     tokio::spawn(async move {
                         let Ok(stream) = acceptor.accept(stream).await else {
@@ -1345,6 +1366,8 @@ async fn a_busy_server_after_finalize_does_not_lose_the_certificate() {
         let run = Run::start(Script {
             processing_polls: 1,
             busy_after_finalize: Some((path, 2)),
+            busy_nonces_after_finalize: 2,
+            drops_after_finalize: 2,
             ..Script::default()
         })
         .await;
@@ -1372,6 +1395,7 @@ async fn a_server_that_stays_busy_is_reported() {
         matches!(err, Error::Acme { status: 503, .. } | Error::Timeout(_)),
         "{err}"
     );
+    assert!(run.posts_to("/cert/1").len() > 1, "the read was repeated");
     run.assert_nothing_installed();
 }
 

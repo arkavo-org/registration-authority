@@ -54,7 +54,11 @@ fn main() {
             );
             // The pair is installed, so output nobody can read is no failure.
             if let Err(err) = print(&text) {
-                tracing::warn!(error = %err, "the certificate is installed, but the summary could not be written");
+                // Not `tracing`, which panics when stderr is full as well.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "certark: the certificate is installed, but the summary could not be written: {err}"
+                );
             }
             Ok(())
         }),
