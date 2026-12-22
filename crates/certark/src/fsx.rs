@@ -399,6 +399,45 @@ pub(crate) fn create_file_at(dir: &OwnedFd, name: &str, mode: u32) -> io::Result
     Ok(File::from(fd))
 }
 
+/// Removes `name` if it is a regular file with one link that belongs to the
+/// effective user and holds `expected` or the start of it, which is what a
+/// run that was stopped while or after writing `expected` leaves. Returns
+/// whether it did. Anything else is left alone.
+///
+/// The caller has checked that nobody else can replace entries of `dir`.
+pub(crate) fn remove_own_partial_file_at(
+    dir: &OwnedFd,
+    name: &str,
+    expected: &[u8],
+) -> io::Result<bool> {
+    let fd = match rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::MLINK) => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    let stat = rustix::fs::fstat(&fd)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+        || stat.st_uid != rustix::process::geteuid().as_raw()
+        || stat.st_nlink != 1
+    {
+        return Ok(false);
+    }
+    let mut held = Vec::new();
+    File::from(fd)
+        .take(expected.len() as u64 + 1)
+        .read_to_end(&mut held)?;
+    if !expected.starts_with(&held) {
+        return Ok(false);
+    }
+    rustix::fs::unlinkat(dir, name, AtFlags::empty())?;
+    Ok(true)
+}
+
 /// Creates a new file, writes `bytes` and syncs it.
 pub(crate) fn write_new_file_at(
     dir: &OwnedFd,

@@ -52,7 +52,12 @@ impl AcmeUrl {
         if host.is_empty() {
             return Err(bad("no host"));
         }
-        let port = authority.port_u16().unwrap_or(443);
+        // `port_u16` is also `None` for a port that is not a number below
+        // 65536, and that must not turn into another service on 443.
+        let port = match authority.as_str().strip_prefix(authority.host()) {
+            Some("" | ":") => 443,
+            _ => authority.port_u16().ok_or_else(|| bad("bad port"))?,
+        };
         if port == 0 {
             return Err(bad("port 0"));
         }
@@ -159,6 +164,7 @@ mod tests {
         assert_eq!(v6.host(), "::1");
         assert_eq!(v6.host_header(), "[::1]:8444");
         assert_eq!(AcmeUrl::parse("https://a.example").unwrap().target(), "/");
+        assert_eq!(AcmeUrl::parse("https://[::1]/d").unwrap().port(), 443);
     }
 
     #[test]
@@ -174,6 +180,8 @@ mod tests {
             "https://ra.example.net/a b",
             "https://ra.example.net/a\r\nHost: evil",
             "https://ra.example.net:0/",
+            "https://ra.example.net:99999/d",
+            "https://[::1]:99999/d",
             "https:///nohost",
             "data:text/plain,hello",
             "https://ra.exämple.net/",
