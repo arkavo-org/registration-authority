@@ -88,6 +88,15 @@ struct Script {
     finalize_not_ready: usize,
     /// Name another identifier in every copy of the order after the first.
     order_changes: bool,
+    /// Answer requests for this path with `503` this many times once the
+    /// CSR has arrived. As from a proxy, the answer carries no nonce.
+    busy_after_finalize: Option<(&'static str, usize)>,
+    /// Answer requests for a nonce with `503` this many times once the CSR
+    /// has arrived.
+    busy_nonces_after_finalize: usize,
+    /// Drop this many connections before the TLS handshake once the CSR has
+    /// arrived.
+    drops_after_finalize: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -320,6 +329,12 @@ impl Mock {
         }
         if parts.method == Method::HEAD && path == "/nonce" {
             state.nonce_requests += 1;
+            if state.csr.is_some() && state.script.busy_nonces_after_finalize > 0 {
+                state.script.busy_nonces_after_finalize -= 1;
+                let mut response = reply(StatusCode::SERVICE_UNAVAILABLE, "text/html", Vec::new());
+                response.headers_mut().remove("Replay-Nonce");
+                return response;
+            }
             return reply(StatusCode::OK, "text/plain", Vec::new());
         }
         if parts.method != Method::POST {
@@ -360,6 +375,17 @@ impl Mock {
         }
         if protected["url"] != json!(format!("{}{path}", self.base)) {
             return problem(StatusCode::BAD_REQUEST, "malformed", "url does not match");
+        }
+
+        if state.csr.is_some()
+            && let Some((busy, left)) = &mut state.script.busy_after_finalize
+            && *busy == path
+            && *left > 0
+        {
+            *left -= 1;
+            let mut response = problem(StatusCode::SERVICE_UNAVAILABLE, "serverInternal", "busy");
+            response.headers_mut().remove("Replay-Nonce");
+            return response;
         }
 
         let account_url = self.url(&state, "account", "/acct/1");
@@ -579,6 +605,13 @@ impl Run {
                     let Ok((stream, _)) = listener.accept().await else {
                         break;
                     };
+                    {
+                        let mut state = mock.state.lock().unwrap();
+                        if state.csr.is_some() && state.script.drops_after_finalize > 0 {
+                            state.script.drops_after_finalize -= 1;
+                            continue;
+                        }
+                    }
                     let (acceptor, mock) = (acceptor.clone(), Arc::clone(&mock));
                     tokio::spawn(async move {
                         let Ok(stream) = acceptor.accept(stream).await else {
@@ -1323,4 +1356,144 @@ async fn a_certificate_that_ends_during_the_wait_is_not_installed() {
     assert!(matches!(err, Error::Certificate(_)), "{err}");
     assert!(err.to_string().contains("expired"), "{err}");
     run.assert_nothing_installed();
+}
+
+/// Once the CSR is accepted the CA may have issued, and the key is only in
+/// memory: a server that is busy for a moment must not cost the certificate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_server_after_finalize_does_not_lose_the_certificate() {
+    for path in ["/order/1", "/cert/1"] {
+        let run = Run::start(Script {
+            processing_polls: 1,
+            busy_after_finalize: Some((path, 2)),
+            busy_nonces_after_finalize: 2,
+            drops_after_finalize: 2,
+            ..Script::default()
+        })
+        .await;
+        certonly(&run.options(&[NAME])).await.unwrap();
+        assert!(installed(run.config.path(), NAME), "{path}");
+        assert_eq!(run.posts_to("/new-order").len(), 1, "{path}");
+        assert_eq!(run.posts_to("/finalize/1").len(), 1, "{path}");
+        assert!(run.posts_to(path).len() >= 3, "{path}");
+    }
+}
+
+/// A server that stays busy ends the run at the deadline, with the server's
+/// answer as the reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_that_stays_busy_is_reported() {
+    let run = Run::start(Script {
+        busy_after_finalize: Some(("/cert/1", usize::MAX)),
+        ..Script::default()
+    })
+    .await;
+    let mut options = run.options(&[NAME]);
+    options.timing.deadline = Duration::from_secs(2);
+    let err = certonly(&options).await.unwrap_err();
+    assert!(
+        matches!(err, Error::Acme { status: 503, .. } | Error::Timeout(_)),
+        "{err}"
+    );
+    assert!(run.posts_to("/cert/1").len() > 1, "the read was repeated");
+    run.assert_nothing_installed();
+}
+
+/// A killed run cannot remove its challenge file. The server may offer the
+/// same token again, and the next run must get past that file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_challenge_file_of_a_killed_run_does_not_block_the_next() {
+    let run = Run::start(Script {
+        challenge_hangs: true,
+        ..Script::default()
+    })
+    .await;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_certark"))
+        .arg("--config-dir")
+        .arg(run.config.path())
+        .args(["certonly", "--server"])
+        .arg(format!("{}/directory", run.mock.base))
+        .arg("--ca-root")
+        .arg(&run.root)
+        .args(["--webroot", "-w"])
+        .arg(run.webroot.path())
+        .args(["-d", NAME, "--agree-tos"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let file = run
+        .webroot
+        .path()
+        .join(".well-known/acme-challenge")
+        .join(token(0));
+    let started = std::time::Instant::now();
+    while !std::fs::read(&file).is_ok_and(|held| held.len() > token(0).len()) {
+        assert!(started.elapsed() < Duration::from_secs(30), "no file");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(run.challenge_files(), 1, "the killed run left its file");
+
+    run.mock.state.lock().unwrap().script.challenge_hangs = false;
+    certonly(&run.options(&[NAME])).await.unwrap();
+    assert!(installed(run.config.path(), NAME));
+    assert_eq!(run.challenge_files(), 0);
+}
+
+/// Only certark's own response is replaced: a file with other content, or a
+/// symlink, at the token's name stays, and the run stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreign_file_at_the_token_is_not_replaced() {
+    for link in [false, true] {
+        let run = Run::start(Script::default()).await;
+        let directory = run.webroot.path().join(".well-known/acme-challenge");
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join(token(0));
+        if link {
+            let target = run.webroot.path().join("target");
+            std::fs::write(&target, "").unwrap();
+            std::os::unix::fs::symlink(&target, &file).unwrap();
+        } else {
+            std::fs::write(&file, "something else").unwrap();
+        }
+        let err = certonly(&run.options(&[NAME])).await.unwrap_err();
+        assert!(matches!(err, Error::Io { .. }), "{err}");
+        assert!(!err.to_string().contains(&token(0)), "{err}");
+        assert!(file.symlink_metadata().is_ok(), "the file is still there");
+        assert!(run.posts_to("/chall/0").is_empty());
+    }
+}
+
+/// The certificate is installed before the summary is printed, so a full or
+/// closed stdout is no failure of the run.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_stdout_does_not_fail_an_installed_certificate() {
+    let run = Run::start(Script::default()).await;
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_certark"));
+    command
+        .arg("--config-dir")
+        .arg(run.config.path())
+        .args(["certonly", "--server"])
+        .arg(format!("{}/directory", run.mock.base))
+        .arg("--ca-root")
+        .arg(&run.root)
+        .args(["--webroot", "-w"])
+        .arg(run.webroot.path())
+        .args(["-d", NAME, "--agree-tos"])
+        .stdout(full);
+    let output = tokio::task::spawn_blocking(move || command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("could not be written"), "{stderr}");
+    assert!(installed(run.config.path(), NAME));
 }

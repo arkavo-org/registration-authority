@@ -111,7 +111,19 @@ impl HttpClient {
         let tls = TlsConnector::from(Arc::clone(&self.tls))
             .connect(server_name, tcp)
             .await
-            .map_err(|err| Error::Tls(format!("handshake with {} failed: {err}", url.host())))?;
+            .map_err(|err| {
+                let text = format!("handshake with {} failed: {err}", url.host());
+                // A connection that broke off can work next time; a
+                // certificate or protocol failure will not.
+                if err
+                    .get_ref()
+                    .is_some_and(|source| source.is::<rustls::Error>())
+                {
+                    Error::Tls(text)
+                } else {
+                    Error::Http(format!("TLS {text}"))
+                }
+            })?;
         let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
             .max_buf_size(MAX_HEADER_BUFFER)
             .handshake(TokioIo::new(tls))

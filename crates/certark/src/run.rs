@@ -249,7 +249,13 @@ async fn run(options: &CertonlyOptions, obtained: &AtomicBool) -> Result<Issued>
         &pace,
     )
     .await?;
-    let pem = client.certificate(&account, &certificate_url).await?;
+    // The certificate exists now and its key only in memory: a read that
+    // fails for a moment must not throw both away.
+    let pem = pace
+        .read("downloading the certificate", async || {
+            client.certificate(&account, &certificate_url).await
+        })
+        .await?;
     chain::validate(&pem, subscriber.public_key(), &names, SystemTime::now())?;
     if Instant::now() >= pace.deadline {
         return Err(Error::Timeout("before the certificate was obtained".into()));
@@ -477,6 +483,24 @@ impl Pace {
         tokio::time::sleep(wait).await;
         Ok(())
     }
+
+    /// Repeats a read (POST-as-GET, which changes nothing on the server)
+    /// that failed for a reason that can pass: a transport error or a `5xx`
+    /// answer. Other failures, and the last one before the deadline, are
+    /// returned as they are.
+    async fn read<T>(&self, doing: &str, mut read: impl AsyncFnMut() -> Result<T>) -> Result<T> {
+        loop {
+            match read().await {
+                Err(err) if is_transient(&err) => {
+                    tracing::warn!(error = %err, "failed while {doing}; trying again");
+                    if self.wait(None, doing).await.is_err() {
+                        return Err(err);
+                    }
+                }
+                outcome => return outcome,
+            }
+        }
+    }
 }
 
 /// Answers `http-01` for every authorization that is not already valid.
@@ -498,7 +522,11 @@ async fn authorize(
     let thumbprint = account.key.thumbprint();
     for raw in &order.authorizations {
         let url = client.check_url(raw)?;
-        let (authorization, _) = client.authorization(account, &url).await?;
+        let (authorization, _) = pace
+            .read("reading the authorization", async || {
+                client.authorization(account, &url).await
+            })
+            .await?;
         let name = authorization.identifier.value.to_ascii_lowercase();
         if authorization.identifier.kind != "dns" || !names.contains(&name) {
             return Err(Error::Protocol(
@@ -540,7 +568,11 @@ async fn authorize(
             }
         }
         loop {
-            let (authorization, retry_after) = client.authorization(account, &url).await?;
+            let (authorization, retry_after) = pace
+                .read("waiting for the authorization", async || {
+                    client.authorization(account, &url).await
+                })
+                .await?;
             match authorization.status.as_str() {
                 "valid" => break,
                 "pending" | "processing" => {
@@ -582,7 +614,12 @@ async fn finalize(
     loop {
         let (order, retry_after) = match answer.take() {
             Some(answer) => answer,
-            None => client.order(account, order_url).await?,
+            None => {
+                pace.read("waiting for the certificate", async || {
+                    client.order(account, order_url).await
+                })
+                .await?
+            }
         };
         // Every copy of the order must still be the order that was placed.
         crate::acme::check_order(&order, names, profile)?;

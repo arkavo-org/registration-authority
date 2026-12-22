@@ -522,6 +522,11 @@ impl AcmeClient {
                 max_response: MAX_JSON,
             })
             .await?;
+        // Kept as the server's answer, so that a caller can tell a busy
+        // server from one that breaks the protocol.
+        if response.status.is_server_error() {
+            return Err(self.problem(&response));
+        }
         nonce_from(&response.headers).ok_or_else(|| {
             Error::Protocol(format!(
                 "the server gave no usable nonce (status {})",

@@ -101,6 +101,15 @@ impl Standalone {
                 Err(err) => last_error = Some((ip, err)),
             }
         }
+        // Not an error, because a host may have one family only. Said out
+        // loud, because the validator may come over the other one.
+        if let (false, Some((ip, err))) = (listeners.is_empty(), &last_error) {
+            tracing::warn!(
+                error = %err,
+                "cannot listen on {} for http-01; the server's validation must arrive over the other address family",
+                SocketAddr::new(*ip, port)
+            );
+        }
         if listeners.is_empty() {
             let (ip, err) = last_error.unwrap_or((
                 IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -297,7 +306,10 @@ fn answer(head: &[u8], responses: &Responses) -> (&'static str, Vec<u8>, bool) {
 /// The webroot may be a symlink, such as `current -> releases/7`; it is
 /// followed under the same rule. The two fixed directories are never
 /// followed as symlinks, and the file is created exclusively, so an
-/// existing file is never written over.
+/// existing file is never written over. One exception: a run that was
+/// killed leaves its response behind, and the server may offer the same
+/// token again, so a regular file of the running user that holds this very
+/// response, or the start of it, is removed first.
 #[derive(Debug)]
 pub struct Webroot {
     challenge_dir: OwnedFd,
@@ -347,8 +359,23 @@ impl Webroot {
                 io::Error::from(err.kind()),
             )
         };
-        let mut file =
-            fsx::create_file_at(&self.challenge_dir, token.as_str(), 0o644).map_err(failed)?;
+        let create = || fsx::create_file_at(&self.challenge_dir, token.as_str(), 0o644);
+        let mut file = match create() {
+            Err(err)
+                if err.kind() == io::ErrorKind::AlreadyExists
+                    && fsx::remove_own_partial_file_at(
+                        &self.challenge_dir,
+                        token.as_str(),
+                        authorization.as_bytes(),
+                    )
+                    .map_err(failed)? =>
+            {
+                tracing::info!("replacing the challenge file of an earlier run");
+                create()
+            }
+            outcome => outcome,
+        }
+        .map_err(failed)?;
         self.created.push(token.clone());
         file.write_all(authorization.as_bytes()).map_err(failed)?;
         file.sync_all().map_err(failed)?;

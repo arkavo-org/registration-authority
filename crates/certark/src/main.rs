@@ -1,6 +1,7 @@
 //! `certark` process entry. The runtime is built by hand so the binary has
 //! no `expect`.
 
+use std::io::Write;
 use std::time::SystemTime;
 
 use certark::cli::{Cli, Command};
@@ -30,8 +31,12 @@ fn main() {
     let config_dir = cli.config_dir();
     let outcome = match cli.command {
         Command::Certificates(args) => {
-            certark::certificates(&config_dir, args.cert_name.as_deref()).map(|summaries| {
-                print!("{}", certark::render_certificates(&summaries, SystemTime::now()));
+            certark::certificates(&config_dir, args.cert_name.as_deref()).and_then(|summaries| {
+                let text = certark::render_certificates(&summaries, SystemTime::now());
+                print(&text).map_err(|source| certark::Error::Io {
+                    context: "cannot write the list".into(),
+                    source,
+                })
             })
         }
         Command::Certonly(args) => args.into_options(config_dir).and_then(|options| {
@@ -40,16 +45,21 @@ fn main() {
                 .build()
                 .map_err(|err| certark::Error::Usage(format!("cannot start the runtime: {err}")))?;
             let issued = runtime.block_on(certark::certonly(&options))?;
-            println!(
-                "Certificate for {} installed (expires {}).",
+            let text = format!(
+                "Certificate for {} installed (expires {}).\n  Certificate chain: {}\n  Private key:       {}\nA reader that opens the two files separately must check that the key matches the certificate, and retry if it does not.\n",
                 issued.names.join(", "),
-                certark::chain::format_time(issued.not_after)
+                certark::chain::format_time(issued.not_after),
+                issued.chain_path.display(),
+                issued.key_path.display()
             );
-            println!("  Certificate chain: {}", issued.chain_path.display());
-            println!("  Private key:       {}", issued.key_path.display());
-            println!(
-                "A reader that opens the two files separately must check that the key matches the certificate, and retry if it does not."
-            );
+            // The pair is installed, so output nobody can read is no failure.
+            if let Err(err) = print(&text) {
+                // Not `tracing`, which panics when stderr is full as well.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "certark: the certificate is installed, but the summary could not be written: {err}"
+                );
+            }
             Ok(())
         }),
     };
@@ -57,4 +67,11 @@ fn main() {
         eprintln!("certark: {err}");
         std::process::exit(1);
     }
+}
+
+/// Writes to stdout and reports a failure, where `print!` would panic.
+fn print(text: &str) -> std::io::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(text.as_bytes())?;
+    stdout.flush()
 }
